@@ -1,0 +1,170 @@
+import React from 'react';
+import { Bookmark, HelpCircle, Settings, Smartphone, Sparkles } from 'lucide-react';
+import {
+  formatCosmicTimeSpan,
+  formatLargeStarCount,
+  WAVELENGTH_BANDS,
+} from '../simulation/universeConstants';
+import { CosmicScale, TelemetrySnapshot, WavelengthBand } from '../types/universe';
+
+interface TopTelemetryBarProps {
+  telemetry: TelemetrySnapshot;
+  expansionEnabled: boolean;
+  wavelengthBands: WavelengthBand[];
+  showDarkMatter: boolean;
+  gravitationalLensing: boolean;
+  isMobileActive: boolean;
+  onToggleMobileQuick: () => void;
+  onOpenSaveModal: () => void;
+  onOpenPresets: () => void;
+  onOpenSettings: () => void;
+  onToggleHelp: () => void;
+}
+
+const SCALE_LABELS: Record<CosmicScale, string> = {
+  stellar: '항성 근접 영역',
+  galaxy: '은하 영역',
+  cosmic_web: '우주 거대구조',
+};
+
+export const TopTelemetryBar: React.FC<TopTelemetryBarProps> = ({
+  telemetry,
+  expansionEnabled,
+  wavelengthBands,
+  showDarkMatter,
+  gravitationalLensing,
+  isMobileActive,
+  onToggleMobileQuick,
+  onOpenSaveModal,
+  onOpenPresets,
+  onOpenSettings,
+  onToggleHelp,
+}) => {
+  const activeLabels = WAVELENGTH_BANDS.filter((w) => wavelengthBands.includes(w.id)).map(
+    (w) => w.shortLabel
+  );
+  const waveLabel =
+    activeLabels.length === 0
+      ? '가시광'
+      : activeLabels.length <= 2
+      ? activeLabels.join('+')
+      : `${activeLabels.slice(0, 2).join('+')}+${activeLabels.length - 2}`;
+
+  const totalStarLabel = formatLargeStarCount(
+    Math.max(telemetry.starCount, telemetry.visualStarCount)
+  );
+
+  return (
+    <header
+      className={`pointer-events-none fixed top-0 left-0 right-0 z-20 flex items-center justify-between gap-2 ${
+        isMobileActive ? 'px-2.5 py-2' : 'px-5 py-3.5 gap-4'
+      }`}
+    >
+      <div
+        className={`pointer-events-auto flex items-center gap-x-3 bg-[#0B0F19]/92 border border-slate-800/90 rounded-lg ${
+          isMobileActive ? 'px-2.5 py-1.5 min-w-0' : 'px-4 py-2 flex-wrap gap-y-1'
+        }`}
+      >
+        <span
+          className={`font-display font-bold tracking-tight text-slate-100 whitespace-nowrap shrink-0 ${
+            isMobileActive ? 'text-xs' : 'text-base'
+          }`}
+        >
+          {isMobileActive ? 'Aetherion' : 'Aetherion Cosmos'}
+        </span>
+        <span className="text-slate-700 hidden sm:inline" aria-hidden="true">
+          |
+        </span>
+        <div className="flex items-center gap-2 text-xs text-slate-300 font-mono-tabular whitespace-nowrap overflow-hidden">
+          <span className="text-sky-400 font-medium">{SCALE_LABELS[telemetry.scale]}</span>
+          <span className="text-slate-600" aria-hidden="true">
+            ·
+          </span>
+          <span>{telemetry.distanceLabel}</span>
+          <span className="text-slate-600 hidden md:inline" aria-hidden="true">
+            ·
+          </span>
+          <span className="hidden md:inline text-slate-300">
+            은하 {telemetry.galaxyCount.toLocaleString()} · 항성 {totalStarLabel} (물리{' '}
+            {telemetry.starCount.toLocaleString()})
+          </span>
+          <span className="text-slate-600 hidden lg:inline" aria-hidden="true">
+            ·
+          </span>
+          <span className="hidden lg:inline text-slate-400">
+            {telemetry.cosmicAgeGyr.toFixed(3)} Gyr (+
+            {formatCosmicTimeSpan(telemetry.timeline.currentTime)}) · a{' '}
+            {telemetry.scaleFactor.toFixed(3)} · {waveLabel}
+            {gravitationalLensing ? ' · 렌즈' : ''}
+            {showDarkMatter ? ' · 암흑물질' : ''}
+            {expansionEnabled ? ' · 팽창' : ''}
+          </span>
+        </div>
+      </div>
+
+      <div className="pointer-events-auto flex items-center gap-1.5 shrink-0">
+        <button
+          type="button"
+          onClick={onToggleMobileQuick}
+          title="모바일 최적화 모드 빠른 전환"
+          className={`flex items-center gap-1.5 ${
+            isMobileActive ? 'px-2 min-h-[40px]' : 'px-2.5 py-2'
+          } rounded-lg text-xs font-medium border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+            isMobileActive
+              ? 'bg-teal-500/20 border-teal-500/45 text-teal-200'
+              : 'bg-[#0B0F19]/92 border-slate-800/90 text-slate-300 hover:text-white hover:border-slate-700'
+          }`}
+        >
+          <Smartphone className="w-3.5 h-3.5 text-teal-400" />
+          <span className="hidden sm:inline">모바일</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={onOpenPresets}
+          className={`flex items-center gap-1.5 ${
+            isMobileActive ? 'px-2.5 min-h-[40px]' : 'px-3 py-2'
+          } rounded-lg text-xs font-medium bg-[#0B0F19]/92 border border-slate-800/90 text-slate-200 hover:text-white hover:border-slate-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer`}
+        >
+          <Sparkles className="w-3.5 h-3.5 text-amber-400" />
+          <span>프리셋</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={onOpenSaveModal}
+          className={`flex items-center gap-1.5 ${
+            isMobileActive ? 'px-2.5 min-h-[40px]' : 'px-3 py-2'
+          } rounded-lg text-xs font-medium bg-[#0B0F19]/92 border border-slate-800/90 text-slate-200 hover:text-white hover:border-slate-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer`}
+        >
+          <Bookmark className="w-3.5 h-3.5 text-sky-400" />
+          <span className="hidden sm:inline">저장 / 불러오기</span>
+          <span className="sm:hidden">저장</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={onOpenSettings}
+          className={`flex items-center gap-1.5 ${
+            isMobileActive ? 'px-2.5 min-h-[40px]' : 'px-3 py-2'
+          } rounded-lg text-xs font-medium bg-[#0B0F19]/92 border border-slate-800/90 text-slate-200 hover:text-white hover:border-slate-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer`}
+        >
+          <Settings className="w-3.5 h-3.5 text-indigo-400" />
+          <span className="hidden sm:inline">설정</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={onToggleHelp}
+          aria-label="조작 안내"
+          title="조작 안내"
+          className={`flex items-center justify-center ${
+            isMobileActive ? 'w-10 h-10' : 'w-8 h-8'
+          } rounded-lg bg-[#0B0F19]/92 border border-slate-800/90 text-slate-300 hover:text-white hover:border-slate-700 transition-colors shrink-0 cursor-pointer`}
+        >
+          <HelpCircle className="w-4 h-4" />
+        </button>
+      </div>
+    </header>
+  );
+};

@@ -1,0 +1,587 @@
+import {
+  CosmicScale,
+  EvolutionStage,
+  GalaxyMorphology,
+  GraphicsConfig,
+  GraphicsQualityPreset,
+  PenToolType,
+  PlanetType,
+  SpectralClass,
+  WavelengthBand,
+} from '../types/universe';
+
+export const MAX_TOTAL_STARS = 110000;
+export const MAX_GPU_GALAXY_STARS = 2000000;
+export const MAX_MOBILE_GPU_STARS = 56000;
+export const MAX_GALAXY_TEXTURES = 4096; // 64x64 RGBA32F DataTexture
+export const MAX_ACTIVE_NBODY_STARS = 450;
+export const MAX_TRAIL_POINTS = 26;
+export const MAX_TIMELINE_KEYFRAMES = 140;
+export const KEYFRAME_REAL_INTERVAL_SEC = 0.25;
+
+// Cosmic time calibration: 1x speed = 0.05 Myr/s (50 kyr/s), 10000x = 500 Myr/s (0.5 Gyr/s)
+// 1 N-body dynamical time unit = 40 Myr (so galaxy rotation ~240 Myr, merger ~0.8-1.5 Gyr)
+export const BASE_MYR_PER_SEC = 0.05;
+export const MYR_PER_PHYSICS_UNIT = 40.0;
+export const MIN_TIME_SPEED = 0.0001;
+export const MAX_TIME_SPEED = 10000;
+
+// Micro-scale 1/50 stellar & planetary ratios while keeping galaxy scale (16..58 units) intact
+export const MIN_CAMERA_DISTANCE = 0.0001;
+export const MAX_CAMERA_DISTANCE = 5400;
+export const PLANET_VISIBILITY_MAX_DIST = 1.65;
+export const MIN_PLANET_SEMI_MAJOR = 0.025;
+export const MAX_PLANET_SEMI_MAJOR = 0.32;
+export const DEFAULT_APPROACH_DISTANCE_SCALE = 1.04;
+export const MIN_PLANET_TIME_SPEED = 1; // 1 sec / sec (real-time)
+export const MAX_PLANET_TIME_SPEED = 157_680_000; // 5 yr / sec
+
+export const SCALE_CAMERA_TARGETS: Record<CosmicScale, number> = {
+  stellar: 0.65,
+  galaxy: 86,
+  cosmic_web: 1850,
+};
+
+export interface PlanetTypeSpec {
+  id: PlanetType;
+  label: string;
+  defaultColor: string;
+  defaultRadius: number;
+  defaultRing: boolean;
+  swatches: string[];
+}
+
+export const PLANET_TYPE_PRESETS: Record<PlanetType, PlanetTypeSpec> = {
+  rocky: {
+    id: 'rocky',
+    label: '암석형',
+    defaultColor: '#94A3B8',
+    defaultRadius: 0.0022,
+    defaultRing: false,
+    swatches: ['#94A3B8', '#CBD5E1', '#A8A29E', '#78716C'],
+  },
+  ocean: {
+    id: 'ocean',
+    label: '해양형',
+    defaultColor: '#38BDF8',
+    defaultRadius: 0.0026,
+    defaultRing: false,
+    swatches: ['#38BDF8', '#2563EB', '#2DD4BF', '#34D399'],
+  },
+  desert: {
+    id: 'desert',
+    label: '사막형',
+    defaultColor: '#FB923C',
+    defaultRadius: 0.0023,
+    defaultRing: false,
+    swatches: ['#FB923C', '#EA580C', '#F59E0B', '#D97706'],
+  },
+  gas_giant: {
+    id: 'gas_giant',
+    label: '가스 거인',
+    defaultColor: '#FBBF24',
+    defaultRadius: 0.0046,
+    defaultRing: true,
+    swatches: ['#FBBF24', '#FDBA74', '#E2E8F0', '#F87171'],
+  },
+  ice_giant: {
+    id: 'ice_giant',
+    label: '얼음 거인',
+    defaultColor: '#60A5FA',
+    defaultRadius: 0.0038,
+    defaultRing: true,
+    swatches: ['#60A5FA', '#22D3EE', '#818CF8', '#A78BFA'],
+  },
+};
+
+export const PLANET_TYPE_ORDER: PlanetType[] = [
+  'rocky',
+  'ocean',
+  'desert',
+  'gas_giant',
+  'ice_giant',
+];
+
+export const DEFAULT_GRAPHICS_CONFIG: GraphicsConfig = {
+  mobileMode: 'auto',
+  qualityPreset: 'balanced',
+  gravitationalLensing: true,
+  lensingStrength: 1.15,
+  bloomEnabled: true,
+  bloomStrength: 0.44,
+  dustLanesEnabled: true,
+  diffractionSpikes: true,
+  nebulaBackdrop: true,
+  chromaticAberration: false,
+};
+
+export function graphicsPresetPatch(preset: GraphicsQualityPreset): Partial<GraphicsConfig> {
+  if (preset === 'performance') {
+    return {
+      qualityPreset: 'performance',
+      gravitationalLensing: false,
+      bloomEnabled: false,
+      dustLanesEnabled: false,
+      diffractionSpikes: false,
+      nebulaBackdrop: true,
+      chromaticAberration: false,
+    };
+  }
+  if (preset === 'cinematic') {
+    return {
+      qualityPreset: 'cinematic',
+      gravitationalLensing: true,
+      lensingStrength: 1.35,
+      bloomEnabled: true,
+      bloomStrength: 0.56,
+      dustLanesEnabled: true,
+      diffractionSpikes: true,
+      nebulaBackdrop: true,
+      chromaticAberration: true,
+    };
+  }
+  return {
+    qualityPreset: 'balanced',
+    gravitationalLensing: true,
+    lensingStrength: 1.15,
+    bloomEnabled: true,
+    bloomStrength: 0.44,
+    dustLanesEnabled: true,
+    diffractionSpikes: true,
+    nebulaBackdrop: true,
+    chromaticAberration: false,
+  };
+}
+
+export function detectMobileViewport(): boolean {
+  if (typeof window === 'undefined') return false;
+  return (
+    window.innerWidth < 768 ||
+    (typeof navigator !== 'undefined' && navigator.maxTouchPoints > 1 && window.innerWidth < 1024)
+  );
+}
+
+export function formatLargeStarCount(count: number): string {
+  if (count >= 100_000_000) {
+    return `${(count / 100_000_000).toFixed(1)}억`;
+  }
+  if (count >= 10_000) {
+    return `${Math.round(count / 10_000).toLocaleString()}만`;
+  }
+  return count.toLocaleString();
+}
+
+export interface WavelengthSpec {
+  id: WavelengthBand;
+  bit: number;
+  label: string;
+  shortLabel: string;
+  rangeLabel: string;
+  accentColor: string;
+  desc: string;
+}
+
+export const WAVELENGTH_BANDS: WavelengthSpec[] = [
+  {
+    id: 'optical',
+    bit: 1,
+    label: '가시광선',
+    shortLabel: '가시광',
+    rangeLabel: '380–750 nm',
+    accentColor: '#38BDF8',
+    desc: '항성의 실제 흑체 복사 온도와 나선팔을 보여줍니다 (갈색·적색왜성은 어둡게 보임).',
+  },
+  {
+    id: 'infrared',
+    bit: 2,
+    label: '적외선',
+    shortLabel: '적외선',
+    rangeLabel: '1–30 μm',
+    accentColor: '#F59E0B',
+    desc: '가시광에서 어둡던 갈색왜성·적색왜성과 성간 먼지 속 원시별이 밝게 빛납니다.',
+  },
+  {
+    id: 'ultraviolet',
+    bit: 4,
+    label: '자외선',
+    shortLabel: '자외선',
+    rangeLabel: '100–320 nm',
+    accentColor: '#A78BFA',
+    desc: '고온 O·B·A형 청색 별, 백색왜성, 갓 탄생한 별 생성 영역을 강조합니다.',
+  },
+  {
+    id: 'xray',
+    bit: 8,
+    label: 'X선',
+    shortLabel: 'X선',
+    rangeLabel: '0.1–10 nm',
+    accentColor: '#60A5FA',
+    desc: '블랙홀 주변, 중성자별, 초신성 잔해, 뜨거운 은하핵의 고에너지 방출을 포착합니다.',
+  },
+  {
+    id: 'radio',
+    bit: 16,
+    label: '전파 · Hα',
+    shortLabel: '전파',
+    rangeLabel: '21 cm / Hα',
+    accentColor: '#2DD4BF',
+    desc: '중성 수소(HI) 가스 원반, 성간 구름, 거대구조 필라멘트를 시각화합니다.',
+  },
+  {
+    id: 'gamma',
+    bit: 32,
+    label: '감마선',
+    shortLabel: '감마선',
+    rangeLabel: '< 0.01 nm',
+    accentColor: '#E879F9',
+    desc: '블랙홀 상대론적 제트, 펄서, 초신성 감마선 폭발 같은 극고에너지 천체만 포착합니다.',
+  },
+];
+
+export const WAVELENGTH_BIT: Record<WavelengthBand, number> = {
+  optical: 1,
+  infrared: 2,
+  ultraviolet: 4,
+  xray: 8,
+  radio: 16,
+  gamma: 32,
+};
+
+export function computeWavelengthMask(bands: WavelengthBand[]): number {
+  let mask = 0;
+  for (const b of bands) {
+    mask |= WAVELENGTH_BIT[b] ?? 0;
+  }
+  return mask === 0 ? 1 : mask;
+}
+
+export const SPECTRAL_ORDER: SpectralClass[] = [
+  'O',
+  'B',
+  'A',
+  'F',
+  'G',
+  'K',
+  'M',
+  'BD',
+  'NS',
+  'BH',
+];
+
+export interface SpectralPreset {
+  spectralClass: SpectralClass;
+  label: string;
+  mass: number;
+  radius: number;
+  temperature: number;
+  lifespan: number;
+  colorHex: string;
+}
+
+export const SPECTRAL_PRESETS: Record<SpectralClass, SpectralPreset> = {
+  O: {
+    spectralClass: 'O',
+    label: 'O형 청색 초거성',
+    mass: 28.0,
+    radius: 0.058,
+    temperature: 41000,
+    lifespan: 12,
+    colorHex: '#8FB6FF',
+  },
+  B: {
+    spectralClass: 'B',
+    label: 'B형 청백색 주계열성',
+    mass: 11.5,
+    radius: 0.044,
+    temperature: 19500,
+    lifespan: 45,
+    colorHex: '#AFCBFF',
+  },
+  A: {
+    spectralClass: 'A',
+    label: 'A형 백색 주계열성',
+    mass: 2.3,
+    radius: 0.034,
+    temperature: 9100,
+    lifespan: 380,
+    colorHex: '#E8F0FF',
+  },
+  F: {
+    spectralClass: 'F',
+    label: 'F형 황백색 주계열성',
+    mass: 1.45,
+    radius: 0.029,
+    temperature: 6700,
+    lifespan: 2200,
+    colorHex: '#FFF6E3',
+  },
+  G: {
+    spectralClass: 'G',
+    label: 'G형 태양형 항성',
+    mass: 1.0,
+    radius: 0.024,
+    temperature: 5780,
+    lifespan: 10000,
+    colorHex: '#FFE4B5',
+  },
+  K: {
+    spectralClass: 'K',
+    label: 'K형 주황색 왜성',
+    mass: 0.72,
+    radius: 0.02,
+    temperature: 4350,
+    lifespan: 35000,
+    colorHex: '#FFB570',
+  },
+  M: {
+    spectralClass: 'M',
+    label: 'M형 적색 왜성',
+    mass: 0.28,
+    radius: 0.015,
+    temperature: 3050,
+    lifespan: 120000,
+    colorHex: '#FF7048',
+  },
+  BD: {
+    spectralClass: 'BD',
+    label: '갈색 왜성 (L/T형)',
+    mass: 0.055,
+    radius: 0.011,
+    temperature: 1450,
+    lifespan: 999999,
+    colorHex: '#94353D',
+  },
+  NS: {
+    spectralClass: 'NS',
+    label: '중성자별 (펄서)',
+    mass: 1.85,
+    radius: 0.012,
+    temperature: 650000,
+    lifespan: 999999,
+    colorHex: '#67E8F9',
+  },
+  BH: {
+    spectralClass: 'BH',
+    label: '항성 질량 블랙홀',
+    mass: 14.0,
+    radius: 0.012,
+    temperature: 0,
+    lifespan: 999999,
+    colorHex: '#475569',
+  },
+};
+
+export const STAGE_INDEX: Record<EvolutionStage, number> = {
+  main_sequence: 0,
+  red_giant: 1,
+  supernova: 2,
+  white_dwarf: 3,
+  neutron_star: 4,
+  black_hole: 5,
+};
+
+export const INDEX_TO_STAGE: EvolutionStage[] = [
+  'main_sequence',
+  'red_giant',
+  'supernova',
+  'white_dwarf',
+  'neutron_star',
+  'black_hole',
+];
+
+export const STAGE_LABELS: Record<EvolutionStage, string> = {
+  main_sequence: '주계열성',
+  red_giant: '적색거성',
+  supernova: '초신성 폭발',
+  white_dwarf: '백색왜성',
+  neutron_star: '중성자별',
+  black_hole: '블랙홀',
+};
+
+export const GALAXY_MORPHOLOGY_LABELS: Record<GalaxyMorphology, string> = {
+  SA_grand: '정상 웅장 나선은하 (SA)',
+  SA_flocculent: '양모형 다중 나선은하 (SAc)',
+  SB_barred: '막대 나선은하 (SB)',
+  S0_lenticular: '렌즈형 은하 (S0)',
+  E_giant: '거대 타원은하 (E)',
+  Irr_starburst: '불규칙 · 고리 은하 (Irr)',
+  dIrr_dwarf: '왜소 불규칙 은하 (dIrr)',
+  dSph_ultracompact: '초소형 왜소은하 (dSph/UCD)',
+};
+
+export const PEN_LABELS: Record<PenToolType, string> = {
+  single_star: '단일 항성',
+  planetary_system: '행성계',
+  black_hole: '블랙홀',
+  open_cluster: '산개성단',
+  globular_cluster: '구상성단',
+  spiral_galaxy: '나선은하',
+  barred_galaxy: '막대은하',
+  elliptical_galaxy: '타원은하',
+  dwarf_galaxy: '왜소은하',
+  ultracompact_dwarf: '초소형 왜소은하',
+  galaxy_group: '은하군',
+};
+
+export function hexToRgbUnit(hex: string): [number, number, number] {
+  if (hex.length === 7 && hex.charCodeAt(0) === 35) {
+    const n = parseInt(hex.slice(1), 16);
+    if (!Number.isNaN(n)) {
+      return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255];
+    }
+  }
+  return [1, 0.92, 0.8];
+}
+
+export function temperatureToSpectralClass(kelvin: number): SpectralClass {
+  if (kelvin >= 30000) return 'O';
+  if (kelvin >= 10000) return 'B';
+  if (kelvin >= 7500) return 'A';
+  if (kelvin >= 6000) return 'F';
+  if (kelvin >= 5200) return 'G';
+  if (kelvin >= 3700) return 'K';
+  if (kelvin >= 2300) return 'M';
+  return 'BD';
+}
+
+export function temperatureToColorHex(kelvin: number): string {
+  if (kelvin < 2300) {
+    const u = Math.max(0, Math.min(1, (kelvin - 700) / 1600));
+    const r = Math.round(92 + u * 135);
+    const g = Math.round(28 + u * 54);
+    const b = Math.round(36 + u * 26);
+    return `#${r.toString(16).padStart(2, '0')}${g.toString(16).padStart(2, '0')}${b
+      .toString(16)
+      .padStart(2, '0')}`;
+  }
+
+  const t = Math.max(2300, Math.min(45000, kelvin)) / 100;
+  let r: number;
+  let g: number;
+  let b: number;
+
+  if (t <= 66) {
+    r = 255;
+    g = 99.4708025861 * Math.log(t) - 161.1195681661;
+    b = t <= 19 ? 0 : 138.5177312231 * Math.log(t - 10) - 305.0447927307;
+  } else {
+    r = 329.698727446 * Math.pow(t - 60, -0.1332047592);
+    g = 288.1221695283 * Math.pow(t - 60, -0.0755148492);
+    b = 255;
+  }
+
+  const clamp255 = (v: number) => Math.max(0, Math.min(255, Math.round(v)));
+  const hex = (v: number) => clamp255(v).toString(16).padStart(2, '0');
+  return `#${hex(r)}${hex(g)}${hex(b)}`;
+}
+
+export function inferScaleFromDistance(distance: number): CosmicScale {
+  if (distance < 6.5) return 'stellar';
+  if (distance < 340) return 'galaxy';
+  return 'cosmic_web';
+}
+
+export function formatCosmicDistance(distance: number): string {
+  if (distance < 1.65) {
+    const au = Math.max(0.5, distance * 60);
+    return `${au < 10 ? au.toFixed(1) : Math.round(au)} AU`;
+  }
+  if (distance < 12) {
+    const parsecs = Math.max(0.01, (distance - 1.4) * 0.45);
+    return `${parsecs.toFixed(2)} pc`;
+  }
+  if (distance < 340) {
+    const kpc = (distance - 8) * 0.55;
+    return `${kpc.toFixed(1)} kpc`;
+  }
+  const mpc = (distance - 180) * 0.62;
+  return `${mpc.toFixed(0)} Mpc`;
+}
+
+export function formatCosmicTimeSpan(myr: number): string {
+  const abs = Math.abs(myr);
+  if (abs < 1e-6) return '0 yr';
+  if (abs < 0.001) {
+    const yr = myr * 1_000_000;
+    return `${Math.abs(yr) < 10 ? yr.toFixed(1) : Math.round(yr).toLocaleString()} yr`;
+  }
+  if (abs < 1) {
+    const kyr = myr * 1000;
+    return `${kyr < 100 ? kyr.toFixed(1) : Math.round(kyr).toLocaleString()} kyr`;
+  }
+  if (abs < 1000) {
+    return `${myr < 100 ? myr.toFixed(2) : myr.toFixed(1)} Myr`;
+  }
+  return `${(myr / 1000).toFixed(3)} Gyr`;
+}
+
+export function formatSpeedMultiplier(speed: number): string {
+  if (speed < 0.00095) return `${speed.toFixed(4)}x`;
+  if (speed < 0.0095) return `${speed.toFixed(3)}x`;
+  if (speed < 0.095) return `${speed.toFixed(2)}x`;
+  if (speed < 9.95) return `${Number(speed.toFixed(2))}x`;
+  if (speed < 99.5) return `${Number(speed.toFixed(1))}x`;
+  return `${Math.round(speed).toLocaleString()}x`;
+}
+
+export function formatPlanetTimeSpeed(secPerSec: number): string {
+  const s = Math.max(1, secPerSec);
+  if (s < 59.5) return `${Math.round(s)}초/s`;
+  if (s < 3599) return `${(s / 60).toFixed(s < 600 ? 1 : 0).replace(/\.0$/, '')}분/s`;
+  if (s < 86399) return `${(s / 3600).toFixed(s < 36000 ? 1 : 0).replace(/\.0$/, '')}시간/s`;
+  if (s < 2591999) return `${(s / 86400).toFixed(s < 864000 ? 1 : 0).replace(/\.0$/, '')}일/s`;
+  if (s < 31535999) return `${(s / 2592000).toFixed(1).replace(/\.0$/, '')}달/s`;
+  return `${(s / 31536000).toFixed(2).replace(/\.?0+$/, '')}년/s`;
+}
+
+export function pickRandomSpectralClass(
+  bias: 'young' | 'old' | 'balanced' = 'balanced'
+): SpectralClass {
+  const r = Math.random();
+  if (bias === 'young') {
+    if (r < 0.008) return 'O';
+    if (r < 0.028) return 'B';
+    if (r < 0.068) return 'A';
+    if (r < 0.138) return 'F';
+    if (r < 0.238) return 'G';
+    if (r < 0.388) return 'K';
+    if (r < 0.858) return 'M';
+    return 'BD';
+  }
+  if (bias === 'old') {
+    if (r < 0.005) return 'A';
+    if (r < 0.025) return 'F';
+    if (r < 0.08) return 'G';
+    if (r < 0.21) return 'K';
+    if (r < 0.81) return 'M';
+    return 'BD';
+  }
+  if (r < 0.002) return 'O';
+  if (r < 0.008) return 'B';
+  if (r < 0.024) return 'A';
+  if (r < 0.064) return 'F';
+  if (r < 0.14) return 'G';
+  if (r < 0.27) return 'K';
+  if (r < 0.84) return 'M';
+  return 'BD';
+}
+
+export const STAR_PREFIXES = [
+  'Vega', 'Altair', 'Rigel', 'Sirius', 'Betelgeuse', 'Arcturus', 'Capella',
+  'Aldebaran', 'Antares', 'Deneb', 'Procyon', 'Spica', 'Fomalhaut', 'Polaris',
+  'Cygnus', 'Lyra', 'Kepler', 'Helios', 'Solis', 'Aether',
+];
+
+export const OPEN_CLUSTER_NAMES = [
+  'Pleiades', 'Hyades', 'Praesepe', 'Persei', 'Carina-OC', 'Rosette-OC', 'Orion-Trapezium',
+];
+
+export const GLOBULAR_CLUSTER_NAMES = [
+  'Omega-Cen', 'M13-Hercules', 'Tucanae-47', 'M15-Pegasus', 'M22-Sagittarius', 'Palomar-GC',
+];
+
+export const GALAXY_CATALOG_NAMES = [
+  'Andromeda', 'Whirlpool', 'Triangulum', 'Sombrero', 'Centaurus', 'Pinwheel',
+  'Cartwheel', 'Sculptor', 'Fornax', 'Perseus', 'Coma', 'Virgo', 'Bode', 'Cigar',
+  'Sunflower', 'Tadpole', 'Hoag', 'Markarian', 'Abell', 'Laniakea',
+];

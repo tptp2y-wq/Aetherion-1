@@ -1,0 +1,3676 @@
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { UniverseEngine } from '../simulation/UniverseEngine';
+import {
+  computeWavelengthMask,
+  DEFAULT_APPROACH_DISTANCE_SCALE,
+  DEFAULT_GRAPHICS_CONFIG,
+  detectMobileViewport,
+  hexToRgbUnit,
+  MAX_CAMERA_DISTANCE,
+  MAX_GALAXY_TEXTURES,
+  MAX_GPU_GALAXY_STARS,
+  MAX_MOBILE_GPU_STARS,
+  MAX_TOTAL_STARS,
+  MIN_CAMERA_DISTANCE,
+  PLANET_VISIBILITY_MAX_DIST,
+  SCALE_CAMERA_TARGETS,
+} from '../simulation/universeConstants';
+import { solvePlanetAtmosphere } from '../simulation/planetAtmosphere';
+import {
+  computeSpiralLogCoord,
+  createGpuStarSampleScratch,
+  encodeGalaxyMorphCode,
+  fillVirtualStarGpuScratch,
+  getMajorGalaxyClusters,
+  getMorphologyDefaults,
+  GpuStarSampleScratch,
+  hashString32,
+  isMajorGalaxy,
+  LIN_SHU_OMEGA_PATTERN,
+  MajorGalaxyClusterDef,
+  pickGalaxyVirtualStarByScreen,
+  resolveGalaxyMorphology,
+} from '../simulation/virtualStarCatalog';
+import {
+  CosmicScale,
+  GraphicsConfig,
+  InteractionTool,
+  PenConfig,
+  PickFilter,
+  PlanetOrbit,
+  StarEntity,
+  TelemetrySnapshot,
+  WavelengthBand,
+} from '../types/universe';
+import {
+  createAccretionDiskMaterial,
+  createChromaticVignettePassShader,
+  createCosmicParticleMaterial,
+  createGalaxyImpostorAtlas,
+  createGlowSpriteTexture,
+  createGpuGalaxyStarsMaterial,
+  createGravitationalLensingPassShader,
+  createLensingRingMaterial,
+  createMobileImpostorMaterial,
+  createNebulaBackdropMaterial,
+  createPlanetAtmosphereDomeMaterial,
+  createPlanetCloudMaterial,
+  createPlanetTerrainMaterial,
+  createSharedGravLensUniformArray,
+  createSpiralDustMaterial,
+  createStarSurfaceMaterial,
+  createSupernovaShellMaterial,
+  GalaxyImpostorAtlas,
+  getPlanetAlbedoTexture,
+  getPlanetRingTexture,
+  MAX_POST_LENSES,
+  MAX_VERTEX_LENSES,
+} from './universeShaders';
+
+interface StarDetailBundle {
+  group: THREE.Group;
+  coreMesh: THREE.Mesh;
+  coreMaterial: THREE.ShaderMaterial | THREE.MeshBasicMaterial;
+  coronaSprite: THREE.Sprite;
+  coronaMaterial: THREE.SpriteMaterial;
+  trailLine: THREE.Line;
+  planetsGroup: THREE.Group;
+  planetMeshes: THREE.Mesh[];
+  planetIds: string[];
+  planetOrbitLoops: THREE.LineLoop[];
+  accretionMesh?: THREE.Mesh;
+  accretionMaterial?: THREE.ShaderMaterial;
+  lensingMesh?: THREE.Mesh;
+  lensingMaterial?: THREE.ShaderMaterial;
+  supernovaMesh?: THREE.Mesh;
+  supernovaMaterial?: THREE.ShaderMaterial;
+  stage: StarEntity['stage'];
+}
+
+const GAL_TEX_SIZE = 64; // 64 * 64 = 4096 galaxies
+const MAX_DUST_CLOUDS = 22000;
+const MAX_MOBILE_IMPOSTORS = 4096;
+const MAX_HALO_GALAXIES = 3600;
+const RING_SEGMENTS = 16;
+const RINGS_PER_GALAXY = 4;
+
+const _vec3A = new THREE.Vector3();
+const _vec3B = new THREE.Vector3();
+const _vec3C = new THREE.Vector3();
+const _basisU = new THREE.Vector3();
+const _basisV = new THREE.Vector3();
+const _basisN = new THREE.Vector3();
+const _raycaster = new THREE.Raycaster();
+const _mouseNdc = new THREE.Vector2();
+const _paintPlane = new THREE.Plane();
+const _planeNormal = new THREE.Vector3();
+const _hitPoint = new THREE.Vector3();
+const _tmpColor = new THREE.Color();
+const _frustum = new THREE.Frustum();
+const _projScreenMatrix = new THREE.Matrix4();
+const _mat4Inv = new THREE.Matrix4();
+const _surfNormal = new THREE.Vector3();
+const _surfEast = new THREE.Vector3();
+const _surfNorth = new THREE.Vector3();
+const _surfLook = new THREE.Vector3();
+const _planetPos = new THREE.Vector3();
+const _sunDir = new THREE.Vector3();
+const _upAxis = new THREE.Vector3(0, 1, 0);
+
+const PLANET_TYPE_CODE: Record<NonNullable<PlanetOrbit['planetType']>, number> = {
+  rocky: 0,
+  ocean: 1,
+  gas_giant: 2,
+  ice_giant: 3,
+  desert: 4,
+};
+
+function gcdInt(a: number, b: number): number {
+  let x = Math.abs(a | 0);
+  let y = Math.abs(b | 0);
+  while (y !== 0) {
+    const t = x % y;
+    x = y;
+    y = t;
+  }
+  return x || 1;
+}
+
+function modInverse(a: number, m: number): number {
+  if (m <= 1) return 1;
+  let t = 0;
+  let newT = 1;
+  let r = m;
+  let newR = ((a % m) + m) % m;
+  while (newR !== 0) {
+    const q = Math.floor(r / newR);
+    const tmpT = t - q * newT;
+    t = newT;
+    newT = tmpT;
+    const tmpR = r - q * newR;
+    r = newR;
+    newR = tmpR;
+  }
+  return t < 0 ? t + m : t;
+}
+
+function mulMod(a: number, b: number, m: number): number {
+  if (m <= 1) return 0;
+  const prod = a * b;
+  if (prod < 9007199254740991) return prod % m;
+  return Number((BigInt(a) * BigInt(b)) % BigInt(m));
+}
+
+function detectSoftwareWebGL(): boolean {
+  try {
+    const canvas = document.createElement('canvas');
+    const gl = canvas.getContext('webgl2');
+    if (!gl) return true;
+    const ext = gl.getExtension('WEBGL_debug_renderer_info');
+    const param = ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER;
+    const gpu = String(gl.getParameter(param));
+    gl.getExtension('WEBGL_lose_context')?.loseContext();
+    return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
+  } catch {
+    return false;
+  }
+}
+
+export class UniverseSceneController {
+  private container: HTMLElement;
+  private engine: UniverseEngine;
+  private onTelemetry: (snapshot: TelemetrySnapshot) => void;
+  private onContextLost?: () => void;
+  private onPlanetPicked?: (starId: string, planetId: string) => void;
+
+  private isSoftwareGl: boolean;
+  private isMobileActive = false;
+  private graphicsConfig: GraphicsConfig = { ...DEFAULT_GRAPHICS_CONFIG };
+
+  private renderer!: THREE.WebGLRenderer;
+  private scene!: THREE.Scene;
+  private camera!: THREE.PerspectiveCamera;
+  private controls!: OrbitControls;
+  private composer: EffectComposer | null = null;
+  private lensingPass: ShaderPass | null = null;
+  private bloomPass: UnrealBloomPass | null = null;
+  private chromaticPass: ShaderPass | null = null;
+
+  private backgroundGroup = new THREE.Group();
+  private starDetailGroup = new THREE.Group();
+  private mobileLensGroup = new THREE.Group();
+
+  private glowTexture!: THREE.CanvasTexture;
+  private starGeometry!: THREE.SphereGeometry;
+  private planetGeometry!: THREE.SphereGeometry;
+  private ringGeometry!: THREE.RingGeometry;
+  private accretionGeometry!: THREE.RingGeometry;
+  private lensingGeometry!: THREE.PlaneGeometry;
+  private supernovaGeometry!: THREE.SphereGeometry;
+
+  // Deep Background & Nebula Dome
+  private bgStarsMat!: THREE.ShaderMaterial;
+  private nebulaMesh!: THREE.Mesh;
+  private nebulaMat!: THREE.ShaderMaterial;
+
+  // Unified CPU Star Cloud
+  private allStarsPoints!: THREE.Points;
+  private allStarsGeo!: THREE.BufferGeometry;
+  private allStarsMat!: THREE.ShaderMaterial;
+
+  // Desktop GPU Hybrid Procedural Starfield + DataTextures
+  private galTexAData = new Float32Array(MAX_GALAXY_TEXTURES * 4);
+  private galTexBData = new Float32Array(MAX_GALAXY_TEXTURES * 4);
+  private galTexCData = new Float32Array(MAX_GALAXY_TEXTURES * 4);
+  private galTexDData = new Float32Array(MAX_GALAXY_TEXTURES * 4);
+  private galTexA!: THREE.DataTexture;
+  private galTexB!: THREE.DataTexture;
+  private galTexC!: THREE.DataTexture;
+  private galTexD!: THREE.DataTexture;
+  private gpuGalaxyGeo!: THREE.BufferGeometry;
+  private gpuGalaxyMat!: THREE.ShaderMaterial;
+  private gpuGalaxyPoints!: THREE.Points;
+  private gpuMaxPoolSize = 0;
+  private gpuLastAllocTarget = new THREE.Vector3(99999, 99999, 99999);
+  private gpuLastAllocCamDist = 100;
+  private gpuLastStreamStartMs = 0;
+  private gpuActiveStarDrawCount = 0;
+  private gpuStreamCursor = 0;
+  private gpuStreamDustCursor = 0;
+  private gpuStreamJobs: Array<{
+    gIdx: number;
+    rIdx: number;
+    galSeed: number;
+    isMajor: boolean;
+    clusters: MajorGalaxyClusterDef[];
+    desiredTotal: number;
+    allocCount: number;
+    stride: number;
+    invStride: number;
+    dustAlloc: number;
+  }> = [];
+  private gpuStreamJobIndex = 0;
+  private gpuStreamJobLocalCursor = 0;
+  private gpuStreamDone = true;
+  private gpuPoolGalIndices!: Int32Array;
+  private gpuPoolSlotIndices!: Int32Array;
+  private gpuGalAllocMap = new Map<
+    number,
+    { start: number; count: number; stride: number; invStride: number; desiredTotal: number }
+  >();
+  private galIdToIdx = new Map<string, number>();
+  private hiddenSlotsByGalIdx = new Map<number, Set<number>>();
+  private gpuSampleScratch: GpuStarSampleScratch = createGpuStarSampleScratch();
+  private currentlyMaskedGpuVertices: number[] = [];
+  private mobile3dGalFade = new Map<number, number>();
+  private gravLensPosArr = createSharedGravLensUniformArray();
+  private gravLensParamArr = createSharedGravLensUniformArray();
+  private gravLens3dScratch: Array<{
+    vx: number;
+    vy: number;
+    vz: number;
+    dl: number;
+    thetaE: number;
+    thetaCore: number;
+    radius: number;
+    score: number;
+  }> = [];
+  private detailActiveIdsScratch = new Set<string>();
+  private detailCandidatesScratch: Array<{ s: StarEntity; dSq: number }> = [];
+
+  // Desktop GPU Spiral Dust Lanes & HII Regions
+  private spiralDustGeo!: THREE.BufferGeometry;
+  private spiralDustMat!: THREE.ShaderMaterial;
+  private spiralDustPoints!: THREE.Points;
+
+  // Mobile Mode Pre-Baked Impostor Atlas + Lightweight Lensing Fallback (Path B)
+  private impostorAtlas!: GalaxyImpostorAtlas;
+  private mobileImpostorGeo!: THREE.BufferGeometry;
+  private mobileImpostorMat!: THREE.ShaderMaterial;
+  private mobileImpostorPoints!: THREE.Points;
+  private mobileLensSprites: Array<{ mesh: THREE.Mesh; mat: THREE.ShaderMaterial }> = [];
+
+  // Cosmic Web Voronoi filament guides connecting galaxies
+  private filamentLines!: THREE.LineSegments;
+  private filamentGeo!: THREE.BufferGeometry;
+  private filamentMat!: THREE.LineBasicMaterial;
+
+  // NFW Dark Matter Halo Wireframe Rings
+  private darkMatterLines!: THREE.LineSegments;
+  private darkMatterGeo!: THREE.BufferGeometry;
+  private darkMatterMat!: THREE.LineBasicMaterial;
+
+  private detailBundles = new Map<string, StarDetailBundle>();
+  private planetPickScratch: THREE.Mesh[] = [];
+
+  private brushReticle!: THREE.Group;
+  private selectionRing!: THREE.Mesh;
+  private planetSelectionRing!: THREE.Mesh;
+
+  // Hero Planet Close-Orbit & Surface Sky View Rig
+  private heroPlanetGroup = new THREE.Group();
+  private heroSphereGeo!: THREE.SphereGeometry;
+  private heroCloudGeo!: THREE.SphereGeometry;
+  private heroRingGeo!: THREE.RingGeometry;
+  private heroTerrainMat!: THREE.ShaderMaterial;
+  private heroTerrainMesh!: THREE.Mesh;
+  private heroCloudMat!: THREE.ShaderMaterial;
+  private heroCloudMesh!: THREE.Mesh;
+  private heroAtmoLimbMat!: THREE.ShaderMaterial;
+  private heroAtmoLimbMesh!: THREE.Mesh;
+  private heroSkyDomeMat!: THREE.ShaderMaterial;
+  private heroSkyDomeMesh!: THREE.Mesh;
+  private heroRingMat!: THREE.MeshStandardMaterial;
+  private heroRingMesh!: THREE.Mesh;
+
+  private trackedPlanetStarId: string | null = null;
+  private trackedPlanetId: string | null = null;
+  private lastTrackedPlanetPos = new THREE.Vector3();
+  private hasLastTrackedPlanetPos = false;
+  private surfaceLocalNormal = new THREE.Vector3(0.45, 0.36, 0.82).normalize();
+  private surfaceAzimuthRad = 0;
+  private surfaceElevationRad = THREE.MathUtils.degToRad(42);
+  private surfaceDragActive = false;
+  private surfaceDragLast = { x: 0, y: 0 };
+  private surfaceFov = 56;
+
+  // Tool, Pick Filter, Visualization & Pen Configuration
+  public activeTool: InteractionTool = 'orbit';
+  public pickFilter: PickFilter = 'auto';
+  public showDarkMatter = false;
+  public wavelengthBands: WavelengthBand[] = ['optical'];
+  public wavelengthMask = 1;
+  public penConfig: PenConfig = {
+    penType: 'open_cluster',
+    thickness: 1.0,
+    density: 1.0,
+    dispersion: 0.6,
+  };
+
+  private flyDistanceTarget: number | null = null;
+  private flyTargetPos: THREE.Vector3 | null = null;
+  private followSelectedId: string | null = null;
+
+  private isPaintingStroke = false;
+  private lastPointerButton = 0;
+  private lastDetailFadeCamDist = -1;
+  private hadDetailFades = false;
+  private pointerDownPos = { x: 0, y: 0 };
+  private lastStrokeWorldPos = new THREE.Vector3();
+  private lastStrokeTime = 0;
+
+  private lensCandidateBuffer: Array<{
+    u: number;
+    v: number;
+    rE: number;
+    bCrit: number;
+    wx: number;
+    wy: number;
+    wz: number;
+    rS: number;
+    score: number;
+  }> = [];
+
+  private frameId = 0;
+  private disposed = false;
+  private lastFrameMs = performance.now();
+  private lastTelemetryEmitMs = 0;
+
+  constructor(
+    container: HTMLElement,
+    engine: UniverseEngine,
+    onTelemetry: (snapshot: TelemetrySnapshot) => void,
+    onContextLost?: () => void,
+    onPlanetPicked?: (starId: string, planetId: string) => void
+  ) {
+    this.container = container;
+    this.engine = engine;
+    this.onTelemetry = onTelemetry;
+    this.onContextLost = onContextLost;
+    this.onPlanetPicked = onPlanetPicked;
+    this.isSoftwareGl = detectSoftwareWebGL();
+    this.isMobileActive = this.computeIsMobileEffective();
+    this.engine.isMobileActive = this.isMobileActive;
+
+    this.initScene();
+    this.bindEvents();
+    this.syncCameraFromEngine();
+    this.applyGraphicsStateToPipeline();
+    this.startLoop();
+  }
+
+  private computeIsMobileEffective(): boolean {
+    if (this.graphicsConfig.mobileMode === 'on') return true;
+    if (this.graphicsConfig.mobileMode === 'off') return false;
+    return detectMobileViewport();
+  }
+
+  private initScene(): void {
+    const width = Math.max(1, this.container.clientWidth);
+    const height = Math.max(1, this.container.clientHeight);
+
+    this.renderer = new THREE.WebGLRenderer({
+      antialias: !this.isSoftwareGl && !this.isMobileActive,
+      powerPreference: 'high-performance',
+    });
+    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = 1.1;
+    this.renderer.setPixelRatio(
+      this.isSoftwareGl || this.isMobileActive ? 1 : Math.min(window.devicePixelRatio, 2)
+    );
+    this.renderer.setSize(width, height);
+    this.renderer.setClearColor(0x04060b, 1);
+
+    this.container.appendChild(this.renderer.domElement);
+
+    this.scene = new THREE.Scene();
+    this.scene.background = new THREE.Color(0x04060b);
+    this.scene.fog = new THREE.FogExp2(0x04060b, 0.000038);
+
+    const pmrem = new THREE.PMREMGenerator(this.renderer);
+    this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+    pmrem.dispose();
+
+    this.camera = new THREE.PerspectiveCamera(52, width / height, 0.15, 38000);
+    this.camera.position.set(0, 48, 96);
+
+    this.controls = new OrbitControls(this.camera, this.renderer.domElement);
+    this.controls.enableDamping = !this.isSoftwareGl;
+    this.controls.dampingFactor = 0.065;
+    this.controls.rotateSpeed = 0.8;
+    this.controls.zoomSpeed = 1.25;
+    this.controls.panSpeed = 0.9;
+    this.controls.zoomToCursor = true;
+    this.controls.touches = {
+      ONE: THREE.TOUCH.ROTATE,
+      TWO: THREE.TOUCH.DOLLY_PAN,
+    };
+    this.controls.minDistance = MIN_CAMERA_DISTANCE;
+    this.controls.maxDistance = MAX_CAMERA_DISTANCE;
+    this.controls.addEventListener('start', () => {
+      this.flyDistanceTarget = null;
+      this.flyTargetPos = null;
+      if (this.lastPointerButton === 2) {
+        this.followSelectedId = null;
+      }
+    });
+
+    const hemi = new THREE.HemisphereLight(0x60a5fa, 0x0f172a, 0.78);
+    const key = new THREE.DirectionalLight(0xfff4e0, 1.5);
+    key.position.set(18, 28, 22);
+    const rim = new THREE.DirectionalLight(0x38bdf8, 0.65);
+    rim.position.set(-20, -10, -18);
+    this.scene.add(hemi, key, rim);
+
+    this.glowTexture = createGlowSpriteTexture();
+    this.starGeometry = new THREE.SphereGeometry(1, 24, 24);
+    this.planetGeometry = new THREE.SphereGeometry(1, 20, 20);
+    this.ringGeometry = new THREE.RingGeometry(1.42, 2.38, 40);
+    this.accretionGeometry = new THREE.RingGeometry(1.05, 3.6, 48, 4);
+    this.lensingGeometry = new THREE.PlaneGeometry(4.4, 4.4);
+    this.supernovaGeometry = new THREE.SphereGeometry(1, 24, 24);
+
+    this.buildDeepBackground();
+    this.buildUnifiedStarCloud();
+    this.buildGpuGalaxyHybridLayer();
+    this.buildMobileImpostorLayer();
+    this.buildFilamentGuides();
+    this.buildDarkMatterRings();
+    this.buildBrushReticle();
+    this.buildSelectionRing();
+    this.buildHeroPlanetRig();
+
+    this.scene.add(
+      this.backgroundGroup,
+      this.starDetailGroup,
+      this.mobileLensGroup,
+      this.heroPlanetGroup
+    );
+
+    if (!this.isSoftwareGl) {
+      this.initPostProcessing(width, height);
+    }
+  }
+
+  private initPostProcessing(width: number, height: number): void {
+    this.composer = new EffectComposer(this.renderer);
+    this.composer.addPass(new RenderPass(this.scene, this.camera));
+
+    this.lensingPass = new ShaderPass(createGravitationalLensingPassShader());
+    this.composer.addPass(this.lensingPass);
+
+    this.bloomPass = new UnrealBloomPass(
+      new THREE.Vector2(width, height),
+      this.graphicsConfig.bloomStrength,
+      0.36,
+      0.78
+    );
+    this.composer.addPass(this.bloomPass);
+
+    this.chromaticPass = new ShaderPass(createChromaticVignettePassShader());
+    this.composer.addPass(this.chromaticPass);
+
+    this.composer.addPass(new OutputPass());
+    this.renderer.compile(this.scene, this.camera);
+  }
+
+  private buildDeepBackground(): void {
+    // Procedural FBM Deep Space Nebula Backdrop Dome
+    const domeGeo = new THREE.SphereGeometry(28000, 32, 20);
+    this.nebulaMat = createNebulaBackdropMaterial();
+    this.nebulaMat.uniforms.uGravLenses.value = this.gravLensPosArr;
+    this.nebulaMat.uniforms.uGravLensParams.value = this.gravLensParamArr;
+    this.nebulaMesh = new THREE.Mesh(domeGeo, this.nebulaMat);
+    this.nebulaMesh.frustumCulled = false;
+    this.backgroundGroup.add(this.nebulaMesh);
+
+    const bgCount = 2400;
+    const positions = new Float32Array(bgCount * 3);
+    const colors = new Float32Array(bgCount * 3);
+    const sizes = new Float32Array(bgCount);
+    const temps = new Float32Array(bgCount);
+    const flags = new Float32Array(bgCount * 3);
+
+    for (let i = 0; i < bgCount; i += 1) {
+      const r = 11500 + Math.random() * 6500;
+      const theta = Math.random() * Math.PI * 2;
+      const phi = Math.acos(2 * Math.random() - 1);
+      positions[i * 3] = r * Math.sin(phi) * Math.cos(theta);
+      positions[i * 3 + 1] = r * Math.cos(phi);
+      positions[i * 3 + 2] = r * Math.sin(phi) * Math.sin(theta);
+
+      colors[i * 3] = 0.74;
+      colors[i * 3 + 1] = 0.82;
+      colors[i * 3 + 2] = 0.98;
+      sizes[i] = 0.65 + Math.random() * 1.15;
+      temps[i] = 5500;
+      flags[i * 3] = 0;
+      flags[i * 3 + 1] = 0.1;
+      flags[i * 3 + 2] = 0;
+    }
+
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+    geo.setAttribute('aSize', new THREE.BufferAttribute(sizes, 1));
+    geo.setAttribute('aTemp', new THREE.BufferAttribute(temps, 1));
+    geo.setAttribute('aFlags', new THREE.BufferAttribute(flags, 3));
+
+    const mat = createCosmicParticleMaterial(2.4);
+    mat.uniforms.uPixelRatio.value = this.renderer.getPixelRatio();
+    mat.uniforms.uOpacity.value = 0.42;
+    mat.uniforms.uBrightness.value = 0.75;
+    mat.uniforms.uDiffractionSpikes.value = 0.0;
+    mat.uniforms.uGravLenses.value = this.gravLensPosArr;
+    mat.uniforms.uGravLensParams.value = this.gravLensParamArr;
+    this.bgStarsMat = mat;
+
+    const pts = new THREE.Points(geo, mat);
+    pts.frustumCulled = false;
+    this.backgroundGroup.add(pts);
+  }
+
+  private buildUnifiedStarCloud(): void {
+    this.allStarsGeo = new THREE.BufferGeometry();
+    const posAttr = new THREE.BufferAttribute(new Float32Array(MAX_TOTAL_STARS * 3), 3);
+    posAttr.setUsage(THREE.DynamicDrawUsage);
+    const colAttr = new THREE.BufferAttribute(new Float32Array(MAX_TOTAL_STARS * 3), 3);
+    colAttr.setUsage(THREE.DynamicDrawUsage);
+    const sizeAttr = new THREE.BufferAttribute(new Float32Array(MAX_TOTAL_STARS), 1);
+    sizeAttr.setUsage(THREE.DynamicDrawUsage);
+    const tempAttr = new THREE.BufferAttribute(new Float32Array(MAX_TOTAL_STARS), 1);
+    tempAttr.setUsage(THREE.DynamicDrawUsage);
+    const flagsAttr = new THREE.BufferAttribute(new Float32Array(MAX_TOTAL_STARS * 3), 3);
+    flagsAttr.setUsage(THREE.DynamicDrawUsage);
+
+    this.allStarsGeo.setAttribute('position', posAttr);
+    this.allStarsGeo.setAttribute('color', colAttr);
+    this.allStarsGeo.setAttribute('aSize', sizeAttr);
+    this.allStarsGeo.setAttribute('aTemp', tempAttr);
+    this.allStarsGeo.setAttribute('aFlags', flagsAttr);
+    this.allStarsGeo.setDrawRange(0, 0);
+
+    this.allStarsMat = createCosmicParticleMaterial(1.0);
+    this.allStarsMat.uniforms.uPixelRatio.value = this.renderer.getPixelRatio();
+    this.allStarsMat.uniforms.uOpacity.value = 1.0;
+    this.allStarsMat.uniforms.uGravLenses.value = this.gravLensPosArr;
+    this.allStarsMat.uniforms.uGravLensParams.value = this.gravLensParamArr;
+
+    this.allStarsPoints = new THREE.Points(this.allStarsGeo, this.allStarsMat);
+    this.allStarsPoints.frustumCulled = false;
+    this.scene.add(this.allStarsPoints);
+  }
+
+  private buildGpuGalaxyHybridLayer(): void {
+    // 64x64 RGBA32F DataTextures storing up to 4096 galaxy anchors, spin, tidal vectors, and morphology
+    const makeDataTex = (buf: Float32Array) => {
+      const tex = new THREE.DataTexture(
+        buf,
+        GAL_TEX_SIZE,
+        GAL_TEX_SIZE,
+        THREE.RGBAFormat,
+        THREE.FloatType
+      );
+      tex.minFilter = THREE.NearestFilter;
+      tex.magFilter = THREE.NearestFilter;
+      tex.generateMipmaps = false;
+      return tex;
+    };
+
+    this.galTexA = makeDataTex(this.galTexAData);
+    this.galTexB = makeDataTex(this.galTexBData);
+    this.galTexC = makeDataTex(this.galTexCData);
+    this.galTexD = makeDataTex(this.galTexDData);
+
+    const starPoolSize = this.isSoftwareGl ? 48000 : MAX_GPU_GALAXY_STARS;
+    this.gpuMaxPoolSize = starPoolSize;
+    this.gpuPoolGalIndices = new Int32Array(starPoolSize).fill(-1);
+    this.gpuPoolSlotIndices = new Int32Array(starPoolSize).fill(-1);
+
+    // 35 bytes/vertex packed layout:
+    // position (12B Float32x3) + color (3B Uint8x3 norm) + aGalOrbit (16B Float32x4) + aProps (4B Uint8x4 norm)
+    this.gpuGalaxyGeo = new THREE.BufferGeometry();
+    const posStub = new THREE.BufferAttribute(new Float32Array(starPoolSize * 3), 3);
+    const colAttr = new THREE.BufferAttribute(new Uint8Array(starPoolSize * 3), 3, true);
+    const orbitAttr = new THREE.BufferAttribute(new Float32Array(starPoolSize * 4), 4);
+    const propsAttr = new THREE.BufferAttribute(new Uint8Array(starPoolSize * 4), 4, true);
+    propsAttr.setUsage(THREE.DynamicDrawUsage);
+
+    const orbitArr = orbitAttr.array as Float32Array;
+    for (let i = 0; i < starPoolSize; i += 1) {
+      orbitArr[i * 4] = -1;
+    }
+
+    this.gpuGalaxyGeo.setAttribute('position', posStub);
+    this.gpuGalaxyGeo.setAttribute('color', colAttr);
+    this.gpuGalaxyGeo.setAttribute('aGalOrbit', orbitAttr);
+    this.gpuGalaxyGeo.setAttribute('aProps', propsAttr);
+    this.gpuGalaxyGeo.setDrawRange(0, 0);
+
+    this.gpuGalaxyMat = createGpuGalaxyStarsMaterial(GAL_TEX_SIZE);
+    this.gpuGalaxyMat.uniforms.uGalTexA.value = this.galTexA;
+    this.gpuGalaxyMat.uniforms.uGalTexB.value = this.galTexB;
+    this.gpuGalaxyMat.uniforms.uGalTexC.value = this.galTexC;
+    this.gpuGalaxyMat.uniforms.uGalTexD.value = this.galTexD;
+    this.gpuGalaxyMat.uniforms.uPixelRatio.value = this.renderer.getPixelRatio();
+    this.gpuGalaxyMat.uniforms.uGravLenses.value = this.gravLensPosArr;
+    this.gpuGalaxyMat.uniforms.uGravLensParams.value = this.gravLensParamArr;
+
+    this.gpuGalaxyPoints = new THREE.Points(this.gpuGalaxyGeo, this.gpuGalaxyMat);
+    this.gpuGalaxyPoints.frustumCulled = false;
+    this.scene.add(this.gpuGalaxyPoints);
+
+    // Spiral Galaxy Dust Lanes & HII Nebula Clouds
+    const dustCount = this.isSoftwareGl ? 4000 : MAX_DUST_CLOUDS;
+    this.spiralDustGeo = new THREE.BufferGeometry();
+    const dPos = new THREE.BufferAttribute(new Float32Array(dustCount * 3), 3);
+    const dCol = new THREE.BufferAttribute(new Float32Array(dustCount * 3), 3);
+    const dGalIdx = new THREE.BufferAttribute(new Float32Array(dustCount), 1);
+    const dOrbit = new THREE.BufferAttribute(new Float32Array(dustCount * 4), 4);
+    const dProps = new THREE.BufferAttribute(new Float32Array(dustCount * 3), 3);
+    (dGalIdx.array as Float32Array).fill(-1);
+
+    this.spiralDustGeo.setAttribute('position', dPos);
+    this.spiralDustGeo.setAttribute('color', dCol);
+    this.spiralDustGeo.setAttribute('aGalIdx', dGalIdx);
+    this.spiralDustGeo.setAttribute('aLocalOrbit', dOrbit);
+    this.spiralDustGeo.setAttribute('aCloudProps', dProps);
+    this.spiralDustGeo.setDrawRange(0, 0);
+
+    this.spiralDustMat = createSpiralDustMaterial(GAL_TEX_SIZE);
+    this.spiralDustMat.uniforms.uGalTexA.value = this.galTexA;
+    this.spiralDustMat.uniforms.uGalTexB.value = this.galTexB;
+    this.spiralDustMat.uniforms.uGalTexC.value = this.galTexC;
+    this.spiralDustMat.uniforms.uGalTexD.value = this.galTexD;
+    this.spiralDustMat.uniforms.uPixelRatio.value = this.renderer.getPixelRatio();
+    this.spiralDustMat.uniforms.uGravLenses.value = this.gravLensPosArr;
+    this.spiralDustMat.uniforms.uGravLensParams.value = this.gravLensParamArr;
+
+    this.spiralDustPoints = new THREE.Points(this.spiralDustGeo, this.spiralDustMat);
+    this.spiralDustPoints.frustumCulled = false;
+    this.spiralDustPoints.renderOrder = 2;
+    this.scene.add(this.spiralDustPoints);
+  }
+
+  private buildMobileImpostorLayer(): void {
+    this.impostorAtlas = createGalaxyImpostorAtlas();
+    this.mobileImpostorGeo = new THREE.BufferGeometry();
+
+    const posAttr = new THREE.BufferAttribute(new Float32Array(MAX_MOBILE_IMPOSTORS * 3), 3);
+    posAttr.setUsage(THREE.DynamicDrawUsage);
+    const colAttr = new THREE.BufferAttribute(new Float32Array(MAX_MOBILE_IMPOSTORS * 3), 3);
+    colAttr.setUsage(THREE.DynamicDrawUsage);
+    const paramsAttr = new THREE.BufferAttribute(new Float32Array(MAX_MOBILE_IMPOSTORS * 4), 4);
+    paramsAttr.setUsage(THREE.DynamicDrawUsage);
+    const tiltAttr = new THREE.BufferAttribute(new Float32Array(MAX_MOBILE_IMPOSTORS * 3), 3);
+    tiltAttr.setUsage(THREE.DynamicDrawUsage);
+    const tiltArr = tiltAttr.array as Float32Array;
+    for (let i = 0; i < MAX_MOBILE_IMPOSTORS; i += 1) {
+      tiltArr[i * 3 + 1] = 1.0;
+    }
+
+    this.mobileImpostorGeo.setAttribute('position', posAttr);
+    this.mobileImpostorGeo.setAttribute('color', colAttr);
+    this.mobileImpostorGeo.setAttribute('aGalParams', paramsAttr);
+    this.mobileImpostorGeo.setAttribute('aGalTilt', tiltAttr);
+    this.mobileImpostorGeo.setDrawRange(0, 0);
+
+    this.mobileImpostorMat = createMobileImpostorMaterial(this.impostorAtlas);
+    this.mobileImpostorMat.uniforms.uGravLenses.value = this.gravLensPosArr;
+    this.mobileImpostorMat.uniforms.uGravLensParams.value = this.gravLensParamArr;
+    this.mobileImpostorPoints = new THREE.Points(this.mobileImpostorGeo, this.mobileImpostorMat);
+    this.mobileImpostorPoints.frustumCulled = false;
+    this.mobileImpostorPoints.visible = false;
+    this.scene.add(this.mobileImpostorPoints);
+
+    // Lightweight Gravitational Lensing Einstein Ring Pool for Mobile Mode
+    for (let i = 0; i < MAX_POST_LENSES; i += 1) {
+      const mat = createLensingRingMaterial();
+      const mesh = new THREE.Mesh(this.lensingGeometry, mat);
+      mesh.visible = false;
+      mesh.frustumCulled = false;
+      this.mobileLensGroup.add(mesh);
+      this.mobileLensSprites.push({ mesh, mat });
+    }
+    this.mobileLensGroup.visible = false;
+  }
+
+  private buildFilamentGuides(): void {
+    const maxPairs = 9600;
+    this.filamentGeo = new THREE.BufferGeometry();
+    const linePos = new THREE.BufferAttribute(new Float32Array(maxPairs * 6), 3);
+    linePos.setUsage(THREE.DynamicDrawUsage);
+    this.filamentGeo.setAttribute('position', linePos);
+    this.filamentGeo.setDrawRange(0, 0);
+
+    this.filamentMat = new THREE.LineBasicMaterial({
+      color: 0x4f46e5,
+      transparent: true,
+      opacity: 0.12,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    this.filamentLines = new THREE.LineSegments(this.filamentGeo, this.filamentMat);
+    this.filamentLines.frustumCulled = false;
+    this.scene.add(this.filamentLines);
+  }
+
+  private buildDarkMatterRings(): void {
+    const totalVertices = MAX_HALO_GALAXIES * RINGS_PER_GALAXY * RING_SEGMENTS * 2;
+    this.darkMatterGeo = new THREE.BufferGeometry();
+    const posAttr = new THREE.BufferAttribute(new Float32Array(totalVertices * 3), 3);
+    posAttr.setUsage(THREE.DynamicDrawUsage);
+    const colAttr = new THREE.BufferAttribute(new Float32Array(totalVertices * 3), 3);
+    colAttr.setUsage(THREE.DynamicDrawUsage);
+
+    this.darkMatterGeo.setAttribute('position', posAttr);
+    this.darkMatterGeo.setAttribute('color', colAttr);
+    this.darkMatterGeo.setDrawRange(0, 0);
+
+    this.darkMatterMat = new THREE.LineBasicMaterial({
+      vertexColors: true,
+      transparent: true,
+      opacity: 0.48,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    this.darkMatterLines = new THREE.LineSegments(this.darkMatterGeo, this.darkMatterMat);
+    this.darkMatterLines.frustumCulled = false;
+    this.darkMatterLines.visible = false;
+    this.scene.add(this.darkMatterLines);
+  }
+
+  private buildBrushReticle(): void {
+    this.brushReticle = new THREE.Group();
+    const outerGeo = new THREE.RingGeometry(0.92, 1.0, 48);
+    const outerMat = new THREE.MeshBasicMaterial({
+      color: 0x38bdf8,
+      side: THREE.DoubleSide,
+      transparent: true,
+      opacity: 0.72,
+      depthWrite: false,
+    });
+    const innerGeo = new THREE.RingGeometry(0.18, 0.22, 32);
+    const innerMat = new THREE.MeshBasicMaterial({
+      color: 0xfbbf24,
+      side: THREE.DoubleSide,
+      transparent: true,
+      opacity: 0.88,
+      depthWrite: false,
+    });
+    this.brushReticle.add(new THREE.Mesh(outerGeo, outerMat), new THREE.Mesh(innerGeo, innerMat));
+    this.brushReticle.visible = false;
+    this.scene.add(this.brushReticle);
+  }
+
+  private buildSelectionRing(): void {
+    const geo = new THREE.RingGeometry(1.15, 1.32, 48);
+    const mat = new THREE.MeshBasicMaterial({
+      color: 0x38bdf8,
+      side: THREE.DoubleSide,
+      transparent: true,
+      opacity: 0.92,
+      depthWrite: false,
+    });
+    this.selectionRing = new THREE.Mesh(geo, mat);
+    this.selectionRing.visible = false;
+    this.scene.add(this.selectionRing);
+
+    const pGeo = new THREE.RingGeometry(1.35, 1.62, 36);
+    const pMat = new THREE.MeshBasicMaterial({
+      color: 0xfbbf24,
+      side: THREE.DoubleSide,
+      transparent: true,
+      opacity: 0.95,
+      depthWrite: false,
+    });
+    this.planetSelectionRing = new THREE.Mesh(pGeo, pMat);
+    this.planetSelectionRing.visible = false;
+    this.scene.add(this.planetSelectionRing);
+  }
+
+  private buildHeroPlanetRig(): void {
+    this.heroSphereGeo = new THREE.SphereGeometry(1, 96, 64);
+    this.heroCloudGeo = new THREE.SphereGeometry(1, 64, 48);
+    this.heroRingGeo = new THREE.RingGeometry(1.38, 2.42, 72);
+
+    this.heroTerrainMat = createPlanetTerrainMaterial();
+    this.heroTerrainMesh = new THREE.Mesh(this.heroSphereGeo, this.heroTerrainMat);
+    this.heroTerrainMesh.frustumCulled = false;
+
+    this.heroCloudMat = createPlanetCloudMaterial();
+    this.heroCloudMesh = new THREE.Mesh(this.heroCloudGeo, this.heroCloudMat);
+    this.heroCloudMesh.renderOrder = 3;
+    this.heroCloudMesh.frustumCulled = false;
+
+    this.heroAtmoLimbMat = createPlanetAtmosphereDomeMaterial(false);
+    this.heroAtmoLimbMesh = new THREE.Mesh(this.heroCloudGeo, this.heroAtmoLimbMat);
+    this.heroAtmoLimbMesh.renderOrder = 4;
+    this.heroAtmoLimbMesh.frustumCulled = false;
+
+    this.heroSkyDomeMat = createPlanetAtmosphereDomeMaterial(true);
+    this.heroSkyDomeMesh = new THREE.Mesh(this.heroCloudGeo, this.heroSkyDomeMat);
+    this.heroSkyDomeMesh.renderOrder = 5;
+    this.heroSkyDomeMesh.frustumCulled = false;
+
+    this.heroRingMat = new THREE.MeshStandardMaterial({
+      map: getPlanetRingTexture(),
+      color: 0xf1f5f9,
+      roughness: 0.58,
+      metalness: 0.08,
+      side: THREE.DoubleSide,
+      transparent: true,
+      opacity: 0.86,
+      depthWrite: false,
+    });
+    this.heroRingMesh = new THREE.Mesh(this.heroRingGeo, this.heroRingMat);
+    this.heroRingMesh.rotation.x = Math.PI * 0.44;
+    this.heroRingMesh.frustumCulled = false;
+
+    this.heroPlanetGroup.add(
+      this.heroTerrainMesh,
+      this.heroCloudMesh,
+      this.heroAtmoLimbMesh,
+      this.heroSkyDomeMesh,
+      this.heroRingMesh
+    );
+    this.heroPlanetGroup.visible = false;
+  }
+
+  private bindEvents(): void {
+    const dom = this.renderer.domElement;
+    dom.addEventListener('webglcontextlost', this.handleContextLost);
+    dom.addEventListener('pointerdown', this.handlePointerDown);
+    dom.addEventListener('pointermove', this.handlePointerMove);
+    dom.addEventListener('dblclick', this.handleDoubleClick);
+    dom.addEventListener('wheel', this.handleWheel, { passive: true });
+    window.addEventListener('pointerup', this.handlePointerUp);
+    window.addEventListener('resize', this.handleResize);
+  }
+
+  private handleContextLost = (e: Event): void => {
+    e.preventDefault();
+    this.onContextLost?.();
+  };
+
+  private updateNdcAndPlane(clientX: number, clientY: number): boolean {
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    _mouseNdc.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+    _mouseNdc.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+    _raycaster.setFromCamera(_mouseNdc, this.camera);
+
+    _planeNormal.copy(this.camera.position).sub(this.controls.target).normalize();
+    _paintPlane.setFromNormalAndCoplanarPoint(_planeNormal, this.controls.target);
+    return _raycaster.ray.intersectPlane(_paintPlane, _hitPoint) !== null;
+  }
+
+  private computeReticleRadius(): number {
+    const { penType, thickness } = this.penConfig;
+    if (penType === 'single_star' || penType === 'planetary_system' || penType === 'black_hole') {
+      return Math.max(0.28, 0.55 * thickness);
+    }
+    if (penType === 'open_cluster') return 7.8 * thickness;
+    if (penType === 'globular_cluster') return 4.8 * thickness;
+    if (penType === 'ultracompact_dwarf') return 2.4 * thickness;
+    if (penType === 'dwarf_galaxy') return 7.5 * thickness;
+    if (
+      penType === 'spiral_galaxy' ||
+      penType === 'barred_galaxy' ||
+      penType === 'elliptical_galaxy'
+    ) {
+      return 24 * thickness;
+    }
+    return 58 * thickness;
+  }
+
+  private handleWheel = (e: WheelEvent): void => {
+    if (this.engine.planetViewMode !== 'planet_surface') return;
+    this.surfaceFov = THREE.MathUtils.clamp(this.surfaceFov + e.deltaY * 0.025, 28, 76);
+    if (Math.abs(this.camera.fov - this.surfaceFov) > 0.05) {
+      this.camera.fov = this.surfaceFov;
+      this.camera.updateProjectionMatrix();
+    }
+  };
+
+  private handlePointerDown = (e: PointerEvent): void => {
+    this.pointerDownPos = { x: e.clientX, y: e.clientY };
+    this.lastPointerButton =
+      e.button === 2 || e.shiftKey || (!e.isPrimary && e.pointerType === 'touch') ? 2 : e.button;
+
+    if (this.engine.planetViewMode === 'planet_surface') {
+      this.surfaceDragActive = true;
+      this.surfaceDragLast = { x: e.clientX, y: e.clientY };
+      this.renderer.domElement.style.cursor = 'grabbing';
+      return;
+    }
+
+    if (this.activeTool === 'paint' && (e.button === 0 || e.pointerType === 'touch')) {
+      if (!this.updateNdcAndPlane(e.clientX, e.clientY)) return;
+      this.isPaintingStroke = true;
+      this.lastStrokeWorldPos.copy(_hitPoint);
+      this.lastStrokeTime = performance.now();
+      this.engine.beginPenStroke();
+
+      const vel = this.computeDefaultPlacementVelocity(_hitPoint);
+      this.engine.placeWithPen(
+        this.penConfig,
+        [_hitPoint.x, _hitPoint.y, _hitPoint.z],
+        vel,
+        false
+      );
+      this.emitTelemetryNow();
+    }
+  };
+
+  private handlePointerMove = (e: PointerEvent): void => {
+    if (this.engine.planetViewMode === 'planet_surface') {
+      this.brushReticle.visible = false;
+      if (this.surfaceDragActive) {
+        const dx = e.clientX - this.surfaceDragLast.x;
+        const dy = e.clientY - this.surfaceDragLast.y;
+        this.surfaceDragLast = { x: e.clientX, y: e.clientY };
+        this.surfaceAzimuthRad =
+          ((this.surfaceAzimuthRad - dx * 0.0042) % (Math.PI * 2) + Math.PI * 2) %
+          (Math.PI * 2);
+        this.surfaceElevationRad = THREE.MathUtils.clamp(
+          this.surfaceElevationRad + dy * 0.0042,
+          THREE.MathUtils.degToRad(-6),
+          THREE.MathUtils.degToRad(88)
+        );
+      }
+      return;
+    }
+
+    if (this.activeTool !== 'paint') {
+      this.brushReticle.visible = false;
+      return;
+    }
+
+    if (!this.updateNdcAndPlane(e.clientX, e.clientY)) {
+      this.brushReticle.visible = false;
+      return;
+    }
+
+    const reticleRadius = this.computeReticleRadius();
+    this.brushReticle.visible = true;
+    this.brushReticle.position.copy(_hitPoint);
+    this.brushReticle.quaternion.copy(this.camera.quaternion);
+    this.brushReticle.scale.setScalar(reticleRadius);
+
+    if (this.isPaintingStroke) {
+      const now = performance.now();
+      const moveDist = _hitPoint.distanceTo(this.lastStrokeWorldPos);
+      const minSpacing = Math.max(2.0, reticleRadius * 0.45);
+
+      if (moveDist >= minSpacing && now - this.lastStrokeTime > 45) {
+        const dtSec = Math.max(0.016, (now - this.lastStrokeTime) / 1000);
+        _vec3A.copy(_hitPoint).sub(this.lastStrokeWorldPos).divideScalar(dtSec).multiplyScalar(0.25);
+        if (_vec3A.length() > 6.5) _vec3A.setLength(6.5);
+
+        this.engine.placeWithPen(
+          this.penConfig,
+          [_hitPoint.x, _hitPoint.y, _hitPoint.z],
+          [_vec3A.x, _vec3A.y, _vec3A.z],
+          true
+        );
+
+        this.lastStrokeWorldPos.copy(_hitPoint);
+        this.lastStrokeTime = now;
+        this.emitTelemetryNow();
+      }
+    }
+  };
+
+  private handlePointerUp = (e: PointerEvent): void => {
+    if (this.engine.planetViewMode === 'planet_surface') {
+      this.surfaceDragActive = false;
+      this.renderer.domElement.style.cursor = 'grab';
+      if (e.button === 0 || e.pointerType === 'touch') {
+        const dx = e.clientX - this.pointerDownPos.x;
+        const dy = e.clientY - this.pointerDownPos.y;
+        const tapThresholdSq = e.pointerType === 'touch' ? 144 : 36;
+        if (dx * dx + dy * dy < tapThresholdSq) {
+          this.handleObjectPick(e.clientX, e.clientY, e.pointerType === 'touch', true);
+        }
+      }
+      return;
+    }
+
+    if (this.isPaintingStroke) {
+      this.isPaintingStroke = false;
+      return;
+    }
+
+    if (this.activeTool === 'orbit' && (e.button === 0 || e.pointerType === 'touch')) {
+      const dx = e.clientX - this.pointerDownPos.x;
+      const dy = e.clientY - this.pointerDownPos.y;
+      const tapThresholdSq = e.pointerType === 'touch' ? 144 : 25;
+      if (dx * dx + dy * dy < tapThresholdSq) {
+        this.handleObjectPick(e.clientX, e.clientY, e.pointerType === 'touch');
+      }
+    }
+  };
+
+  private handleDoubleClick = (e: MouseEvent): void => {
+    if (this.engine.planetViewMode === 'planet_surface') {
+      const hit = this.handleObjectPick(e.clientX, e.clientY, false, true);
+      if (!hit || !this.engine.inspectedId) return;
+      if (
+        this.engine.inspectedKind === 'star' &&
+        this.engine.selectedPlanetId &&
+        !(
+          this.engine.inspectedId === this.trackedPlanetStarId &&
+          this.engine.selectedPlanetId === this.trackedPlanetId
+        )
+      ) {
+        this.enterPlanetOrbit(this.engine.inspectedId, this.engine.selectedPlanetId);
+      } else {
+        this.exitPlanetView(false);
+        this.focusOnInspected();
+      }
+      return;
+    }
+
+    if (this.activeTool !== 'orbit') return;
+    this.handleObjectPick(e.clientX, e.clientY, false);
+    if (this.engine.inspectedId) {
+      this.focusOnInspected();
+    }
+  };
+
+  private computeDefaultPlacementVelocity(pos: THREE.Vector3): [number, number, number] {
+    const r = Math.hypot(pos.x, pos.z);
+    if (r < 0.5) return [0, 0, 0];
+    const spd = 1.6;
+    return [(-pos.z / r) * spd, 0, (pos.x / r) * spd];
+  }
+
+  private handleObjectPick(
+    clientX: number,
+    clientY: number,
+    isTouch = false,
+    preserveOnMiss = false
+  ): boolean {
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    if (
+      clientX < rect.left ||
+      clientX > rect.right ||
+      clientY < rect.top ||
+      clientY > rect.bottom
+    ) {
+      return false;
+    }
+    _mouseNdc.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+    _mouseNdc.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+
+    const inSurface = this.engine.planetViewMode === 'planet_surface';
+    const camDist = this.camera.position.distanceTo(this.controls.target);
+
+    // 1. Extreme Close-Range 3D Planet Raycast + Sky Sibling Planet Projection
+    if ((camDist < PLANET_VISIBILITY_MAX_DIST || inSurface) && this.pickFilter !== 'galaxy') {
+      this.planetPickScratch.length = 0;
+      for (const bundle of this.detailBundles.values()) {
+        if (!bundle.planetsGroup.visible) continue;
+        for (let p = 0; p < bundle.planetMeshes.length; p += 1) {
+          const pm = bundle.planetMeshes[p];
+          const uData = pm.userData as { starId?: string; planetId?: string };
+          if (
+            inSurface &&
+            uData.starId === this.trackedPlanetStarId &&
+            uData.planetId === this.trackedPlanetId
+          ) {
+            continue;
+          }
+          if (pm.visible) this.planetPickScratch.push(pm);
+        }
+      }
+      if (this.planetPickScratch.length > 0) {
+        _raycaster.setFromCamera(_mouseNdc, this.camera);
+        const hits = _raycaster.intersectObjects(this.planetPickScratch, false);
+        if (hits.length > 0) {
+          const hitData = hits[0].object.userData as { starId?: string; planetId?: string };
+          if (hitData?.starId && hitData?.planetId) {
+            this.engine.inspectedKind = 'star';
+            this.engine.inspectedId = hitData.starId;
+            this.engine.selectedPlanetId = hitData.planetId;
+            this.onPlanetPicked?.(hitData.starId, hitData.planetId);
+            this.emitTelemetryNow();
+            return true;
+          }
+        }
+      }
+
+      if (inSurface && this.trackedPlanetStarId) {
+        const hostStar = this.engine.stars.find((s) => s.id === this.trackedPlanetStarId);
+        if (hostStar) {
+          let bestPlanetId: string | null = null;
+          let bestPlanetScore = (isTouch ? 1.45 : 1.0) * 0.055;
+          for (const p of hostStar.planets) {
+            if (p.id === this.trackedPlanetId) continue;
+            this.computePlanetWorldPos(hostStar, p, _vec3A);
+            _vec3A.project(this.camera);
+            if (_vec3A.z > 1 || _vec3A.z < -1) continue;
+            const d = Math.hypot(_vec3A.x - _mouseNdc.x, _vec3A.y - _mouseNdc.y);
+            if (d < bestPlanetScore) {
+              bestPlanetScore = d;
+              bestPlanetId = p.id;
+            }
+          }
+          if (bestPlanetId) {
+            this.engine.inspectedKind = 'star';
+            this.engine.inspectedId = hostStar.id;
+            this.engine.selectedPlanetId = bestPlanetId;
+            this.onPlanetPicked?.(hostStar.id, bestPlanetId);
+            this.emitTelemetryNow();
+            return true;
+          }
+        }
+      }
+    }
+
+    const preferStar =
+      inSurface ||
+      this.pickFilter === 'star' ||
+      (this.pickFilter === 'auto' && camDist < 120);
+
+    let bestId: string | null = null;
+    let bestKind: 'star' | 'galaxy' | null = null;
+    let bestWinnerDist = Infinity;
+    const hitPad = isTouch ? 1.45 : 1.0;
+
+    if (preferStar) {
+      let bestScore = (camDist < 4.0 ? 0.1 : 0.075) * hitPad;
+      for (const s of this.engine.stars) {
+        _vec3A.set(s.x, s.y, s.z);
+        const worldDist = _vec3A.distanceTo(this.camera.position);
+        if (!inSurface && worldDist > camDist * 2.6 + 80) continue;
+        _vec3A.project(this.camera);
+        if (_vec3A.z > 1 || _vec3A.z < -1) continue;
+        const d = Math.hypot(_vec3A.x - _mouseNdc.x, _vec3A.y - _mouseNdc.y);
+        if (d < bestScore) {
+          bestScore = d;
+          bestWinnerDist = d;
+          bestId = s.id;
+          bestKind = 'star';
+        }
+      }
+
+      // O(1)-bucketed screen-ray virtual star picking (works on both Desktop & Mobile 3D Hybrid)
+      if (
+        this.gpuActiveStarDrawCount > 0 &&
+        (inSurface || this.pickFilter === 'star' || camDist < 120)
+      ) {
+        _raycaster.setFromCamera(_mouseNdc, this.camera);
+        const rayOrigin = {
+          x: _raycaster.ray.origin.x,
+          y: _raycaster.ray.origin.y,
+          z: _raycaster.ray.origin.z,
+        };
+        const rayDir = {
+          x: _raycaster.ray.direction.x,
+          y: _raycaster.ray.direction.y,
+          z: _raycaster.ray.direction.z,
+        };
+        const projectToNdc = (wx: number, wy: number, wz: number) => {
+          _vec3A.set(wx, wy, wz).project(this.camera);
+          return { nx: _vec3A.x, ny: _vec3A.y, nz: _vec3A.z };
+        };
+
+        let bestGpuGalIdx = -1;
+        let bestGpuSlotIdx = -1;
+
+        for (let gi = 0; gi < this.engine.galaxies.length; gi += 1) {
+          const g = this.engine.galaxies[gi];
+          if (!this.gpuGalAllocMap.has(gi)) continue;
+          const distCam = Math.hypot(
+            g.x - this.camera.position.x,
+            g.y - this.camera.position.y,
+            g.z - this.camera.position.z
+          );
+          if (!inSurface && distCam > Math.max(260, camDist * 2.5 + g.radius * 2.5)) continue;
+          _vec3A.set(g.x, g.y, g.z).project(this.camera);
+          if (_vec3A.z > 1 || _vec3A.z < -1) continue;
+          const ndcRadius = (g.radius * 1.45) / Math.max(4, distCam * 0.65);
+          if (
+            Math.hypot(_vec3A.x - _mouseNdc.x, _vec3A.y - _mouseNdc.y) >
+            ndcRadius + 0.14 * hitPad
+          ) {
+            continue;
+          }
+
+          let tDx = 0;
+          let tDy = 0;
+          let tDz = 0;
+          let tStr = 0;
+          const pIdx = this.engine.interactingNeighborIdx[gi];
+          if (pIdx >= 0 && this.engine.galaxies[pIdx]) {
+            const p = this.engine.galaxies[pIdx];
+            const len = Math.hypot(p.x - g.x, p.y - g.y, p.z - g.z) || 1;
+            tDx = (p.x - g.x) / len;
+            tDy = (p.y - g.y) / len;
+            tDz = (p.z - g.z) / len;
+            tStr = g.tidalHeat ?? 0;
+          }
+
+          const picked = pickGalaxyVirtualStarByScreen(
+            g,
+            this.engine.galSpinPhase[gi] ?? 0,
+            rayOrigin,
+            rayDir,
+            projectToNdc,
+            _mouseNdc.x,
+            _mouseNdc.y,
+            bestScore,
+            this.engine.deletedVirtualKeys,
+            this.engine.persistentVirtualKeys,
+            tDx,
+            tDy,
+            tDz,
+            tStr
+          );
+          if (picked && picked.score < bestScore) {
+            bestScore = picked.score;
+            bestWinnerDist = picked.score;
+            bestGpuGalIdx = gi;
+            bestGpuSlotIdx = picked.slotIdx;
+          }
+        }
+
+        if (bestGpuGalIdx >= 0 && bestGpuSlotIdx >= 0) {
+          const g = this.engine.galaxies[bestGpuGalIdx];
+          const promoted = this.engine.promoteVirtualStar(g.id, bestGpuSlotIdx, true);
+          if (promoted) {
+            bestId = promoted.id;
+            bestKind = 'star';
+          }
+        }
+      }
+    }
+
+    if ((!bestId || (inSurface && bestWinnerDist > 0.032)) && this.pickFilter !== 'star') {
+      let bestScore = Math.min(bestWinnerDist, 0.085 * hitPad);
+      for (const g of this.engine.galaxies) {
+        _vec3A.set(g.x, g.y, g.z).project(this.camera);
+        if (_vec3A.z > 1 || _vec3A.z < -1) continue;
+        const d = Math.hypot(_vec3A.x - _mouseNdc.x, _vec3A.y - _mouseNdc.y);
+        if (d < bestScore) {
+          bestScore = d;
+          bestWinnerDist = d;
+          bestId = g.id;
+          bestKind = 'galaxy';
+        }
+      }
+    }
+
+    if (!bestId && this.pickFilter === 'auto') {
+      let bestScore = 0.07 * hitPad;
+      for (const s of this.engine.stars) {
+        _vec3A.set(s.x, s.y, s.z).project(this.camera);
+        if (_vec3A.z > 1 || _vec3A.z < -1) continue;
+        const d = Math.hypot(_vec3A.x - _mouseNdc.x, _vec3A.y - _mouseNdc.y);
+        if (d < bestScore) {
+          bestScore = d;
+          bestId = s.id;
+          bestKind = 'star';
+        }
+      }
+    }
+
+    if (!bestId && preserveOnMiss) {
+      return false;
+    }
+
+    this.engine.inspectedId = bestId;
+    this.engine.inspectedKind = bestKind;
+    if (bestKind !== 'star') {
+      this.engine.selectedPlanetId = null;
+    } else if (bestId) {
+      const obj = this.engine.getInspectedObject();
+      this.engine.selectedPlanetId = obj?.planets?.[0]?.id ?? null;
+    }
+    if (!bestId) this.followSelectedId = null;
+    this.emitTelemetryNow();
+    return Boolean(bestId);
+  }
+
+  public setTool(tool: InteractionTool, penConfig?: PenConfig): void {
+    this.activeTool = tool;
+    if (penConfig) this.penConfig = { ...penConfig };
+
+    if (tool === 'paint') {
+      this.controls.mouseButtons = {
+        LEFT: null as unknown as THREE.MOUSE,
+        MIDDLE: THREE.MOUSE.DOLLY,
+        RIGHT: THREE.MOUSE.ROTATE,
+      };
+      this.controls.touches = {
+        ONE: null as unknown as THREE.TOUCH,
+        TWO: THREE.TOUCH.DOLLY_PAN,
+      };
+      this.renderer.domElement.style.cursor = 'crosshair';
+    } else {
+      this.controls.mouseButtons = {
+        LEFT: THREE.MOUSE.ROTATE,
+        MIDDLE: THREE.MOUSE.DOLLY,
+        RIGHT: THREE.MOUSE.PAN,
+      };
+      this.controls.touches = {
+        ONE: THREE.TOUCH.ROTATE,
+        TWO: THREE.TOUCH.DOLLY_PAN,
+      };
+      this.brushReticle.visible = false;
+      this.renderer.domElement.style.cursor = 'grab';
+    }
+  }
+
+  public setPickFilter(filter: PickFilter): void {
+    this.pickFilter = filter;
+  }
+
+  public setShowDarkMatter(enabled: boolean): void {
+    this.showDarkMatter = enabled;
+    this.darkMatterLines.visible = enabled;
+  }
+
+  public setGraphicsConfig(config: GraphicsConfig): void {
+    const prevMobile = this.isMobileActive;
+    this.graphicsConfig = { ...config };
+    this.isMobileActive = this.computeIsMobileEffective();
+    this.engine.isMobileActive = this.isMobileActive;
+
+    if (prevMobile !== this.isMobileActive) {
+      this.renderer.setPixelRatio(
+        this.isSoftwareGl || this.isMobileActive ? 1 : Math.min(window.devicePixelRatio, 2)
+      );
+      this.engine.renderDirty = true;
+      this.engine.gpuPoolDirty = true;
+    }
+
+    this.applyGraphicsStateToPipeline();
+    this.emitTelemetryNow();
+  }
+
+  private applyGraphicsStateToPipeline(): void {
+    const pr = this.renderer.getPixelRatio();
+    const haloScale = this.graphicsConfig.bloomEnabled ? 1.0 : 0.48;
+    this.allStarsMat.uniforms.uPixelRatio.value = pr;
+    this.allStarsMat.uniforms.uDiffractionSpikes.value =
+      this.graphicsConfig.diffractionSpikes && !this.isMobileActive ? 1.0 : 0.0;
+    this.allStarsMat.uniforms.uHaloScale.value = haloScale;
+    this.gpuGalaxyMat.uniforms.uPixelRatio.value = pr;
+    this.gpuGalaxyMat.uniforms.uDiffractionSpikes.value =
+      this.graphicsConfig.diffractionSpikes && !this.isMobileActive ? 1.0 : 0.0;
+    this.gpuGalaxyMat.uniforms.uHaloScale.value = haloScale;
+    this.spiralDustMat.uniforms.uPixelRatio.value = pr;
+    this.mobileImpostorMat.uniforms.uPixelRatio.value = pr;
+
+    this.nebulaMesh.visible = this.graphicsConfig.nebulaBackdrop;
+    const lensEnabledVal = this.graphicsConfig.gravitationalLensing ? 1.0 : 0.0;
+    this.bgStarsMat.uniforms.uGravLensEnabled.value = lensEnabledVal;
+    this.nebulaMat.uniforms.uGravLensEnabled.value = lensEnabledVal;
+    this.allStarsMat.uniforms.uGravLensEnabled.value = lensEnabledVal;
+    this.gpuGalaxyMat.uniforms.uGravLensEnabled.value = lensEnabledVal;
+    this.spiralDustMat.uniforms.uGravLensEnabled.value = lensEnabledVal;
+    this.mobileImpostorMat.uniforms.uGravLensEnabled.value = lensEnabledVal;
+
+    // Desktop GPU 2M Hybrid vs Mobile 2D Impostor + 3D 56K Hybrid
+    this.gpuGalaxyPoints.visible = !this.isMobileActive || this.gpuActiveStarDrawCount > 0;
+    this.spiralDustPoints.visible = !this.isMobileActive && this.graphicsConfig.dustLanesEnabled;
+    this.mobileImpostorPoints.visible = this.isMobileActive;
+    this.mobileLensGroup.visible =
+      this.isMobileActive && this.graphicsConfig.gravitationalLensing;
+
+    if (this.bloomPass) {
+      this.bloomPass.enabled = !this.isMobileActive && this.graphicsConfig.bloomEnabled;
+      this.bloomPass.strength = this.graphicsConfig.bloomStrength;
+    }
+    if (this.lensingPass) {
+      this.lensingPass.enabled = !this.isMobileActive && this.graphicsConfig.gravitationalLensing;
+      this.lensingPass.uniforms.uEnabled.value = lensEnabledVal;
+      this.lensingPass.uniforms.uStrength.value = this.graphicsConfig.lensingStrength;
+    }
+    if (this.chromaticPass) {
+      this.chromaticPass.uniforms.uChromatic.value =
+        this.graphicsConfig.chromaticAberration && !this.isMobileActive ? 1.0 : 0.0;
+    }
+  }
+
+  public setWavelengthBands(bands: WavelengthBand[]): void {
+    this.wavelengthBands = bands.length > 0 ? [...bands] : ['optical'];
+    this.wavelengthMask = computeWavelengthMask(this.wavelengthBands);
+    this.allStarsMat.uniforms.uWavelengthMask.value = this.wavelengthMask;
+    this.gpuGalaxyMat.uniforms.uWavelengthMask.value = this.wavelengthMask;
+    this.spiralDustMat.uniforms.uWavelengthMask.value = this.wavelengthMask;
+    this.mobileImpostorMat.uniforms.uWavelengthMask.value = this.wavelengthMask;
+    this.bgStarsMat.uniforms.uWavelengthMask.value = this.wavelengthMask;
+    this.nebulaMat.uniforms.uWavelengthMask.value = this.wavelengthMask;
+
+    const hasRadio = (this.wavelengthMask & 16) !== 0;
+    const hasGamma = (this.wavelengthMask & 32) !== 0;
+    const hasXray = (this.wavelengthMask & 8) !== 0;
+    const hasInfrared = (this.wavelengthMask & 2) !== 0;
+    const hasUV = (this.wavelengthMask & 4) !== 0;
+
+    if (hasRadio) {
+      this.filamentMat.color.setHex(0x14b8a6);
+    } else if (hasGamma) {
+      this.filamentMat.color.setHex(0xd946ef);
+    } else if (hasXray) {
+      this.filamentMat.color.setHex(0x38bdf8);
+    } else if (hasInfrared) {
+      this.filamentMat.color.setHex(0xf59e0b);
+    } else if (hasUV) {
+      this.filamentMat.color.setHex(0x8b5cf6);
+    } else {
+      this.filamentMat.color.setHex(0x4f46e5);
+    }
+  }
+
+  private computePlanetWorldPos(star: StarEntity, planet: PlanetOrbit, out: THREE.Vector3): THREE.Vector3 {
+    return out.set(
+      star.x + Math.cos(planet.angle) * planet.semiMajorAxis,
+      star.y + Math.sin(planet.angle) * planet.semiMajorAxis * Math.sin(planet.inclination),
+      star.z + Math.sin(planet.angle) * planet.semiMajorAxis
+    );
+  }
+
+  private getTrackedPlanet(): { star: StarEntity; planet: PlanetOrbit } | null {
+    if (!this.trackedPlanetStarId || !this.trackedPlanetId) return null;
+    const star = this.engine.stars.find((s) => s.id === this.trackedPlanetStarId);
+    if (!star) return null;
+    const planet = star.planets.find((p) => p.id === this.trackedPlanetId);
+    if (!planet) return null;
+    return { star, planet };
+  }
+
+  public getTrackedPlanetContext(): { star: StarEntity; planet: PlanetOrbit } | null {
+    return this.getTrackedPlanet();
+  }
+
+  public enterPlanetOrbit(starId: string, planetId: string): void {
+    const star = this.engine.stars.find((s) => s.id === starId);
+    const planet = star?.planets.find((p) => p.id === planetId);
+    if (!star || !planet) return;
+
+    const wasSurface = this.engine.planetViewMode === 'planet_surface';
+    this.engine.inspectedKind = 'star';
+    this.engine.inspectedId = starId;
+    this.engine.selectedPlanetId = planetId;
+    this.trackedPlanetStarId = starId;
+    this.trackedPlanetId = planetId;
+    this.engine.planetViewMode = 'planet_orbit';
+    this.surfaceDragActive = false;
+
+    this.computePlanetWorldPos(star, planet, _planetPos);
+    this.lastTrackedPlanetPos.copy(_planetPos);
+    this.hasLastTrackedPlanetPos = true;
+
+    this.camera.up.set(0, 1, 0);
+    if (this.camera.fov !== 52) {
+      this.camera.fov = 52;
+      this.camera.updateProjectionMatrix();
+    }
+    this.controls.enabled = true;
+    const approachScale = planet.approachDistanceScale ?? DEFAULT_APPROACH_DISTANCE_SCALE;
+    this.controls.minDistance = planet.radius * approachScale;
+    this.followSelectedId = null;
+
+    if (wasSurface) {
+      const spin = planet.axialSpinAngle ?? 0;
+      _surfNormal.copy(this.surfaceLocalNormal).applyAxisAngle(_upAxis, spin).normalize();
+      this.controls.target.copy(_planetPos);
+      this.camera.position.copy(_planetPos).addScaledVector(_surfNormal, planet.radius * (approachScale + 0.55));
+      this.flyTargetPos = null;
+      this.flyDistanceTarget = planet.radius * (approachScale + 0.35);
+    } else {
+      this.flyTargetPos = _planetPos.clone();
+      this.flyDistanceTarget = planet.radius * Math.max(1.22, approachScale + 0.38);
+    }
+
+    this.renderer.domElement.style.cursor = this.activeTool === 'paint' ? 'crosshair' : 'grab';
+    this.emitTelemetryNow();
+  }
+
+  public enterPlanetSurface(starId: string, planetId: string): void {
+    const star = this.engine.stars.find((s) => s.id === starId);
+    const planet = star?.planets.find((p) => p.id === planetId);
+    if (!star || !planet) return;
+
+    this.engine.inspectedKind = 'star';
+    this.engine.inspectedId = starId;
+    this.engine.selectedPlanetId = planetId;
+    this.trackedPlanetStarId = starId;
+    this.trackedPlanetId = planetId;
+    this.engine.planetViewMode = 'planet_surface';
+
+    // Land near golden sunlit twilight-day belt (~24 deg above horizon) so atmosphere, sun, planets & deep sky glow together
+    this.computePlanetWorldPos(star, planet, _planetPos);
+    _sunDir.set(star.x, star.y, star.z).sub(_planetPos).normalize();
+    _surfEast.set(-_sunDir.z, 0, _sunDir.x);
+    if (_surfEast.lengthSq() < 1e-4) _surfEast.set(1, 0, 0);
+    _surfEast.normalize();
+    const worldStartNormal = _vec3B
+      .copy(_sunDir)
+      .multiplyScalar(0.36)
+      .addScaledVector(_upAxis, 0.56)
+      .addScaledVector(_surfEast, 0.74)
+      .normalize();
+    const spin = planet.axialSpinAngle ?? 0;
+    this.surfaceLocalNormal.copy(worldStartNormal).applyAxisAngle(_upAxis, -spin).normalize();
+
+    this.surfaceAzimuthRad = 0;
+    this.surfaceElevationRad = THREE.MathUtils.degToRad(42);
+    this.surfaceFov = 56;
+    this.camera.fov = this.surfaceFov;
+    this.camera.updateProjectionMatrix();
+
+    this.controls.enabled = false;
+    this.followSelectedId = null;
+    this.flyTargetPos = null;
+    this.flyDistanceTarget = null;
+    this.surfaceDragActive = false;
+    this.lastTrackedPlanetPos.copy(_planetPos);
+    this.hasLastTrackedPlanetPos = true;
+
+    this.renderer.domElement.style.cursor = 'grab';
+    this.emitTelemetryNow();
+  }
+
+  public exitPlanetView(restoreOrbitDist = true): void {
+    const wasSurface = this.engine.planetViewMode === 'planet_surface';
+    const prevStarId = this.trackedPlanetStarId;
+
+    this.engine.planetViewMode = 'none';
+    this.trackedPlanetStarId = null;
+    this.trackedPlanetId = null;
+    this.hasLastTrackedPlanetPos = false;
+    this.surfaceDragActive = false;
+    this.heroPlanetGroup.visible = false;
+
+    this.camera.up.set(0, 1, 0);
+    if (this.camera.fov !== 52) {
+      this.camera.fov = 52;
+      this.camera.updateProjectionMatrix();
+    }
+    this.controls.enabled = true;
+    this.controls.minDistance = MIN_CAMERA_DISTANCE;
+    this.renderer.domElement.style.cursor = this.activeTool === 'paint' ? 'crosshair' : 'grab';
+
+    if (restoreOrbitDist) {
+      const host = prevStarId ? this.engine.stars.find((s) => s.id === prevStarId) : null;
+      if (host) {
+        this.controls.target.set(host.x, host.y, host.z);
+        if (wasSurface) {
+          this.camera.position.set(host.x, host.y + 0.14, host.z + 0.28);
+        } else {
+          this.flyTargetPos = new THREE.Vector3(host.x, host.y, host.z);
+          this.flyDistanceTarget = Math.max(0.28, this.camera.position.distanceTo(this.controls.target));
+        }
+      }
+    }
+
+    this.emitTelemetryNow();
+  }
+
+  public flyToScale(scale: CosmicScale): void {
+    if (this.engine.planetViewMode !== 'none') {
+      this.exitPlanetView(false);
+    }
+    this.followSelectedId = null;
+    this.flyDistanceTarget = SCALE_CAMERA_TARGETS[scale];
+    if (scale === 'stellar' && this.engine.stars.length > 0) {
+      const targetStar =
+        this.engine.stars.find((s) => s.planets.length > 0) ??
+        this.engine.stars.find((s) => !s.isGalaxyCore) ??
+        this.engine.stars[0];
+      this.flyTargetPos = new THREE.Vector3(targetStar.x, targetStar.y, targetStar.z);
+    } else if (scale === 'galaxy' && this.engine.galaxies.length > 0) {
+      const g = this.engine.galaxies[0];
+      this.flyTargetPos = new THREE.Vector3(g.x, g.y, g.z);
+    } else {
+      this.flyTargetPos = new THREE.Vector3(0, 0, 0);
+    }
+  }
+
+  public focusOnInspected(zoomDistanceOverride?: number): void {
+    const info = this.engine.getInspectedObject();
+    if (!info) return;
+    if (this.engine.planetViewMode !== 'none') {
+      this.exitPlanetView(false);
+    }
+    this.followSelectedId = info.id;
+    this.flyTargetPos = new THREE.Vector3(...info.position);
+    if (zoomDistanceOverride !== undefined) {
+      this.flyDistanceTarget = zoomDistanceOverride;
+    } else if (info.kind === 'star') {
+      this.flyDistanceTarget = info.planets && info.planets.length > 0 ? 0.32 : 0.65;
+    } else {
+      this.flyDistanceTarget = Math.max(24, (info.radius ?? 24) * 2.1);
+    }
+  }
+
+  public selectAndFocusById(kind: 'star' | 'galaxy', id: string, zoomOverride?: number): void {
+    if (this.engine.planetViewMode !== 'none') {
+      this.exitPlanetView(false);
+    }
+    this.engine.inspectedKind = kind;
+    this.engine.inspectedId = id;
+    if (kind === 'star') {
+      const info = this.engine.getInspectedObject();
+      this.engine.selectedPlanetId = info?.planets?.[0]?.id ?? null;
+    } else {
+      this.engine.selectedPlanetId = null;
+    }
+    this.focusOnInspected(zoomOverride);
+    this.emitTelemetryNow();
+  }
+
+  public syncCameraFromEngine(): void {
+    if (this.engine.planetViewMode !== 'none') {
+      this.exitPlanetView(false);
+    }
+    this.followSelectedId = null;
+    this.flyTargetPos = null;
+    this.flyDistanceTarget = null;
+    this.controls.target.set(...this.engine.cameraTarget);
+    const dir = _vec3A.set(0, 0.45, 0.89).normalize();
+    this.camera.position
+      .copy(this.controls.target)
+      .addScaledVector(dir, this.engine.cameraDistance);
+    this.controls.update();
+  }
+
+  private handleResize = (): void => {
+    if (this.disposed) return;
+    const width = Math.max(1, this.container.clientWidth);
+    const height = Math.max(1, this.container.clientHeight);
+
+    const nextMobile = this.computeIsMobileEffective();
+    if (nextMobile !== this.isMobileActive) {
+      this.isMobileActive = nextMobile;
+      this.engine.isMobileActive = nextMobile;
+      this.applyGraphicsStateToPipeline();
+      this.engine.renderDirty = true;
+      this.engine.gpuPoolDirty = true;
+    }
+
+    this.camera.aspect = width / height;
+    this.camera.updateProjectionMatrix();
+    this.renderer.setPixelRatio(
+      this.isSoftwareGl || this.isMobileActive ? 1 : Math.min(window.devicePixelRatio, 2)
+    );
+    this.renderer.setSize(width, height);
+    if (this.composer) this.composer.setSize(width, height);
+    if (this.bloomPass) this.bloomPass.resolution.set(width, height);
+    if (this.lensingPass) {
+      this.lensingPass.uniforms.uAspect.value = width / height;
+    }
+    this.applyGraphicsStateToPipeline();
+  };
+
+  private startLoop(): void {
+    const tick = () => {
+      if (this.disposed) return;
+      const now = performance.now();
+      const delta = Math.min(0.05, (now - this.lastFrameMs) / 1000);
+      this.lastFrameMs = now;
+
+      this.engine.advance(delta);
+
+      if (this.engine.planetViewMode !== 'none') {
+        const tracked = this.getTrackedPlanet();
+        if (!tracked) {
+          this.exitPlanetView(false);
+        } else {
+          const { star, planet } = tracked;
+          this.computePlanetWorldPos(star, planet, _planetPos);
+
+          if (this.engine.planetViewMode === 'planet_surface') {
+            const spin = planet.axialSpinAngle ?? 0;
+            _surfNormal.copy(this.surfaceLocalNormal).applyAxisAngle(_upAxis, spin).normalize();
+            const eyeRadius = planet.radius * 1.0055;
+            this.camera.position.copy(_planetPos).addScaledVector(_surfNormal, eyeRadius);
+
+            _surfEast.crossVectors(_upAxis, _surfNormal);
+            if (_surfEast.lengthSq() < 1e-6) _surfEast.set(1, 0, 0);
+            _surfEast.normalize();
+            _surfNorth.crossVectors(_surfNormal, _surfEast).normalize();
+
+            const cosEl = Math.cos(this.surfaceElevationRad);
+            const sinEl = Math.sin(this.surfaceElevationRad);
+            _surfLook
+              .set(0, 0, 0)
+              .addScaledVector(_surfNorth, cosEl * Math.cos(this.surfaceAzimuthRad))
+              .addScaledVector(_surfEast, cosEl * Math.sin(this.surfaceAzimuthRad))
+              .addScaledVector(_surfNormal, sinEl)
+              .normalize();
+
+            this.camera.up.copy(_surfNormal);
+            this.controls.target
+              .copy(this.camera.position)
+              .addScaledVector(_surfLook, Math.max(0.002, planet.radius * 1.5));
+            this.camera.lookAt(this.controls.target);
+
+            this.engine.surfaceAltitudeKm = Math.round((eyeRadius / planet.radius - 1) * 6371);
+            this.engine.surfaceAzimuthDeg = THREE.MathUtils.radToDeg(this.surfaceAzimuthRad);
+            this.engine.surfaceElevationDeg = THREE.MathUtils.radToDeg(this.surfaceElevationRad);
+          } else {
+            // planet_orbit: follow planet smoothly and clamp minDistance to user's approach setting
+            const approachScale = planet.approachDistanceScale ?? DEFAULT_APPROACH_DISTANCE_SCALE;
+            this.controls.minDistance = planet.radius * approachScale;
+
+            if (this.flyTargetPos) {
+              this.flyTargetPos.copy(_planetPos);
+              const prevTarget = _vec3C.copy(this.controls.target);
+              this.controls.target.x = THREE.MathUtils.damp(this.controls.target.x, _planetPos.x, 7.5, delta);
+              this.controls.target.y = THREE.MathUtils.damp(this.controls.target.y, _planetPos.y, 7.5, delta);
+              this.controls.target.z = THREE.MathUtils.damp(this.controls.target.z, _planetPos.z, 7.5, delta);
+              this.camera.position.add(_vec3A.copy(this.controls.target).sub(prevTarget));
+              if (this.controls.target.distanceTo(_planetPos) < planet.radius * 0.25) {
+                this.flyTargetPos = null;
+              }
+            } else {
+              if (this.hasLastTrackedPlanetPos) {
+                _vec3A.copy(_planetPos).sub(this.lastTrackedPlanetPos);
+                this.camera.position.add(_vec3A);
+              }
+              this.controls.target.copy(_planetPos);
+            }
+            this.lastTrackedPlanetPos.copy(_planetPos);
+            this.hasLastTrackedPlanetPos = true;
+
+            if (this.flyDistanceTarget !== null) {
+              _vec3A.copy(this.camera.position).sub(this.controls.target);
+              const curDist = _vec3A.length();
+              const desiredDist = Math.max(this.controls.minDistance, this.flyDistanceTarget);
+              const nextDist = THREE.MathUtils.damp(curDist, desiredDist, 6.2, delta);
+              _vec3A.normalize().multiplyScalar(nextDist);
+              this.camera.position.copy(this.controls.target).add(_vec3A);
+              if (Math.abs(nextDist - desiredDist) / Math.max(0.0005, desiredDist) < 0.015) {
+                this.flyDistanceTarget = null;
+              }
+            }
+            this.controls.update();
+          }
+        }
+      } else {
+        if (this.followSelectedId) {
+          const info = this.engine.getInspectedObject();
+          if (info && info.id === this.followSelectedId) {
+            _vec3B.set(...info.position);
+            const prevTarget = _vec3C.copy(this.controls.target);
+            this.controls.target.x = THREE.MathUtils.damp(this.controls.target.x, _vec3B.x, 7.5, delta);
+            this.controls.target.y = THREE.MathUtils.damp(this.controls.target.y, _vec3B.y, 7.5, delta);
+            this.controls.target.z = THREE.MathUtils.damp(this.controls.target.z, _vec3B.z, 7.5, delta);
+            this.camera.position.add(_vec3A.copy(this.controls.target).sub(prevTarget));
+          }
+        } else if (this.flyTargetPos) {
+          const prevTarget = _vec3C.copy(this.controls.target);
+          this.controls.target.x = THREE.MathUtils.damp(this.controls.target.x, this.flyTargetPos.x, 6.5, delta);
+          this.controls.target.y = THREE.MathUtils.damp(this.controls.target.y, this.flyTargetPos.y, 6.5, delta);
+          this.controls.target.z = THREE.MathUtils.damp(this.controls.target.z, this.flyTargetPos.z, 6.5, delta);
+          this.camera.position.add(_vec3A.copy(this.controls.target).sub(prevTarget));
+          if (this.controls.target.distanceTo(this.flyTargetPos) < 0.15) {
+            this.flyTargetPos = null;
+          }
+        }
+
+        if (this.flyDistanceTarget !== null) {
+          _vec3A.copy(this.camera.position).sub(this.controls.target);
+          const curDist = _vec3A.length();
+          const nextDist = THREE.MathUtils.damp(curDist, this.flyDistanceTarget, 6.0, delta);
+          _vec3A.normalize().multiplyScalar(nextDist);
+          this.camera.position.copy(this.controls.target).add(_vec3A);
+          if (Math.abs(nextDist - this.flyDistanceTarget) / Math.max(1, this.flyDistanceTarget) < 0.01) {
+            this.flyDistanceTarget = null;
+          }
+        }
+
+        this.controls.update();
+      }
+
+      const camDist = this.camera.position.distanceTo(this.controls.target);
+      this.engine.cameraDistance = camDist;
+      this.engine.cameraTarget = [
+        this.controls.target.x,
+        this.controls.target.y,
+        this.controls.target.z,
+      ];
+
+      this.syncSceneFromEngine(camDist, now / 1000);
+
+      if (this.composer && !this.isSoftwareGl && !this.isMobileActive) {
+        this.composer.render();
+      } else {
+        this.renderer.render(this.scene, this.camera);
+      }
+
+      if (now - this.lastTelemetryEmitMs > 60) {
+        this.lastTelemetryEmitMs = now;
+        this.onTelemetry(this.engine.getTelemetry());
+      }
+
+      if (this.isSoftwareGl) {
+        this.afterDraw(tick);
+      } else {
+        this.frameId = requestAnimationFrame(tick);
+      }
+    };
+
+    if (this.isSoftwareGl) {
+      this.frameId = window.setTimeout(tick, 16);
+    } else {
+      this.frameId = requestAnimationFrame(tick);
+    }
+  }
+
+  private afterDraw(cb: () => void): void {
+    const gl = this.renderer.getContext() as WebGL2RenderingContext;
+    const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+    gl.flush();
+    const poll = () => {
+      if (this.disposed) {
+        if (sync) gl.deleteSync(sync);
+        return;
+      }
+      const state = sync && gl.getSyncParameter(sync, gl.SYNC_STATUS);
+      if (state === gl.UNSIGNALED) {
+        this.frameId = window.setTimeout(poll, 5);
+      } else {
+        if (sync) gl.deleteSync(sync);
+        this.frameId = window.setTimeout(cb, 80);
+      }
+    };
+    this.frameId = window.setTimeout(poll, 5);
+  }
+
+  private syncGpuGalaxyDataTextures(): void {
+    const galaxies = this.engine.galaxies;
+    const gCount = Math.min(galaxies.length, MAX_GALAXY_TEXTURES);
+    for (let i = 0; i < gCount; i += 1) {
+      const g = galaxies[i];
+      const o = i * 4;
+      this.galTexAData[o] = g.x;
+      this.galTexAData[o + 1] = g.y;
+      this.galTexAData[o + 2] = g.z;
+      this.galTexAData[o + 3] = g.radius;
+
+      this.galTexBData[o] = g.spinAxis[0];
+      this.galTexBData[o + 1] = g.spinAxis[1];
+      this.galTexBData[o + 2] = g.spinAxis[2];
+      this.galTexBData[o + 3] = this.engine.galSpinPhase[i] ?? 0;
+
+      const partnerIdx = this.engine.interactingNeighborIdx[i] ?? -1;
+      if (partnerIdx >= 0 && galaxies[partnerIdx]) {
+        const p = galaxies[partnerIdx];
+        const dx = p.x - g.x;
+        const dy = p.y - g.y;
+        const dz = p.z - g.z;
+        const len = Math.hypot(dx, dy, dz) || 1;
+        this.galTexCData[o] = dx / len;
+        this.galTexCData[o + 1] = dy / len;
+        this.galTexCData[o + 2] = dz / len;
+      } else {
+        this.galTexCData[o] = 1;
+        this.galTexCData[o + 1] = 0;
+        this.galTexCData[o + 2] = 0;
+      }
+      this.galTexCData[o + 3] = g.tidalHeat ?? 0;
+
+      const morphResolved = resolveGalaxyMorphology(g);
+      const morphDef = getMorphologyDefaults(morphResolved, g.seed ?? hashString32(g.id));
+      this.galTexDData[o] = encodeGalaxyMorphCode(morphResolved);
+      this.galTexDData[o + 1] = g.spiralArms ?? morphDef.spiralArms;
+      this.galTexDData[o + 2] = g.pitchAngle ?? morphDef.pitchAngle;
+      this.galTexDData[o + 3] = g.mergerProgress ?? 0;
+    }
+    this.galTexA.needsUpdate = true;
+    this.galTexB.needsUpdate = true;
+    this.galTexC.needsUpdate = true;
+    this.galTexD.needsUpdate = true;
+  }
+
+  private syncVirtualGpuMask(): void {
+    if (!this.gpuGalaxyGeo || !this.engine.virtualMaskDirty) return;
+    const propsAttr = this.gpuGalaxyGeo.getAttribute('aProps') as THREE.BufferAttribute;
+    const propsArr = propsAttr.array as Uint8Array;
+
+    let minDirtyV = this.gpuMaxPoolSize;
+    let maxDirtyV = -1;
+
+    for (let i = 0; i < this.currentlyMaskedGpuVertices.length; i += 1) {
+      const v = this.currentlyMaskedGpuVertices[i];
+      if (v >= 0 && v < this.gpuMaxPoolSize) {
+        propsArr[v * 4 + 3] = 0;
+        if (v < minDirtyV) minDirtyV = v;
+        if (v > maxDirtyV) maxDirtyV = v;
+      }
+    }
+    this.currentlyMaskedGpuVertices.length = 0;
+
+    const markHidden = (vKey: string) => {
+      const colonIdx = vKey.lastIndexOf(':');
+      if (colonIdx <= 0) return;
+      const gIdx = this.galIdToIdx.get(vKey.slice(0, colonIdx));
+      if (gIdx === undefined) return;
+      const alloc = this.gpuGalAllocMap.get(gIdx);
+      if (!alloc) return;
+      const slotIdx = Number(vKey.slice(colonIdx + 1));
+      if (!Number.isFinite(slotIdx) || slotIdx < 0 || slotIdx >= alloc.desiredTotal) return;
+
+      const k = alloc.stride === 1 ? slotIdx : mulMod(slotIdx, alloc.invStride, alloc.desiredTotal);
+      if (k >= alloc.count) return;
+      const v = alloc.start + k;
+      if (v >= 0 && v < this.gpuMaxPoolSize) {
+        propsArr[v * 4 + 3] = 255;
+        this.currentlyMaskedGpuVertices.push(v);
+        if (v < minDirtyV) minDirtyV = v;
+        if (v > maxDirtyV) maxDirtyV = v;
+      }
+    };
+
+    for (const vKey of this.engine.activeVirtualStarByKey.keys()) markHidden(vKey);
+    for (const vKey of this.engine.persistentVirtualKeys) markHidden(vKey);
+    for (const vKey of this.engine.deletedVirtualKeys) markHidden(vKey);
+
+    propsAttr.clearUpdateRanges();
+    if (maxDirtyV >= minDirtyV) {
+      propsAttr.addUpdateRange(minDirtyV * 4, (maxDirtyV - minDirtyV + 1) * 4);
+      propsAttr.needsUpdate = true;
+    }
+    this.engine.virtualMaskDirty = false;
+  }
+
+  private rebuildGpuGalaxyStarPool(camDist: number, mobileMode: boolean): void {
+    const galaxies = this.engine.galaxies;
+    const gCount = Math.min(galaxies.length, MAX_GALAXY_TEXTURES);
+    this.gpuGalAllocMap.clear();
+    this.galIdToIdx.clear();
+    this.hiddenSlotsByGalIdx.clear();
+    this.currentlyMaskedGpuVertices.length = 0;
+    this.mobile3dGalFade.clear();
+    this.gpuStreamJobs.length = 0;
+    this.gpuStreamJobIndex = 0;
+    this.gpuStreamJobLocalCursor = 0;
+    this.gpuStreamCursor = 0;
+    this.gpuStreamDustCursor = 0;
+    this.gpuStreamDone = true;
+
+    if (gCount === 0) {
+      this.gpuGalaxyGeo.setDrawRange(0, 0);
+      this.spiralDustGeo.setDrawRange(0, 0);
+      this.gpuActiveStarDrawCount = 0;
+      this.gpuGalaxyPoints.visible = !mobileMode;
+      this.engine.gpuPoolDirty = false;
+      return;
+    }
+
+    for (let i = 0; i < gCount; i += 1) {
+      this.galIdToIdx.set(galaxies[i].id, i);
+    }
+
+    const registerHiddenKey = (vKey: string) => {
+      const colonIdx = vKey.lastIndexOf(':');
+      if (colonIdx <= 0) return;
+      const gi = this.galIdToIdx.get(vKey.slice(0, colonIdx));
+      if (gi === undefined) return;
+      const slot = Number(vKey.slice(colonIdx + 1));
+      if (!Number.isFinite(slot)) return;
+      let set = this.hiddenSlotsByGalIdx.get(gi);
+      if (!set) {
+        set = new Set<number>();
+        this.hiddenSlotsByGalIdx.set(gi, set);
+      }
+      set.add(slot);
+    };
+    for (const vKey of this.engine.deletedVirtualKeys) registerHiddenKey(vKey);
+    for (const vKey of this.engine.persistentVirtualKeys) registerHiddenKey(vKey);
+    for (const vKey of this.engine.activeVirtualStarByKey.keys()) registerHiddenKey(vKey);
+
+    this.camera.updateMatrixWorld();
+    _projScreenMatrix.multiplyMatrices(
+      this.camera.projectionMatrix,
+      this.camera.matrixWorldInverse
+    );
+    _frustum.setFromProjectionMatrix(_projScreenMatrix);
+
+    const tx = this.controls.target.x;
+    const ty = this.controls.target.y;
+    const tz = this.controls.target.z;
+    const cx = this.camera.position.x;
+    const cy = this.camera.position.y;
+    const cz = this.camera.position.z;
+
+    const ranked: Array<{ idx: number; distCam: number; priority: number }> = [];
+    for (let i = 0; i < gCount; i += 1) {
+      const g = galaxies[i];
+      const dx = g.x - tx;
+      const dy = g.y - ty;
+      const dz = g.z - tz;
+      const distTargetSq = dx * dx + dy * dy + dz * dz;
+      const distCam = Math.hypot(g.x - cx, g.y - cy, g.z - cz);
+      const isInspected = g.id === this.engine.inspectedId;
+      const inFrustum =
+        distCam < g.radius * 2.4 || _frustum.containsPoint(_vec3A.set(g.x, g.y, g.z));
+      const isMajor = (g.visualStarCount ?? g.starCount) >= 95000;
+      const priority =
+        (isInspected ? 0 : inFrustum ? 0.32 : 1.48) *
+        (isMajor ? 0.34 : 1.0) *
+        (distTargetSq + 160);
+      ranked.push({ idx: i, distCam, priority });
+    }
+    ranked.sort((a, b) => a.priority - b.priority);
+
+    const maxPool = mobileMode
+      ? this.isSoftwareGl
+        ? 24000
+        : Math.min(this.gpuMaxPoolSize, MAX_MOBILE_GPU_STARS)
+      : this.gpuMaxPoolSize;
+
+    let plannedStars = 0;
+    for (let rIdx = 0; rIdx < ranked.length && plannedStars < maxPool; rIdx += 1) {
+      const { idx: gIdx, distCam } = ranked[rIdx];
+      const g = galaxies[gIdx];
+      const desiredTotal = Math.max(
+        100,
+        g.visualStarCount ?? (g.galaxyType === 'spiral' ? 55000 : 25000)
+      );
+
+      let allocCount = 0;
+      if (mobileMode) {
+        const isInspected = g.id === this.engine.inspectedId;
+        if (rIdx >= 6 || (!isInspected && distCam > g.radius * 7.5 + 85 && camDist > 195)) {
+          continue;
+        }
+        if (rIdx === 0) allocCount = Math.min(desiredTotal, 24000);
+        else if (rIdx === 1) allocCount = Math.min(desiredTotal, 14000);
+        else allocCount = Math.min(desiredTotal, 4500);
+      } else if (this.isSoftwareGl) {
+        if (rIdx === 0) allocCount = Math.min(desiredTotal, 16000);
+        else if (rIdx === 1) allocCount = Math.min(desiredTotal, 9000);
+        else if (rIdx < 8) allocCount = Math.min(desiredTotal, 1800);
+        else if (rIdx < 48) allocCount = Math.min(desiredTotal, 250);
+        else if (rIdx < 160) allocCount = Math.min(desiredTotal, 36);
+        else break;
+      } else {
+        if (rIdx === 0) allocCount = Math.min(desiredTotal, 360000);
+        else if (rIdx === 1) allocCount = Math.min(desiredTotal, 220000);
+        else if (rIdx < 8) allocCount = Math.min(desiredTotal, 65000);
+        else if (rIdx < 32) allocCount = Math.min(desiredTotal, 14000);
+        else if (rIdx < 160) allocCount = Math.min(desiredTotal, 2200);
+        else if (rIdx < 1100) allocCount = Math.min(desiredTotal, 240);
+        else allocCount = Math.min(desiredTotal, 48);
+      }
+
+      allocCount = Math.min(allocCount, maxPool - plannedStars);
+      if (allocCount <= 0) break;
+
+      if (mobileMode) {
+        const coverage = Math.min(1, allocCount / Math.max(400, Math.min(desiredTotal, 24000)));
+        this.mobile3dGalFade.set(gIdx, Math.max(0.18, 1.0 - coverage * 0.82));
+      }
+
+      let stride = 1;
+      let invStride = 1;
+      if (allocCount < desiredTotal) {
+        stride = Math.max(1, Math.floor(desiredTotal / Math.max(1, allocCount)));
+        if (stride % 2 === 0 && desiredTotal % 2 === 0) stride += 1;
+        while (gcdInt(stride, desiredTotal) !== 1) {
+          stride += 1;
+        }
+        stride = stride % desiredTotal || 1;
+        invStride = modInverse(stride, desiredTotal);
+      }
+
+      const morph = resolveGalaxyMorphology(g);
+      const hasDust =
+        morph === 'SA_grand' ||
+        morph === 'SA_flocculent' ||
+        morph === 'SB_barred' ||
+        morph === 'S0_lenticular';
+      const dustAlloc =
+        !mobileMode && hasDust && rIdx < 64
+          ? rIdx < 2
+            ? 4200
+            : rIdx < 8
+            ? 1200
+            : rIdx < 24
+            ? 360
+            : 120
+          : 0;
+
+      const galSeed = g.seed ?? hashString32(g.id);
+      const isMajor = isMajorGalaxy(g);
+      const clusters = isMajor ? getMajorGalaxyClusters(g) : [];
+
+      this.gpuGalAllocMap.set(gIdx, {
+        start: plannedStars,
+        count: allocCount,
+        stride,
+        invStride,
+        desiredTotal,
+      });
+
+      this.gpuStreamJobs.push({
+        gIdx,
+        rIdx,
+        galSeed,
+        isMajor,
+        clusters,
+        desiredTotal,
+        allocCount,
+        stride,
+        invStride,
+        dustAlloc,
+      });
+      plannedStars += allocCount;
+    }
+
+    this.gpuStreamDone = this.gpuStreamJobs.length === 0;
+    this.gpuActiveStarDrawCount = 0;
+    this.gpuGalaxyGeo.setDrawRange(0, 0);
+    this.spiralDustGeo.setDrawRange(0, 0);
+
+    // Synchronously upload fast frame-1 focal batch (<= 95k), then time-box stream remainder smoothly
+    if (!this.gpuStreamDone) {
+      const immediateBudget = mobileMode
+        ? maxPool
+        : this.isSoftwareGl
+        ? maxPool
+        : 95000;
+      this.stepGpuStreamChunk(immediateBudget, Infinity);
+    }
+
+    this.gpuGalaxyPoints.visible = !mobileMode || this.gpuActiveStarDrawCount > 0;
+    this.gpuLastAllocTarget.copy(this.controls.target);
+    this.gpuLastAllocCamDist = camDist;
+    this.gpuLastStreamStartMs = performance.now();
+    this.engine.gpuPoolDirty = false;
+    if (this.gpuStreamDone) {
+      this.engine.virtualMaskDirty = false;
+    }
+  }
+
+  private stepGpuStreamChunk(maxVertices: number, timeBudgetMs = 4.2): void {
+    if (this.gpuStreamDone || this.gpuStreamJobs.length === 0) return;
+
+    const chunkStartMs = performance.now();
+    const galaxies = this.engine.galaxies;
+    const posAttr = this.gpuGalaxyGeo.getAttribute('position') as THREE.BufferAttribute;
+    const colAttr = this.gpuGalaxyGeo.getAttribute('color') as THREE.BufferAttribute;
+    const orbitAttr = this.gpuGalaxyGeo.getAttribute('aGalOrbit') as THREE.BufferAttribute;
+    const propsAttr = this.gpuGalaxyGeo.getAttribute('aProps') as THREE.BufferAttribute;
+
+    const posArr = posAttr.array as Float32Array;
+    const colArr = colAttr.array as Uint8Array;
+    const orbitArr = orbitAttr.array as Float32Array;
+    const propsArr = propsAttr.array as Uint8Array;
+
+    const dColAttr = this.spiralDustGeo.getAttribute('color') as THREE.BufferAttribute;
+    const dGalIdxAttr = this.spiralDustGeo.getAttribute('aGalIdx') as THREE.BufferAttribute;
+    const dOrbitAttr = this.spiralDustGeo.getAttribute('aLocalOrbit') as THREE.BufferAttribute;
+    const dPropsAttr = this.spiralDustGeo.getAttribute('aCloudProps') as THREE.BufferAttribute;
+
+    const dColArr = dColAttr.array as Float32Array;
+    const dGalIdxArr = dGalIdxAttr.array as Float32Array;
+    const dOrbitArr = dOrbitAttr.array as Float32Array;
+    const dPropsArr = dPropsAttr.array as Float32Array;
+    const maxDust = dGalIdxArr.length;
+
+    const startStarCursor = this.gpuStreamCursor;
+    const startDustCursor = this.gpuStreamDustCursor;
+    let remaining = maxVertices;
+    const scratch = this.gpuSampleScratch;
+
+    let seed = 918273 + this.gpuStreamCursor;
+    const rand = () => {
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      return seed / 4294967296;
+    };
+
+    while (remaining > 0 && this.gpuStreamJobIndex < this.gpuStreamJobs.length) {
+      if (timeBudgetMs < Infinity && this.gpuStreamCursor > startStarCursor && performance.now() - chunkStartMs >= timeBudgetMs) {
+        break;
+      }
+
+      const job = this.gpuStreamJobs[this.gpuStreamJobIndex];
+      const g = galaxies[job.gIdx];
+      if (!g) {
+        this.gpuStreamJobIndex += 1;
+        this.gpuStreamJobLocalCursor = 0;
+        continue;
+      }
+
+      // Emit dark silicate absorption dust lanes strictly phase-locked along concave inner trailing arm shock
+      if (this.gpuStreamJobLocalCursor === 0 && job.dustAlloc > 0 && this.gpuStreamDustCursor < maxDust) {
+        const gRadius = Math.max(0.9, g.radius);
+        const morph = resolveGalaxyMorphology(g);
+        const morphDef = getMorphologyDefaults(morph, g.seed ?? hashString32(g.id));
+        const isBarred = morph === 'SB_barred';
+        const numArms = Math.max(2, g.spiralArms ?? morphDef.spiralArms);
+        const pitch = g.pitchAngle ?? morphDef.pitchAngle;
+        const dCount = Math.min(job.dustAlloc, maxDust - this.gpuStreamDustCursor);
+
+        for (let d = 0; d < dCount; d += 1) {
+          const rNorm = 0.14 + Math.pow(rand(), 0.88) * 0.86;
+          let rLocal = Math.max(0.4, gRadius * rNorm);
+          let angle: number;
+          let dustStrength = 0.58 + rand() * 0.36;
+
+          if (morph === 'S0_lenticular') {
+            rLocal = gRadius * (0.24 + rand() * 0.32);
+            angle = rand() * Math.PI * 2;
+            dustStrength = 0.45 + rand() * 0.28;
+          } else if (isBarred && rNorm < 0.34) {
+            const barSide = d % 2 === 0 ? 0 : Math.PI;
+            const barBend = Math.max(0, Math.min(1, (rNorm - 0.1) / 0.24));
+            angle = barSide - 0.16 * barBend + (rand() - 0.5) * 0.07;
+          } else if (rNorm > 0.32 && rand() < 0.26) {
+            // Outer-flank feathered spur dust filaments
+            const spurFreq = numArms * 2 + 1;
+            const spurIdx = d % spurFreq;
+            const uLog = computeSpiralLogCoord(rNorm, isBarred);
+            const spurPhase = -pitch * 1.24 * uLog - (Math.sin(rNorm * 5.2) * 0.28) / spurFreq;
+            angle = (spurIdx / spurFreq) * Math.PI * 2 + spurPhase - 0.12 / spurFreq + (rand() - 0.5) * 0.08;
+            dustStrength *= 0.72;
+          } else {
+            // Concave inner edge of trailing spiral arm: theta = armIdx*(2pi/m) - k_wind * uLog - 0.16/m
+            const armIdx = d % numArms;
+            const uLog = computeSpiralLogCoord(rNorm, isBarred);
+            angle =
+              (armIdx / numArms) * Math.PI * 2 -
+              pitch * uLog -
+              0.16 / numArms +
+              (rand() - 0.5) * (0.14 / numArms);
+          }
+
+          const yLocal = (rand() - 0.5) * gRadius * 0.016;
+          const cOff = this.gpuStreamDustCursor * 3;
+          dColArr[cOff] = 0.032;
+          dColArr[cOff + 1] = 0.02;
+          dColArr[cOff + 2] = 0.026;
+
+          dGalIdxArr[this.gpuStreamDustCursor] = job.gIdx;
+
+          const oOff = this.gpuStreamDustCursor * 4;
+          dOrbitArr[oOff] = rLocal;
+          dOrbitArr[oOff + 1] = angle;
+          dOrbitArr[oOff + 2] = yLocal;
+          dOrbitArr[oOff + 3] = LIN_SHU_OMEGA_PATTERN;
+
+          dPropsArr[cOff] = (1.6 + rand() * 1.35) * (gRadius / 24);
+          dPropsArr[cOff + 1] = dustStrength;
+          dPropsArr[cOff + 2] = rand();
+
+          this.gpuStreamDustCursor += 1;
+        }
+      }
+
+      const toProcess = Math.min(
+        remaining,
+        job.allocCount - this.gpuStreamJobLocalCursor,
+        this.gpuMaxPoolSize - this.gpuStreamCursor
+      );
+
+      if (toProcess <= 0) {
+        this.gpuStreamJobIndex += 1;
+        this.gpuStreamJobLocalCursor = 0;
+        continue;
+      }
+
+      const hiddenSet = this.hiddenSlotsByGalIdx.get(job.gIdx);
+      let processed = 0;
+
+      for (let i = 0; i < toProcess; i += 1) {
+        const k = this.gpuStreamJobLocalCursor + i;
+        const slotIdx = job.stride === 1 ? k : mulMod(k, job.stride, job.desiredTotal);
+        fillVirtualStarGpuScratch(g, job.galSeed, job.isMajor, job.clusters, slotIdx, scratch);
+        const v = this.gpuStreamCursor;
+
+        const v3 = v * 3;
+        posArr[v3] = scratch.rLocal;
+        posArr[v3 + 1] = scratch.baseAngle;
+        posArr[v3 + 2] = scratch.yLocal;
+
+        colArr[v3] = scratch.r8;
+        colArr[v3 + 1] = scratch.g8;
+        colArr[v3 + 2] = scratch.b8;
+
+        const v4 = v * 4;
+        orbitArr[v4] = job.gIdx;
+        orbitArr[v4 + 1] = scratch.omegaScale;
+        orbitArr[v4 + 2] = scratch.temperature;
+        orbitArr[v4 + 3] = scratch.size;
+
+        const isHidden = hiddenSet !== undefined && hiddenSet.has(slotIdx);
+
+        propsArr[v4] = Math.round(scratch.gasWeight * 255);
+        propsArr[v4 + 1] = Math.round((scratch.kindFlag / 10.0) * 255);
+        propsArr[v4 + 2] = scratch.isDisk > 0.5 ? 255 : 0;
+        propsArr[v4 + 3] = isHidden ? 255 : 0;
+
+        this.gpuPoolGalIndices[v] = job.gIdx;
+        this.gpuPoolSlotIndices[v] = slotIdx;
+        if (isHidden) {
+          this.currentlyMaskedGpuVertices.push(v);
+        }
+
+        this.gpuStreamCursor += 1;
+        processed += 1;
+
+        if ((i & 4095) === 4095 && timeBudgetMs < Infinity && performance.now() - chunkStartMs >= timeBudgetMs) {
+          break;
+        }
+      }
+
+      this.gpuStreamJobLocalCursor += processed;
+      remaining -= processed;
+
+      if (this.gpuStreamJobLocalCursor >= job.allocCount) {
+        this.gpuStreamJobIndex += 1;
+        this.gpuStreamJobLocalCursor = 0;
+      }
+      if (this.gpuStreamCursor >= this.gpuMaxPoolSize) {
+        break;
+      }
+      if (processed < toProcess) {
+        break;
+      }
+    }
+
+    const writtenStars = this.gpuStreamCursor - startStarCursor;
+    if (writtenStars > 0) {
+      posAttr.clearUpdateRanges();
+      posAttr.addUpdateRange(startStarCursor * 3, writtenStars * 3);
+      posAttr.needsUpdate = true;
+
+      colAttr.clearUpdateRanges();
+      colAttr.addUpdateRange(startStarCursor * 3, writtenStars * 3);
+      colAttr.needsUpdate = true;
+
+      orbitAttr.clearUpdateRanges();
+      orbitAttr.addUpdateRange(startStarCursor * 4, writtenStars * 4);
+      orbitAttr.needsUpdate = true;
+
+      propsAttr.clearUpdateRanges();
+      propsAttr.addUpdateRange(startStarCursor * 4, writtenStars * 4);
+      propsAttr.needsUpdate = true;
+    }
+
+    const writtenDust = this.gpuStreamDustCursor - startDustCursor;
+    if (writtenDust > 0) {
+      dColAttr.clearUpdateRanges();
+      dColAttr.addUpdateRange(startDustCursor * 3, writtenDust * 3);
+      dColAttr.needsUpdate = true;
+
+      dGalIdxAttr.clearUpdateRanges();
+      dGalIdxAttr.addUpdateRange(startDustCursor, writtenDust);
+      dGalIdxAttr.needsUpdate = true;
+
+      dOrbitAttr.clearUpdateRanges();
+      dOrbitAttr.addUpdateRange(startDustCursor * 4, writtenDust * 4);
+      dOrbitAttr.needsUpdate = true;
+
+      dPropsAttr.clearUpdateRanges();
+      dPropsAttr.addUpdateRange(startDustCursor * 3, writtenDust * 3);
+      dPropsAttr.needsUpdate = true;
+
+      this.spiralDustGeo.setDrawRange(0, this.gpuStreamDustCursor);
+    }
+
+    this.gpuActiveStarDrawCount = this.gpuStreamCursor;
+    this.gpuGalaxyGeo.setDrawRange(0, this.gpuActiveStarDrawCount);
+
+    if (this.gpuStreamJobIndex >= this.gpuStreamJobs.length || this.gpuStreamCursor >= this.gpuMaxPoolSize) {
+      this.gpuStreamDone = true;
+    }
+  }
+
+  private syncSceneFromEngine(camDist: number, elapsedSec: number): void {
+    // Adaptive camera near plane so surface terrain, 0.025 AU planets, and deep cosmos never clip
+    const tracked = this.engine.planetViewMode !== 'none' ? this.getTrackedPlanet() : null;
+    const trackedRadius = tracked ? tracked.planet.radius : 0.005;
+    let targetNear: number;
+    if (this.engine.planetViewMode === 'planet_surface') {
+      targetNear = Math.max(0.00003, trackedRadius * 0.0065);
+    } else if (this.engine.planetViewMode === 'planet_orbit') {
+      targetNear = THREE.MathUtils.clamp(
+        Math.min(camDist * 0.012, Math.max(0.000035, (camDist - trackedRadius) * 0.18)),
+        0.000035,
+        1.0
+      );
+    } else {
+      targetNear = THREE.MathUtils.clamp(camDist * 0.012, 0.002, 1.0);
+    }
+    if (Math.abs(this.camera.near - targetNear) / this.camera.near > 0.25) {
+      this.camera.near = targetNear;
+      this.camera.updateProjectionMatrix();
+    }
+
+    if (this.engine.planetViewMode === 'none') {
+      this.backgroundGroup.rotation.y = elapsedSec * 0.0014;
+    }
+    this.allStarsMat.uniforms.uRedshift.value = this.engine.cosmology.redshift;
+    this.allStarsMat.uniforms.uWavelengthMask.value = this.wavelengthMask;
+    this.gpuGalaxyMat.uniforms.uRedshift.value = this.engine.cosmology.redshift;
+    this.gpuGalaxyMat.uniforms.uWavelengthMask.value = this.wavelengthMask;
+    this.spiralDustMat.uniforms.uWavelengthMask.value = this.wavelengthMask;
+    this.mobileImpostorMat.uniforms.uWavelengthMask.value = this.wavelengthMask;
+    this.bgStarsMat.uniforms.uWavelengthMask.value = this.wavelengthMask;
+    this.nebulaMat.uniforms.uWavelengthMask.value = this.wavelengthMask;
+
+    // 0. Camera-Vicinity 3D Auto-Materialization (every virtual galaxy star becomes a live editable 3D star!)
+    this.engine.syncCameraVicinityMaterialization();
+
+    // 1. Star Cloud Sync (Desktop 2M Hybrid vs Mobile 2D/3D Hybrid)
+    if (this.isMobileActive) {
+      this.syncMobileImpostorAndStars(camDist);
+    } else {
+      this.syncDesktopAllStarsAndGpuPool(camDist);
+    }
+
+    // 2. Cosmic Web Voronoi Filament Guides (boosted in Radio mode!)
+    const radioBoost = (this.wavelengthMask & 16) !== 0 ? 0.24 : 0.13;
+    const filamentAlpha = THREE.MathUtils.smoothstep(camDist, 140, 480) * radioBoost;
+    this.filamentLines.visible = filamentAlpha > 0.005;
+    this.filamentMat.opacity = filamentAlpha;
+
+    if (this.engine.filamentsDirty) {
+      const lineAttr = this.filamentGeo.getAttribute('position') as THREE.BufferAttribute;
+      const lineArr = lineAttr.array as Float32Array;
+      const maxPairs = Math.floor(lineArr.length / 6);
+      const count = Math.min(this.engine.filamentPairs.length, maxPairs);
+      for (let i = 0; i < count; i += 1) {
+        const [ia, ib] = this.engine.filamentPairs[i];
+        const ga = this.engine.galaxies[ia];
+        const gb = this.engine.galaxies[ib];
+        if (!ga || !gb) continue;
+        const o = i * 6;
+        lineArr[o] = ga.x;
+        lineArr[o + 1] = ga.y;
+        lineArr[o + 2] = ga.z;
+        lineArr[o + 3] = gb.x;
+        lineArr[o + 4] = gb.y;
+        lineArr[o + 5] = gb.z;
+      }
+      lineAttr.needsUpdate = true;
+      this.filamentGeo.setDrawRange(0, count * 2);
+      this.engine.filamentsDirty = false;
+    }
+
+    // 3. NFW Dark Matter Halo Wireframe Rings
+    if (this.showDarkMatter) {
+      this.syncDarkMatterRings();
+    } else {
+      this.darkMatterLines.visible = false;
+    }
+
+    // 4. Close-Range 3D Detail Meshes, Hero Planet & Planet Edit Highlight
+    this.syncCloseRangeStarDetails(camDist, elapsedSec);
+
+    // 5. Real-Time Gravitational Lensing Uniforms / Mobile Lens Sprites
+    this.syncGravitationalLenses(camDist);
+
+    // 6. Selection Reticles
+    const inspected = this.engine.getInspectedObject();
+    const suppressHostStarBracket =
+      this.engine.planetViewMode === 'planet_surface' &&
+      inspected?.id === this.trackedPlanetStarId &&
+      (!this.engine.selectedPlanetId || this.engine.selectedPlanetId === this.trackedPlanetId);
+
+    if (inspected && !suppressHostStarBracket) {
+      this.selectionRing.visible = true;
+      this.selectionRing.position.set(...inspected.position);
+      this.selectionRing.quaternion.copy(this.camera.quaternion);
+      const baseRing =
+        inspected.kind === 'galaxy'
+          ? Math.max(8, (inspected.radius ?? 22) * 0.9)
+          : Math.max(0.018, (inspected.radius ?? 0.025) * 2.4, camDist * 0.022);
+      this.selectionRing.scale.setScalar(baseRing);
+    } else {
+      this.selectionRing.visible = false;
+    }
+  }
+
+  private syncDesktopAllStarsAndGpuPool(camDist: number): void {
+    this.syncGpuGalaxyDataTextures();
+    const targetShiftSq = this.controls.target.distanceToSquared(this.gpuLastAllocTarget);
+    const baseShift = Math.max(18, Math.min(180, camDist * 0.25));
+    const topJobGal = this.gpuStreamJobs[0]
+      ? this.engine.galaxies[this.gpuStreamJobs[0].gIdx]
+      : undefined;
+    const insideTopGal = topJobGal
+      ? this.controls.target.distanceTo(_vec3A.set(topJobGal.x, topJobGal.y, topJobGal.z)) <
+        topJobGal.radius * 1.6
+      : false;
+    const shiftThreshold = insideTopGal ? Math.max(baseShift, topJobGal!.radius * 0.45) : baseShift;
+    const zoomShiftRatio =
+      Math.abs(camDist - this.gpuLastAllocCamDist) / Math.max(10, this.gpuLastAllocCamDist);
+    const nowMs = performance.now();
+
+    if (
+      this.engine.gpuPoolDirty ||
+      this.gpuActiveStarDrawCount === 0 ||
+      (this.gpuStreamDone &&
+        (targetShiftSq > shiftThreshold * shiftThreshold || zoomShiftRatio > 0.45) &&
+        nowMs - this.gpuLastStreamStartMs > 450)
+    ) {
+      this.rebuildGpuGalaxyStarPool(camDist, false);
+    } else {
+      if (!this.gpuStreamDone) {
+        this.stepGpuStreamChunk(this.isSoftwareGl ? 16000 : 110000, 1.8);
+      }
+      if (this.engine.virtualMaskDirty && this.gpuStreamDone) {
+        this.syncVirtualGpuMask();
+      }
+    }
+
+    const stars = this.engine.stars;
+    const sCount = Math.min(stars.length, MAX_TOTAL_STARS);
+    const shouldRefreshDetailFadeOnly =
+      !this.engine.renderDirty &&
+      ((camDist < 65 &&
+        this.detailBundles.size > 0 &&
+        Math.abs(camDist - this.lastDetailFadeCamDist) > 0.12) ||
+        (camDist >= 65 && this.hadDetailFades));
+
+    if (this.engine.renderDirty) {
+      const posAttr = this.allStarsGeo.getAttribute('position') as THREE.BufferAttribute;
+      const colAttr = this.allStarsGeo.getAttribute('color') as THREE.BufferAttribute;
+      const sizeAttr = this.allStarsGeo.getAttribute('aSize') as THREE.BufferAttribute;
+      const tempAttr = this.allStarsGeo.getAttribute('aTemp') as THREE.BufferAttribute;
+      const flagsAttr = this.allStarsGeo.getAttribute('aFlags') as THREE.BufferAttribute;
+
+      const posArr = posAttr.array as Float32Array;
+      const colArr = colAttr.array as Float32Array;
+      const sizeArr = sizeAttr.array as Float32Array;
+      const tempArr = tempAttr.array as Float32Array;
+      const flagsArr = flagsAttr.array as Float32Array;
+      let anyDetailFade = false;
+
+      for (let i = 0; i < sCount; i += 1) {
+        const s = stars[i];
+        posArr[i * 3] = s.x;
+        posArr[i * 3 + 1] = s.y;
+        posArr[i * 3 + 2] = s.z;
+        const rgb = s.rgbCache ?? (s.rgbCache = hexToRgbUnit(s.colorHex));
+        colArr[i * 3] = rgb[0];
+        colArr[i * 3 + 1] = rgb[1];
+        colArr[i * 3 + 2] = rgb[2];
+        sizeArr[i] = s.isGalaxyCore
+          ? 1.55
+          : s.stage === 'black_hole'
+          ? 0.55
+          : s.stage === 'supernova'
+          ? 2.1
+          : THREE.MathUtils.clamp(0.68 + (s.radius / 0.058) * 0.72, 0.65, 1.48);
+        tempArr[i] = s.temperature;
+
+        let kindFlag = 0;
+        if (s.stage === 'black_hole') kindFlag = s.isGalaxyCore ? 5 : 4;
+        else if (s.stage === 'neutron_star') kindFlag = 3;
+        else if (s.stage === 'supernova') kindFlag = 2;
+        else if (s.isNewlyFormed) kindFlag = 1;
+
+        let detailFade = 0;
+        if (camDist < 65 && this.detailBundles.has(s.id)) {
+          detailFade =
+            s.stage === 'supernova'
+              ? 1.0 - THREE.MathUtils.smoothstep(camDist, 32, 65)
+              : s.isGalaxyCore
+              ? 1.0 - THREE.MathUtils.smoothstep(camDist, 14, 32)
+              : s.id === this.engine.inspectedId
+              ? 1.0 - THREE.MathUtils.smoothstep(camDist, 10, 24)
+              : 1.0 - THREE.MathUtils.smoothstep(camDist, 5.5, 14);
+          anyDetailFade = true;
+        }
+
+        flagsArr[i * 3] = kindFlag;
+        flagsArr[i * 3 + 1] = s.isGalaxyCore ? 1.0 : s.galaxyId ? 0.55 : 0.25;
+        flagsArr[i * 3 + 2] = detailFade;
+      }
+
+      this.hadDetailFades = anyDetailFade;
+      this.lastDetailFadeCamDist = camDist;
+      posAttr.needsUpdate = true;
+      colAttr.needsUpdate = true;
+      sizeAttr.needsUpdate = true;
+      tempAttr.needsUpdate = true;
+      flagsAttr.needsUpdate = true;
+      this.allStarsGeo.setDrawRange(0, sCount);
+      this.engine.renderDirty = false;
+    } else if (shouldRefreshDetailFadeOnly) {
+      const flagsAttr = this.allStarsGeo.getAttribute('aFlags') as THREE.BufferAttribute;
+      const flagsArr = flagsAttr.array as Float32Array;
+      let anyDetailFade = false;
+      for (let i = 0; i < sCount; i += 1) {
+        const s = stars[i];
+        let detailFade = 0;
+        if (camDist < 65 && this.detailBundles.has(s.id)) {
+          detailFade =
+            s.stage === 'supernova'
+              ? 1.0 - THREE.MathUtils.smoothstep(camDist, 32, 65)
+              : s.isGalaxyCore
+              ? 1.0 - THREE.MathUtils.smoothstep(camDist, 14, 32)
+              : s.id === this.engine.inspectedId
+              ? 1.0 - THREE.MathUtils.smoothstep(camDist, 10, 24)
+              : 1.0 - THREE.MathUtils.smoothstep(camDist, 5.5, 14);
+          anyDetailFade = true;
+        }
+        flagsArr[i * 3 + 2] = detailFade;
+      }
+      this.hadDetailFades = anyDetailFade;
+      this.lastDetailFadeCamDist = camDist;
+      flagsAttr.needsUpdate = true;
+    }
+  }
+
+  private syncMobileImpostorAndStars(camDist: number): void {
+    // 1. Mobile 2D/3D Hybrid Tier: allocate up to 56,000 crisp 3D stars for nearby galaxies
+    this.syncGpuGalaxyDataTextures();
+    const targetShiftSq = this.controls.target.distanceToSquared(this.gpuLastAllocTarget);
+    const shiftThreshold = Math.max(16, Math.min(90, camDist * 0.25));
+    const zoomShiftRatio =
+      Math.abs(camDist - this.gpuLastAllocCamDist) / Math.max(10, this.gpuLastAllocCamDist);
+    const nowMs = performance.now();
+
+    if (
+      this.engine.gpuPoolDirty ||
+      (camDist < 195 && this.gpuActiveStarDrawCount === 0) ||
+      (this.gpuStreamDone &&
+        (targetShiftSq > shiftThreshold * shiftThreshold || zoomShiftRatio > 0.45) &&
+        nowMs - this.gpuLastStreamStartMs > 340)
+    ) {
+      this.rebuildGpuGalaxyStarPool(camDist, true);
+    } else {
+      if (!this.gpuStreamDone) {
+        this.stepGpuStreamChunk(8000, 1.5);
+      }
+      if (this.engine.virtualMaskDirty && this.gpuStreamDone) {
+        this.syncVirtualGpuMask();
+      }
+    }
+
+    this.gpuGalaxyPoints.visible = this.gpuActiveStarDrawCount > 0;
+
+    // 2. High-Density 512x512 Pre-Baked Galaxy Impostors with True 3D Disk Inclination Foreshortening
+    this.camera.updateMatrixWorld();
+    const galaxies = this.engine.galaxies;
+    const gCount = Math.min(galaxies.length, MAX_MOBILE_IMPOSTORS);
+    const gPosAttr = this.mobileImpostorGeo.getAttribute('position') as THREE.BufferAttribute;
+    const gColAttr = this.mobileImpostorGeo.getAttribute('color') as THREE.BufferAttribute;
+    const gParamsAttr = this.mobileImpostorGeo.getAttribute('aGalParams') as THREE.BufferAttribute;
+    const gTiltAttr = this.mobileImpostorGeo.getAttribute('aGalTilt') as THREE.BufferAttribute;
+    const gPosArr = gPosAttr.array as Float32Array;
+    const gColArr = gColAttr.array as Float32Array;
+    const gParamsArr = gParamsAttr.array as Float32Array;
+    const gTiltArr = gTiltAttr.array as Float32Array;
+
+    for (let i = 0; i < gCount; i += 1) {
+      const g = galaxies[i];
+      gPosArr[i * 3] = g.x;
+      gPosArr[i * 3 + 1] = g.y;
+      gPosArr[i * 3 + 2] = g.z;
+      _tmpColor.set(g.colorTint);
+      gColArr[i * 3] = _tmpColor.r;
+      gColArr[i * 3 + 1] = _tmpColor.g;
+      gColArr[i * 3 + 2] = _tmpColor.b;
+
+      const fade3d = this.mobile3dGalFade.get(i) ?? 1.0;
+      const baseBright = g.starCount >= 300 ? 1.25 : 0.95;
+
+      const pOff = i * 4;
+      gParamsArr[pOff] = g.radius;
+      gParamsArr[pOff + 1] = encodeGalaxyMorphCode(resolveGalaxyMorphology(g));
+      gParamsArr[pOff + 2] = (this.engine.galSpinPhase[i] ?? 0) * (LIN_SHU_OMEGA_PATTERN * 0.35);
+      gParamsArr[pOff + 3] = baseBright * fade3d;
+
+      _vec3A
+        .set(g.spinAxis[0], g.spinAxis[1], g.spinAxis[2])
+        .transformDirection(this.camera.matrixWorldInverse);
+      const tOff = i * 3;
+      gTiltArr[tOff] = Math.atan2(-_vec3A.x, -_vec3A.y);
+      gTiltArr[tOff + 1] =
+        g.galaxyType === 'elliptical' ? 0.8 : Math.max(0.24, Math.abs(_vec3A.z));
+      gTiltArr[tOff + 2] = 0;
+    }
+    gPosAttr.needsUpdate = true;
+    gColAttr.needsUpdate = true;
+    gParamsAttr.needsUpdate = true;
+    gTiltAttr.needsUpdate = true;
+    this.mobileImpostorGeo.setDrawRange(0, gCount);
+
+    // 3. Strict Frustum + Distance Budgeted Foreground Stars (max ~6,500)
+    _projScreenMatrix.multiplyMatrices(
+      this.camera.projectionMatrix,
+      this.camera.matrixWorldInverse
+    );
+    _frustum.setFromProjectionMatrix(_projScreenMatrix);
+
+    const posAttr = this.allStarsGeo.getAttribute('position') as THREE.BufferAttribute;
+    const colAttr = this.allStarsGeo.getAttribute('color') as THREE.BufferAttribute;
+    const sizeAttr = this.allStarsGeo.getAttribute('aSize') as THREE.BufferAttribute;
+    const tempAttr = this.allStarsGeo.getAttribute('aTemp') as THREE.BufferAttribute;
+    const flagsAttr = this.allStarsGeo.getAttribute('aFlags') as THREE.BufferAttribute;
+
+    const posArr = posAttr.array as Float32Array;
+    const colArr = colAttr.array as Float32Array;
+    const sizeArr = sizeAttr.array as Float32Array;
+    const tempArr = tempAttr.array as Float32Array;
+    const flagsArr = flagsAttr.array as Float32Array;
+
+    const stars = this.engine.stars;
+    const maxMobileStars = 6500;
+    const maxDistSq = Math.max(160, camDist * 2.25) ** 2;
+    const cx = this.camera.position.x;
+    const cy = this.camera.position.y;
+    const cz = this.camera.position.z;
+
+    let out = 0;
+    for (let i = 0; i < stars.length && out < maxMobileStars; i += 1) {
+      const s = stars[i];
+      if (
+        camDist > 260 &&
+        s.galaxyId &&
+        !s.isGalaxyCore &&
+        !s.isPersistentEdit &&
+        s.stage !== 'supernova'
+      ) {
+        continue;
+      }
+      const dx = s.x - cx;
+      const dy = s.y - cy;
+      const dz = s.z - cz;
+      const dSq = dx * dx + dy * dy + dz * dz;
+      if (!s.isGalaxyCore && dSq > maxDistSq) continue;
+
+      _vec3A.set(s.x, s.y, s.z);
+      if (dSq > 1600 && !_frustum.containsPoint(_vec3A)) continue;
+
+      posArr[out * 3] = s.x;
+      posArr[out * 3 + 1] = s.y;
+      posArr[out * 3 + 2] = s.z;
+      const rgb = s.rgbCache ?? (s.rgbCache = hexToRgbUnit(s.colorHex));
+      colArr[out * 3] = rgb[0];
+      colArr[out * 3 + 1] = rgb[1];
+      colArr[out * 3 + 2] = rgb[2];
+      sizeArr[out] = s.isGalaxyCore
+        ? 1.55
+        : s.stage === 'black_hole'
+        ? 0.55
+        : s.stage === 'supernova'
+        ? 2.1
+        : THREE.MathUtils.clamp(0.68 + (s.radius / 0.058) * 0.72, 0.65, 1.48);
+      tempArr[out] = s.temperature;
+
+      let kindFlag = 0;
+      if (s.stage === 'black_hole') kindFlag = s.isGalaxyCore ? 5 : 4;
+      else if (s.stage === 'neutron_star') kindFlag = 3;
+      else if (s.stage === 'supernova') kindFlag = 2;
+      else if (s.isNewlyFormed) kindFlag = 1;
+
+      let detailFade = 0;
+      if (camDist < 65 && this.detailBundles.has(s.id)) {
+        detailFade =
+          s.stage === 'supernova'
+            ? 1.0 - THREE.MathUtils.smoothstep(camDist, 32, 65)
+            : s.isGalaxyCore
+            ? 1.0 - THREE.MathUtils.smoothstep(camDist, 14, 32)
+            : s.id === this.engine.inspectedId
+            ? 1.0 - THREE.MathUtils.smoothstep(camDist, 10, 24)
+            : 1.0 - THREE.MathUtils.smoothstep(camDist, 5.5, 14);
+      }
+
+      flagsArr[out * 3] = kindFlag;
+      flagsArr[out * 3 + 1] = s.isGalaxyCore ? 1.0 : s.galaxyId ? 0.55 : 0.25;
+      flagsArr[out * 3 + 2] = detailFade;
+      out += 1;
+    }
+
+    posAttr.needsUpdate = true;
+    colAttr.needsUpdate = true;
+    sizeAttr.needsUpdate = true;
+    tempAttr.needsUpdate = true;
+    flagsAttr.needsUpdate = true;
+    this.allStarsGeo.setDrawRange(0, out);
+    this.engine.renderDirty = false;
+  }
+
+  private syncGravitationalLenses(camDist: number): void {
+    const enabled = this.graphicsConfig.gravitationalLensing;
+    const lensEnabledVal = enabled ? 1.0 : 0.0;
+    this.bgStarsMat.uniforms.uGravLensEnabled.value = lensEnabledVal;
+    this.nebulaMat.uniforms.uGravLensEnabled.value = lensEnabledVal;
+    this.allStarsMat.uniforms.uGravLensEnabled.value = lensEnabledVal;
+    this.gpuGalaxyMat.uniforms.uGravLensEnabled.value = lensEnabledVal;
+    this.spiralDustMat.uniforms.uGravLensEnabled.value = lensEnabledVal;
+    this.mobileImpostorMat.uniforms.uGravLensEnabled.value = lensEnabledVal;
+
+    if (!enabled) {
+      this.bgStarsMat.uniforms.uGravLensCount.value = 0;
+      this.nebulaMat.uniforms.uGravLensCount.value = 0;
+      this.allStarsMat.uniforms.uGravLensCount.value = 0;
+      this.gpuGalaxyMat.uniforms.uGravLensCount.value = 0;
+      this.spiralDustMat.uniforms.uGravLensCount.value = 0;
+      this.mobileImpostorMat.uniforms.uGravLensCount.value = 0;
+      if (this.lensingPass) this.lensingPass.uniforms.uLensCount.value = 0;
+      this.mobileLensGroup.visible = false;
+      return;
+    }
+
+    this.camera.updateMatrixWorld();
+    this.nebulaMesh.updateMatrixWorld();
+    _mat4Inv
+      .multiplyMatrices(this.camera.matrixWorldInverse, this.nebulaMesh.matrixWorld)
+      .invert();
+    this.nebulaMat.uniforms.uNebulaInvMV.value.copy(_mat4Inv);
+
+    const strength = this.graphicsConfig.lensingStrength;
+
+    // 1. 3D General Relativity Foreground Galaxy Lenses (strictly bends light with D_S > D_L)
+    const lenses3d = this.gravLens3dScratch;
+    lenses3d.length = 0;
+    const galaxies = this.engine.galaxies;
+    for (let i = 0; i < galaxies.length; i += 1) {
+      const g = galaxies[i];
+      _vec3A.set(g.x, g.y, g.z).applyMatrix4(this.camera.matrixWorldInverse);
+      const dl = -_vec3A.z;
+      if (dl <= 0.5 || dl > Math.max(900, camDist * 2.8)) continue;
+
+      const angX = Math.abs(_vec3A.x) / dl;
+      const angY = Math.abs(_vec3A.y) / dl;
+      if (angX > 1.65 && angY > 1.35) continue;
+
+      const mEff = g.mass + g.darkMatterMass;
+      const thetaE = THREE.MathUtils.clamp(
+        ((Math.sqrt(mEff) * 0.0042) / Math.sqrt(Math.max(8.0, dl))) * strength,
+        0.0,
+        0.14
+      );
+      if (thetaE <= 0.0005) continue;
+
+      const thetaCore = Math.max(thetaE * 0.28, (g.radius * 0.06) / Math.max(1.0, dl));
+      const centBias = 1.0 / (1.0 + angX * angX + angY * angY);
+      const score = thetaE * (0.4 + 0.6 * centBias) * (g.id === this.engine.inspectedId ? 1.4 : 1.0);
+      lenses3d.push({
+        vx: _vec3A.x,
+        vy: _vec3A.y,
+        vz: _vec3A.z,
+        dl,
+        thetaE,
+        thetaCore,
+        radius: g.radius,
+        score,
+      });
+    }
+
+    if (lenses3d.length > MAX_VERTEX_LENSES) {
+      lenses3d.sort((a, b) => b.score - a.score);
+      lenses3d.length = MAX_VERTEX_LENSES;
+    }
+
+    for (let i = 0; i < lenses3d.length; i += 1) {
+      const l = lenses3d[i];
+      this.gravLensPosArr[i].set(l.vx, l.vy, l.vz, l.thetaE);
+      this.gravLensParamArr[i].set(l.dl, l.thetaCore, l.radius, 0);
+    }
+
+    const lens3dCount = lenses3d.length;
+    this.bgStarsMat.uniforms.uGravLensCount.value = lens3dCount;
+    this.nebulaMat.uniforms.uGravLensCount.value = lens3dCount;
+    this.allStarsMat.uniforms.uGravLensCount.value = lens3dCount;
+    this.gpuGalaxyMat.uniforms.uGravLensCount.value = lens3dCount;
+    this.spiralDustMat.uniforms.uGravLensCount.value = lens3dCount;
+    this.mobileImpostorMat.uniforms.uGravLensCount.value = lens3dCount;
+
+    // 2. Schwarzschild Black-Hole-Only Post-Processing & Mobile Photon Ring Sprites
+    const candidates = this.lensCandidateBuffer;
+    candidates.length = 0;
+
+    const cx = this.camera.position.x;
+    const cy = this.camera.position.y;
+    const cz = this.camera.position.z;
+    const fovRad = THREE.MathUtils.degToRad(this.camera.fov);
+    const uvScale = 1.0 / (2.0 * Math.tan(fovRad * 0.5));
+
+    for (let i = 0; i < this.engine.stars.length; i += 1) {
+      const s = this.engine.stars[i];
+      if (s.stage !== 'black_hole') continue;
+      const d = Math.hypot(s.x - cx, s.y - cy, s.z - cz);
+      if (d < 0.05) continue;
+
+      if (s.isGalaxyCore) {
+        const gIdx = s.galaxyId ? this.galIdToIdx.get(s.galaxyId) : undefined;
+        const hostRadius = gIdx !== undefined && galaxies[gIdx] ? galaxies[gIdx].radius : 24;
+        if (d > Math.max(48, hostRadius * 2.2)) continue;
+      } else if (d > 75) {
+        continue;
+      }
+
+      _vec3A.set(s.x, s.y, s.z).project(this.camera);
+      if (_vec3A.z > 1 || _vec3A.z < -1) continue;
+      const u = _vec3A.x * 0.5 + 0.5;
+      const v = _vec3A.y * 0.5 + 0.5;
+      if (u < -0.2 || u > 1.2 || v < -0.2 || v > 1.2) continue;
+
+      const rS = Math.max(0.012, s.radius * 0.85);
+      const bCritUv = ((2.598 * rS) / d) * uvScale;
+      if (bCritUv <= 0.0004) continue;
+
+      const rEUv = THREE.MathUtils.clamp(
+        ((Math.sqrt(s.mass) * 0.018) / Math.sqrt(d)) * strength * uvScale,
+        bCritUv * 1.45,
+        0.22
+      );
+      candidates.push({
+        u,
+        v,
+        rE: rEUv,
+        bCrit: bCritUv,
+        wx: s.x,
+        wy: s.y,
+        wz: s.z,
+        rS,
+        score: bCritUv + rEUv,
+      });
+    }
+
+    if (candidates.length > MAX_POST_LENSES) {
+      candidates.sort((a, b) => b.score - a.score);
+      candidates.length = MAX_POST_LENSES;
+    }
+
+    if (this.isMobileActive) {
+      this.mobileLensGroup.visible = candidates.length > 0;
+      for (let i = 0; i < candidates.length; i += 1) {
+        const c = candidates[i];
+        const slot = this.mobileLensSprites[i];
+        slot.mesh.visible = true;
+        slot.mesh.position.set(c.wx, c.wy, c.wz);
+        slot.mesh.quaternion.copy(this.camera.quaternion);
+        // Photon ring at UV=0.39 on 4.4-unit quad matches b_c = 2.598 * rS
+        slot.mesh.scale.setScalar((2.598 * c.rS) / 0.858);
+        slot.mat.uniforms.uOpacity.value = 0.65 * Math.min(1.5, strength);
+      }
+      for (let i = candidates.length; i < MAX_POST_LENSES; i += 1) {
+        this.mobileLensSprites[i].mesh.visible = false;
+      }
+    } else if (this.lensingPass) {
+      this.mobileLensGroup.visible = false;
+      const lensUniforms = this.lensingPass.uniforms.uLenses.value as THREE.Vector4[];
+      for (let i = 0; i < candidates.length; i += 1) {
+        const c = candidates[i];
+        lensUniforms[i].set(c.u, c.v, c.rE, c.bCrit);
+      }
+      this.lensingPass.uniforms.uLensCount.value = candidates.length;
+    }
+  }
+
+  private syncDarkMatterRings(): void {
+    const galaxies = this.engine.galaxies;
+    const limit = this.isMobileActive ? 900 : MAX_HALO_GALAXIES;
+    const gCount = Math.min(galaxies.length, limit);
+    this.darkMatterLines.visible = gCount > 0;
+    if (gCount === 0) {
+      this.darkMatterGeo.setDrawRange(0, 0);
+      return;
+    }
+
+    const posAttr = this.darkMatterGeo.getAttribute('position') as THREE.BufferAttribute;
+    const colAttr = this.darkMatterGeo.getAttribute('color') as THREE.BufferAttribute;
+    const posArr = posAttr.array as Float32Array;
+    const colArr = colAttr.array as Float32Array;
+
+    let vCursor = 0;
+    const segStep = this.isMobileActive ? 2 : 1;
+
+    const emitRing = (
+      cx: number,
+      cy: number,
+      cz: number,
+      ux: number,
+      uy: number,
+      uz: number,
+      vx: number,
+      vy: number,
+      vz: number,
+      radius: number,
+      rCol: number,
+      gCol: number,
+      bCol: number
+    ) => {
+      for (let s = 0; s < RING_SEGMENTS; s += segStep) {
+        const nextS = Math.min(RING_SEGMENTS, s + segStep);
+        const a0 = (s / RING_SEGMENTS) * Math.PI * 2;
+        const a1 = (nextS / RING_SEGMENTS) * Math.PI * 2;
+        const c0 = Math.cos(a0) * radius;
+        const s0 = Math.sin(a0) * radius;
+        const c1 = Math.cos(a1) * radius;
+        const s1 = Math.sin(a1) * radius;
+
+        const p0 = vCursor * 3;
+        posArr[p0] = cx + ux * c0 + vx * s0;
+        posArr[p0 + 1] = cy + uy * c0 + vy * s0;
+        posArr[p0 + 2] = cz + uz * c0 + vz * s0;
+        colArr[p0] = rCol;
+        colArr[p0 + 1] = gCol;
+        colArr[p0 + 2] = bCol;
+        vCursor += 1;
+
+        const p1 = vCursor * 3;
+        posArr[p1] = cx + ux * c1 + vx * s1;
+        posArr[p1 + 1] = cy + uy * c1 + vy * s1;
+        posArr[p1 + 2] = cz + uz * c1 + vz * s1;
+        colArr[p1] = rCol;
+        colArr[p1 + 1] = gCol;
+        colArr[p1 + 2] = bCol;
+        vCursor += 1;
+      }
+    };
+
+    for (let i = 0; i < gCount; i += 1) {
+      const g = galaxies[i];
+      _basisN.set(g.spinAxis[0], g.spinAxis[1], g.spinAxis[2]).normalize();
+      if (Math.abs(_basisN.x) < 0.8) _basisU.set(1, 0, 0);
+      else _basisU.set(0, 1, 0);
+      _basisU.crossVectors(_basisU, _basisN).normalize();
+      _basisV.crossVectors(_basisN, _basisU).normalize();
+
+      const r200 = g.haloRadius;
+      const rs = Math.max(4, r200 / Math.max(2, g.haloConcentration));
+      const isSelected = g.id === this.engine.inspectedId;
+      const boost = isSelected ? 1.4 : 1.0;
+
+      emitRing(g.x, g.y, g.z, _basisU.x, _basisU.y, _basisU.z, _basisV.x, _basisV.y, _basisV.z, r200, 0.5 * boost, 0.55 * boost, 0.98 * boost);
+      emitRing(g.x, g.y, g.z, _basisU.x, _basisU.y, _basisU.z, _basisN.x, _basisN.y, _basisN.z, r200, 0.34 * boost, 0.38 * boost, 0.85 * boost);
+      emitRing(g.x, g.y, g.z, _basisV.x, _basisV.y, _basisV.z, _basisN.x, _basisN.y, _basisN.z, r200, 0.34 * boost, 0.38 * boost, 0.85 * boost);
+      emitRing(g.x, g.y, g.z, _basisU.x, _basisU.y, _basisU.z, _basisV.x, _basisV.y, _basisV.z, rs, 0.38 * boost, 0.72 * boost, 0.96 * boost);
+    }
+
+    posAttr.needsUpdate = true;
+    colAttr.needsUpdate = true;
+    this.darkMatterGeo.setDrawRange(0, vCursor);
+  }
+
+  private syncHeroPlanet(elapsedSec: number): void {
+    const tracked = this.engine.planetViewMode !== 'none' ? this.getTrackedPlanet() : null;
+    if (!tracked) {
+      this.heroPlanetGroup.visible = false;
+      return;
+    }
+
+    const { star, planet } = tracked;
+    const inSurface = this.engine.planetViewMode === 'planet_surface';
+    const atmo = solvePlanetAtmosphere(planet, star);
+    const seedVal = (hashString32(planet.id) % 10000) / 1000.0;
+    const spin = planet.axialSpinAngle ?? 0;
+
+    this.computePlanetWorldPos(star, planet, _planetPos);
+    _sunDir.set(star.x, star.y, star.z).sub(_planetPos).normalize();
+
+    this.heroPlanetGroup.visible = true;
+    this.heroPlanetGroup.position.copy(_planetPos);
+
+    this.heroTerrainMesh.scale.setScalar(planet.radius);
+    this.heroTerrainMesh.rotation.y = spin;
+    const tUni = this.heroTerrainMat.uniforms;
+    tUni.uTime.value = elapsedSec;
+    tUni.uSeed.value = seedVal;
+    tUni.uPlanetType.value = PLANET_TYPE_CODE[planet.planetType ?? 'rocky'];
+    tUni.uBaseColor.value.set(planet.color);
+    tUni.uSunDir.value.copy(_sunDir);
+    tUni.uSunColor.value.set(star.colorHex);
+    tUni.uScatterColor.value.setRGB(
+      atmo.skyScatterRgb[0],
+      atmo.skyScatterRgb[1],
+      atmo.skyScatterRgb[2]
+    );
+    tUni.uHorizonColor.value.setRGB(
+      atmo.skyHorizonRgb[0],
+      atmo.skyHorizonRgb[1],
+      atmo.skyHorizonRgb[2]
+    );
+    tUni.uTotalPressure.value = atmo.totalPressureBar;
+    tUni.uIceCoverage.value = atmo.iceCoverage;
+    tUni.uOceanCoverage.value = atmo.oceanCoverage;
+    tUni.uLavaIntensity.value = atmo.lavaIntensity;
+    tUni.uHazeDensity.value = atmo.hazeDensity;
+
+    this.heroCloudMesh.visible = atmo.cloudDensity > 0.015 && atmo.totalPressureBar > 0.002;
+    this.heroCloudMesh.scale.setScalar(planet.radius * (inSurface ? 1.032 : 1.012));
+    this.heroCloudMesh.rotation.y = spin * 1.08 + elapsedSec * 0.008;
+    const cUni = this.heroCloudMat.uniforms;
+    cUni.uTime.value = elapsedSec;
+    cUni.uSeed.value = seedVal;
+    cUni.uCloudDensity.value = atmo.cloudDensity;
+    cUni.uTotalPressure.value = atmo.totalPressureBar;
+    cUni.uSunDir.value.copy(_sunDir);
+    cUni.uSunColor.value.set(star.colorHex);
+    cUni.uCloudColor.value.setRGB(
+      0.72 + atmo.skyHorizonRgb[0] * 0.28,
+      0.74 + atmo.skyHorizonRgb[1] * 0.26,
+      0.76 + atmo.skyHorizonRgb[2] * 0.24
+    );
+    cUni.uHorizonColor.value.setRGB(
+      atmo.skyHorizonRgb[0],
+      atmo.skyHorizonRgb[1],
+      atmo.skyHorizonRgb[2]
+    );
+    cUni.uInsideSurface.value = inSurface ? 1.0 : 0.0;
+
+    this.heroAtmoLimbMesh.visible = !inSurface && atmo.totalPressureBar > 0.002;
+    this.heroAtmoLimbMesh.scale.setScalar(planet.radius * 1.052);
+    const lUni = this.heroAtmoLimbMat.uniforms;
+    lUni.uSunDir.value.copy(_sunDir);
+    lUni.uSunColor.value.set(star.colorHex);
+    lUni.uScatterColor.value.setRGB(
+      atmo.skyScatterRgb[0],
+      atmo.skyScatterRgb[1],
+      atmo.skyScatterRgb[2]
+    );
+    lUni.uHorizonColor.value.setRGB(
+      atmo.skyHorizonRgb[0],
+      atmo.skyHorizonRgb[1],
+      atmo.skyHorizonRgb[2]
+    );
+    lUni.uTotalPressure.value = atmo.totalPressureBar;
+    lUni.uHazeDensity.value = atmo.hazeDensity;
+
+    this.heroSkyDomeMesh.visible = inSurface && atmo.totalPressureBar > 0.002;
+    this.heroSkyDomeMesh.scale.setScalar(planet.radius * 1.18);
+    const sUni = this.heroSkyDomeMat.uniforms;
+    sUni.uPlanetCenter.value.copy(_planetPos);
+    sUni.uSunDir.value.copy(_sunDir);
+    sUni.uSunColor.value.set(star.colorHex);
+    sUni.uScatterColor.value.setRGB(
+      atmo.skyScatterRgb[0],
+      atmo.skyScatterRgb[1],
+      atmo.skyScatterRgb[2]
+    );
+    sUni.uHorizonColor.value.setRGB(
+      atmo.skyHorizonRgb[0],
+      atmo.skyHorizonRgb[1],
+      atmo.skyHorizonRgb[2]
+    );
+    sUni.uTotalPressure.value = atmo.totalPressureBar;
+    sUni.uHazeDensity.value = atmo.hazeDensity;
+
+    this.heroRingMesh.visible = Boolean(planet.hasRing);
+    if (planet.hasRing) {
+      this.heroRingMesh.scale.setScalar(planet.radius);
+    }
+  }
+
+  private syncCloseRangeStarDetails(camDist: number, elapsedSec: number): void {
+    const detailRadius = Math.max(2.6, camDist * 1.35);
+    const detailRadiusSq = detailRadius * detailRadius;
+    const maxDetailCount = this.isMobileActive ? 32 : 72;
+    const haloScale = this.graphicsConfig.bloomEnabled ? 1.0 : 0.45;
+    const inPlanetView = this.engine.planetViewMode !== 'none';
+    const inSurface = this.engine.planetViewMode === 'planet_surface';
+    let planetHighlightPlaced = false;
+
+    const activeIds = this.detailActiveIdsScratch;
+    activeIds.clear();
+    if (camDist < 65 || inPlanetView) {
+      const candidates = this.detailCandidatesScratch;
+      candidates.length = 0;
+      const tx = this.controls.target.x;
+      const ty = this.controls.target.y;
+      const tz = this.controls.target.z;
+
+      for (let i = 0; i < this.engine.stars.length; i += 1) {
+        const s = this.engine.stars[i];
+        const dx = s.x - tx;
+        const dy = s.y - ty;
+        const dz = s.z - tz;
+        const dSq = dx * dx + dy * dy + dz * dz;
+        const isInspected = s.id === this.engine.inspectedId;
+        const isTrackedHost = s.id === this.trackedPlanetStarId;
+        const inRange =
+          isTrackedHost ||
+          (s.stage === 'supernova'
+            ? camDist < 65
+            : s.isGalaxyCore
+            ? camDist < 32 && dSq < detailRadiusSq * 2.5
+            : isInspected
+            ? camDist < 24
+            : camDist < 14 && dSq < detailRadiusSq);
+
+        if (inRange) {
+          candidates.push({ s, dSq: isTrackedHost ? 0 : dSq });
+        }
+      }
+
+      if (candidates.length > maxDetailCount) {
+        candidates.sort((a, b) => a.dSq - b.dSq);
+        candidates.length = maxDetailCount;
+      }
+
+      for (const { s } of candidates) {
+        activeIds.add(s.id);
+        const isTrackedHost = s.id === this.trackedPlanetStarId;
+        let bundle = this.detailBundles.get(s.id);
+        const needsRebuild =
+          bundle &&
+          (this.engine.planetDirtyStarIds.has(s.id) ||
+            (bundle.stage !== s.stage &&
+              (s.stage === 'black_hole' || bundle.stage === 'black_hole')));
+
+        if (needsRebuild && bundle) {
+          this.disposeDetailBundle(bundle);
+          this.detailBundles.delete(s.id);
+          this.engine.planetDirtyStarIds.delete(s.id);
+          bundle = undefined;
+        }
+
+        if (!bundle) {
+          bundle = this.createDetailBundle(s);
+          this.detailBundles.set(s.id, bundle);
+          this.starDetailGroup.add(bundle.group);
+          this.engine.planetDirtyStarIds.delete(s.id);
+        }
+
+        const detailAlpha = isTrackedHost
+          ? 1.0
+          : s.stage === 'supernova'
+          ? 1.0 - THREE.MathUtils.smoothstep(camDist, 32, 65)
+          : s.isGalaxyCore
+          ? 1.0 - THREE.MathUtils.smoothstep(camDist, 14, 32)
+          : s.id === this.engine.inspectedId
+          ? 1.0 - THREE.MathUtils.smoothstep(camDist, 10, 24)
+          : 1.0 - THREE.MathUtils.smoothstep(camDist, 5.5, 14);
+
+        bundle.stage = s.stage;
+        bundle.group.position.set(s.x, s.y, s.z);
+
+        const hasHighEnergy = (this.wavelengthMask & (8 | 32)) !== 0;
+
+        if (s.stage === 'black_hole') {
+          if (s.isGalaxyCore) {
+            bundle.coreMesh.scale.setScalar(Math.max(0.025, s.radius * 0.85));
+            if (bundle.accretionMesh && bundle.accretionMaterial) {
+              bundle.accretionMesh.scale.setScalar(Math.max(0.04, s.radius * 2.1));
+              bundle.accretionMaterial.uniforms.uTime.value = elapsedSec;
+              bundle.accretionMaterial.uniforms.uOpacity.value = detailAlpha;
+              bundle.accretionMaterial.uniforms.uWavelengthMask.value = this.wavelengthMask;
+            }
+            if (bundle.lensingMesh && bundle.lensingMaterial) {
+              bundle.lensingMesh.visible =
+                this.isMobileActive && this.graphicsConfig.gravitationalLensing;
+              bundle.lensingMesh.scale.setScalar(Math.max(0.05, s.radius * 2.5));
+              bundle.lensingMesh.quaternion.copy(this.camera.quaternion);
+              bundle.lensingMaterial.uniforms.uOpacity.value = detailAlpha;
+            }
+            bundle.coronaSprite.scale.setScalar(s.radius * 2.6 * haloScale);
+            bundle.coronaMaterial.opacity = detailAlpha * (hasHighEnergy ? 0.72 : 0.3);
+          } else {
+            bundle.coreMesh.scale.setScalar(Math.max(0.01, s.radius));
+            if (bundle.lensingMesh && bundle.lensingMaterial) {
+              bundle.lensingMesh.visible =
+                this.isMobileActive && this.graphicsConfig.gravitationalLensing;
+              bundle.lensingMesh.scale.setScalar(Math.max(0.02, s.radius * 2.2));
+              bundle.lensingMesh.quaternion.copy(this.camera.quaternion);
+              bundle.lensingMaterial.uniforms.uOpacity.value =
+                detailAlpha * (hasHighEnergy ? 0.82 : 0.32);
+            }
+            bundle.coronaSprite.scale.setScalar(Math.max(0.03, s.radius * 2.4 * haloScale));
+            bundle.coronaMaterial.opacity = hasHighEnergy ? detailAlpha * 0.38 : 0.0;
+          }
+        } else {
+          bundle.coreMesh.scale.setScalar(s.radius);
+          const mat = bundle.coreMaterial as THREE.ShaderMaterial;
+          if (mat.uniforms) {
+            mat.uniforms.uTime.value = elapsedSec;
+            mat.uniforms.uOpacity.value = detailAlpha;
+            mat.uniforms.uColor.value.set(s.colorHex);
+            mat.uniforms.uIntensity.value = s.stage === 'supernova' ? 2.6 : 1.65;
+            mat.uniforms.uTemp.value = s.temperature;
+            mat.uniforms.uWavelengthMask.value = this.wavelengthMask;
+          }
+          const isBD = s.temperature > 10 && s.temperature < 2300;
+          const hasIR = (this.wavelengthMask & 2) !== 0;
+          const hasOnlyOptical = this.wavelengthMask === 1;
+          const dimCool = isBD && hasOnlyOptical ? 0.25 : isBD && hasIR ? 1.15 : 1.0;
+          bundle.coronaSprite.scale.setScalar(
+            s.radius *
+              haloScale *
+              (s.stage === 'supernova' ? 4.2 : isBD && hasOnlyOptical ? 1.6 : 2.1)
+          );
+          bundle.coronaMaterial.color.set(isBD && hasIR ? '#F59E0B' : s.colorHex);
+          bundle.coronaMaterial.opacity =
+            detailAlpha *
+            dimCool *
+            (s.stage === 'supernova'
+              ? 0.85
+              : (this.wavelengthMask & (8 | 32)) === this.wavelengthMask
+              ? 0.1
+              : 0.45);
+        }
+
+        if (s.stage === 'supernova') {
+          if (!bundle.supernovaMesh) {
+            const snMat = createSupernovaShellMaterial();
+            const snMesh = new THREE.Mesh(this.supernovaGeometry, snMat);
+            bundle.group.add(snMesh);
+            bundle.supernovaMesh = snMesh;
+            bundle.supernovaMaterial = snMat;
+          }
+          const progress = Math.min(1, s.supernovaTimer / 2.8);
+          bundle.supernovaMesh.visible = true;
+          bundle.supernovaMesh.scale.setScalar(s.radius * 3.2 + progress * 1.35);
+          bundle.supernovaMaterial!.uniforms.uProgress.value = progress;
+          bundle.supernovaMaterial!.uniforms.uTime.value = elapsedSec;
+        } else if (bundle.supernovaMesh) {
+          bundle.supernovaMesh.visible = false;
+        }
+
+        const showPlanets = isTrackedHost || camDist < PLANET_VISIBILITY_MAX_DIST;
+        const planetFade = isTrackedHost
+          ? 1.0
+          : showPlanets
+          ? Math.min(1, (PLANET_VISIBILITY_MAX_DIST - camDist) / 0.65)
+          : 0;
+        bundle.planetsGroup.visible = showPlanets;
+        for (let pIdx = 0; pIdx < s.planets.length; pIdx += 1) {
+          const p = s.planets[pIdx];
+          const pMesh = bundle.planetMeshes[pIdx];
+          if (!pMesh) continue;
+          const px = Math.cos(p.angle) * p.semiMajorAxis;
+          const py = Math.sin(p.angle) * p.semiMajorAxis * Math.sin(p.inclination);
+          const pz = Math.sin(p.angle) * p.semiMajorAxis;
+          const isTrackedPlanet = isTrackedHost && p.id === this.trackedPlanetId;
+          pMesh.position.set(px, py, pz);
+          pMesh.scale.setScalar(p.radius * (0.4 + 0.6 * planetFade));
+          pMesh.rotation.y = p.axialSpinAngle ?? pMesh.rotation.y + 0.008;
+          pMesh.visible = showPlanets && !isTrackedPlanet;
+
+          const isSelectedPlanet =
+            s.id === this.engine.inspectedId && p.id === this.engine.selectedPlanetId;
+          const loop = bundle.planetOrbitLoops[pIdx];
+          if (loop) {
+            const lMat = loop.material as THREE.LineBasicMaterial;
+            lMat.color.setHex(isSelectedPlanet ? 0x38bdf8 : 0x94a3b8);
+            lMat.opacity = inSurface
+              ? isTrackedPlanet
+                ? 0.0
+                : 0.08
+              : (isSelectedPlanet ? 0.68 : 0.16) * planetFade;
+          }
+
+          if (showPlanets && isSelectedPlanet && !(inSurface && isTrackedPlanet)) {
+            planetHighlightPlaced = true;
+            this.planetSelectionRing.visible = true;
+            this.planetSelectionRing.position.set(s.x + px, s.y + py, s.z + pz);
+            this.planetSelectionRing.quaternion.copy(this.camera.quaternion);
+            this.planetSelectionRing.scale.setScalar(Math.max(0.004, p.radius * 1.75));
+          }
+        }
+
+        if (s.trail.length >= 6) {
+          const trailPos = bundle.trailLine.geometry.getAttribute('position') as THREE.BufferAttribute;
+          const arr = trailPos.array as Float32Array;
+          const pts = Math.min(26, Math.floor(s.trail.length / 3));
+          for (let k = 0; k < pts; k += 1) {
+            arr[k * 3] = s.trail[k * 3] - s.x;
+            arr[k * 3 + 1] = s.trail[k * 3 + 1] - s.y;
+            arr[k * 3 + 2] = s.trail[k * 3 + 2] - s.z;
+          }
+          trailPos.needsUpdate = true;
+          bundle.trailLine.geometry.setDrawRange(0, pts);
+          (bundle.trailLine.material as THREE.LineBasicMaterial).color.set(s.colorHex);
+          (bundle.trailLine.material as THREE.LineBasicMaterial).opacity = detailAlpha * 0.3;
+        }
+      }
+    }
+
+    this.syncHeroPlanet(elapsedSec);
+
+    if (!planetHighlightPlaced) {
+      this.planetSelectionRing.visible = false;
+    }
+
+    for (const [id, bundle] of this.detailBundles.entries()) {
+      if (!activeIds.has(id)) {
+        this.disposeDetailBundle(bundle);
+        this.detailBundles.delete(id);
+      }
+    }
+  }
+
+  private createDetailBundle(s: StarEntity): StarDetailBundle {
+    const group = new THREE.Group();
+    let coreMesh: THREE.Mesh;
+    let coreMaterial: THREE.ShaderMaterial | THREE.MeshBasicMaterial;
+    let accretionMesh: THREE.Mesh | undefined;
+    let accretionMaterial: THREE.ShaderMaterial | undefined;
+    let lensingMesh: THREE.Mesh | undefined;
+    let lensingMaterial: THREE.ShaderMaterial | undefined;
+
+    if (s.stage === 'black_hole') {
+      coreMaterial = new THREE.MeshBasicMaterial({ color: 0x000000 });
+      coreMesh = new THREE.Mesh(this.starGeometry, coreMaterial);
+
+      if (s.isGalaxyCore) {
+        accretionMaterial = createAccretionDiskMaterial();
+        accretionMesh = new THREE.Mesh(this.accretionGeometry, accretionMaterial);
+        accretionMesh.rotation.x = Math.PI * 0.42;
+        accretionMesh.rotation.y = 0.25;
+        group.add(accretionMesh);
+      }
+
+      lensingMaterial = createLensingRingMaterial();
+      lensingMesh = new THREE.Mesh(this.lensingGeometry, lensingMaterial);
+      if (!s.isGalaxyCore) {
+        lensingMesh.scale.setScalar(0.13);
+      }
+      group.add(lensingMesh);
+    } else {
+      coreMaterial = createStarSurfaceMaterial(s.colorHex);
+      coreMesh = new THREE.Mesh(this.starGeometry, coreMaterial);
+    }
+    group.add(coreMesh);
+
+    const coronaMaterial = new THREE.SpriteMaterial({
+      map: this.glowTexture,
+      color: s.colorHex,
+      transparent: true,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    const coronaSprite = new THREE.Sprite(coronaMaterial);
+    group.add(coronaSprite);
+
+    const planetsGroup = new THREE.Group();
+    const planetMeshes: THREE.Mesh[] = [];
+    const planetIds: string[] = [];
+    const planetOrbitLoops: THREE.LineLoop[] = [];
+
+    for (const p of s.planets) {
+      const pType = p.planetType ?? 'rocky';
+      const albedo = getPlanetAlbedoTexture(pType, p.color);
+      const pMat = new THREE.MeshStandardMaterial({
+        map: albedo,
+        color: 0xffffff,
+        roughness: pType === 'ocean' ? 0.28 : pType === 'ice_giant' ? 0.38 : 0.65,
+        metalness: pType === 'rocky' ? 0.14 : 0.06,
+      });
+      const pMesh = new THREE.Mesh(this.planetGeometry, pMat);
+      pMesh.scale.setScalar(p.radius);
+      pMesh.userData = { starId: s.id, planetId: p.id };
+
+      if (p.hasRing) {
+        const ringMat = new THREE.MeshStandardMaterial({
+          map: getPlanetRingTexture(),
+          color: 0xf1f5f9,
+          roughness: 0.6,
+          metalness: 0.1,
+          side: THREE.DoubleSide,
+          transparent: true,
+          opacity: 0.85,
+          depthWrite: false,
+        });
+        const ringMesh = new THREE.Mesh(this.ringGeometry, ringMat);
+        ringMesh.rotation.x = Math.PI * 0.44;
+        pMesh.add(ringMesh);
+      }
+      planetsGroup.add(pMesh);
+      planetMeshes.push(pMesh);
+      planetIds.push(p.id);
+
+      const orbitPts: THREE.Vector3[] = [];
+      for (let k = 0; k <= 48; k += 1) {
+        const a = (k / 48) * Math.PI * 2;
+        orbitPts.push(
+          new THREE.Vector3(
+            Math.cos(a) * p.semiMajorAxis,
+            Math.sin(a) * p.semiMajorAxis * Math.sin(p.inclination),
+            Math.sin(a) * p.semiMajorAxis
+          )
+        );
+      }
+      const orbitGeo = new THREE.BufferGeometry().setFromPoints(orbitPts);
+      const orbitMat = new THREE.LineBasicMaterial({
+        color: 0x94a3b8,
+        transparent: true,
+        opacity: 0.18,
+      });
+      const orbitLoop = new THREE.LineLoop(orbitGeo, orbitMat);
+      planetsGroup.add(orbitLoop);
+      planetOrbitLoops.push(orbitLoop);
+    }
+    group.add(planetsGroup);
+
+    const trailGeo = new THREE.BufferGeometry();
+    trailGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(26 * 3), 3));
+    const trailMat = new THREE.LineBasicMaterial({
+      color: s.colorHex,
+      transparent: true,
+      opacity: 0.3,
+      blending: THREE.AdditiveBlending,
+    });
+    const trailLine = new THREE.Line(trailGeo, trailMat);
+    trailLine.frustumCulled = false;
+    group.add(trailLine);
+
+    return {
+      group,
+      coreMesh,
+      coreMaterial,
+      coronaSprite,
+      coronaMaterial,
+      trailLine,
+      planetsGroup,
+      planetMeshes,
+      planetIds,
+      planetOrbitLoops,
+      accretionMesh,
+      accretionMaterial,
+      lensingMesh,
+      lensingMaterial,
+      stage: s.stage,
+    };
+  }
+
+  private disposeDetailBundle(bundle: StarDetailBundle): void {
+    this.starDetailGroup.remove(bundle.group);
+    bundle.coreMaterial.dispose();
+    bundle.coronaMaterial.dispose();
+    bundle.trailLine.geometry.dispose();
+    (bundle.trailLine.material as THREE.Material).dispose();
+    bundle.accretionMaterial?.dispose();
+    bundle.lensingMaterial?.dispose();
+    bundle.supernovaMaterial?.dispose();
+    bundle.planetsGroup.traverse((obj) => {
+      if ((obj as THREE.Mesh).isMesh || (obj as THREE.Line).isLine) {
+        const m = obj as THREE.Mesh;
+        if (m.geometry && m.geometry !== this.planetGeometry && m.geometry !== this.ringGeometry) {
+          m.geometry.dispose();
+        }
+        if (Array.isArray(m.material)) m.material.forEach((mat) => mat.dispose());
+        else if (m.material) m.material.dispose();
+      }
+    });
+  }
+
+  public emitTelemetryNow(): void {
+    this.onTelemetry(this.engine.getTelemetry());
+  }
+
+  public dispose(): void {
+    this.disposed = true;
+    cancelAnimationFrame(this.frameId);
+    clearTimeout(this.frameId);
+
+    const dom = this.renderer.domElement;
+    dom.removeEventListener('webglcontextlost', this.handleContextLost);
+    dom.removeEventListener('pointerdown', this.handlePointerDown);
+    dom.removeEventListener('pointermove', this.handlePointerMove);
+    dom.removeEventListener('dblclick', this.handleDoubleClick);
+    dom.removeEventListener('wheel', this.handleWheel);
+    window.removeEventListener('pointerup', this.handlePointerUp);
+    window.removeEventListener('resize', this.handleResize);
+
+    for (const bundle of this.detailBundles.values()) {
+      this.disposeDetailBundle(bundle);
+    }
+    this.detailBundles.clear();
+
+    for (const item of this.mobileLensSprites) {
+      item.mat.dispose();
+    }
+
+    this.starGeometry.dispose();
+    this.planetGeometry.dispose();
+    this.ringGeometry.dispose();
+    this.accretionGeometry.dispose();
+    this.lensingGeometry.dispose();
+    this.supernovaGeometry.dispose();
+    this.glowTexture.dispose();
+
+    this.heroSphereGeo.dispose();
+    this.heroCloudGeo.dispose();
+    this.heroRingGeo.dispose();
+    this.heroTerrainMat.dispose();
+    this.heroCloudMat.dispose();
+    this.heroAtmoLimbMat.dispose();
+    this.heroSkyDomeMat.dispose();
+    this.heroRingMat.dispose();
+
+    this.nebulaMesh.geometry.dispose();
+    this.nebulaMat.dispose();
+    this.allStarsGeo.dispose();
+    this.allStarsMat.dispose();
+    this.galTexA.dispose();
+    this.galTexB.dispose();
+    this.galTexC.dispose();
+    this.galTexD.dispose();
+    this.gpuGalaxyGeo.dispose();
+    this.gpuGalaxyMat.dispose();
+    this.spiralDustGeo.dispose();
+    this.spiralDustMat.dispose();
+    this.impostorAtlas.dispose();
+    this.mobileImpostorGeo.dispose();
+    this.mobileImpostorMat.dispose();
+    this.filamentGeo.dispose();
+    this.filamentMat.dispose();
+    this.darkMatterGeo.dispose();
+    this.darkMatterMat.dispose();
+
+    this.controls.dispose();
+    this.composer?.dispose();
+    this.renderer.dispose();
+
+    if (dom.parentElement === this.container) {
+      this.container.removeChild(dom);
+    }
+  }
+}

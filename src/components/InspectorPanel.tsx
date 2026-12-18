@@ -1,0 +1,1229 @@
+import React, { useEffect, useState } from 'react';
+import {
+  ChevronDown,
+  ChevronUp,
+  Compass,
+  Crosshair,
+  Flame,
+  Globe,
+  LogOut,
+  Orbit,
+  Plus,
+  Search,
+  Sparkles,
+  Trash2,
+  X,
+  ZoomIn,
+} from 'lucide-react';
+import {
+  ATMOSPHERE_PRESETS,
+  getDefaultAtmosphereForPlanet,
+  getDefaultRotationPeriodHours,
+  PLANET_GAS_BY_ID,
+  PRIMARY_PLANET_GASES,
+  searchPlanetGases,
+  solvePlanetAtmosphere,
+} from '../simulation/planetAtmosphere';
+import {
+  DEFAULT_APPROACH_DISTANCE_SCALE,
+  GALAXY_MORPHOLOGY_LABELS,
+  PLANET_TYPE_ORDER,
+  PLANET_TYPE_PRESETS,
+  SPECTRAL_ORDER,
+  STAGE_LABELS,
+} from '../simulation/universeConstants';
+import {
+  EvolutionStage,
+  GalaxyUpdatePatch,
+  InspectedObject,
+  PlanetOrbit,
+  PlanetType,
+  PlanetViewMode,
+  StarUpdatePatch,
+} from '../types/universe';
+
+interface InspectorPanelProps {
+  inspected: InspectedObject | null;
+  selectedPlanetId: string | null;
+  activeTab: 'star' | 'planets';
+  isMobileActive: boolean;
+  planetViewMode: PlanetViewMode;
+  trackedPlanetId?: string | null;
+  onChangeTab: (tab: 'star' | 'planets') => void;
+  onSelectPlanet: (planetId: string) => void;
+  onAddPlanet: (starId: string, planetType: PlanetType) => void;
+  onUpdatePlanet: (starId: string, planetId: string, patch: Partial<PlanetOrbit>) => void;
+  onRemovePlanet: (starId: string, planetId: string) => void;
+  onEnterPlanetOrbit: (starId: string, planetId: string) => void;
+  onEnterPlanetSurface: (starId: string, planetId: string) => void;
+  onExitPlanetView: () => void;
+  onUpdateStar: (id: string, patch: StarUpdatePatch) => void;
+  onUpdateGalaxy: (id: string, patch: GalaxyUpdatePatch) => void;
+  onTriggerStarFormation: (galaxyId: string) => void;
+  onSelectStarFromGalaxy: (starId: string) => void;
+  onFocus: (zoomOverride?: number) => void;
+  onTriggerSupernova: () => void;
+  onDelete: () => void;
+  onClose: () => void;
+}
+
+const EVOLUTION_STAGES: EvolutionStage[] = [
+  'main_sequence',
+  'red_giant',
+  'supernova',
+  'white_dwarf',
+  'neutron_star',
+  'black_hole',
+];
+
+function pressureToSlider(bar: number): number {
+  const clamped = Math.max(0, Math.min(30, bar));
+  return Math.pow(clamped / 30, 1 / 2.8);
+}
+
+function sliderToPressure(val: number): number {
+  if (val <= 0.001) return 0;
+  return Number((Math.pow(Math.max(0, Math.min(1, val)), 2.8) * 30).toFixed(4));
+}
+
+function formatBarShort(bar: number): string {
+  if (bar <= 0.00005) return '0';
+  if (bar < 0.01) return bar.toFixed(4);
+  if (bar < 1) return bar.toFixed(3);
+  if (bar < 10) return bar.toFixed(2);
+  return bar.toFixed(1);
+}
+
+export const InspectorPanel: React.FC<InspectorPanelProps> = ({
+  inspected,
+  selectedPlanetId,
+  activeTab,
+  isMobileActive,
+  planetViewMode,
+  trackedPlanetId,
+  onChangeTab,
+  onSelectPlanet,
+  onAddPlanet,
+  onUpdatePlanet,
+  onRemovePlanet,
+  onEnterPlanetOrbit,
+  onEnterPlanetSurface,
+  onExitPlanetView,
+  onUpdateStar,
+  onUpdateGalaxy,
+  onTriggerStarFormation,
+  onSelectStarFromGalaxy,
+  onFocus,
+  onTriggerSupernova,
+  onDelete,
+  onClose,
+}) => {
+  const [nameDraft, setNameDraft] = useState('');
+  const [planetNameDraft, setPlanetNameDraft] = useState('');
+  const [advancedAtmoOpen, setAdvancedAtmoOpen] = useState(false);
+  const [gasSearchQuery, setGasSearchQuery] = useState('');
+
+  useEffect(() => {
+    if (inspected) {
+      setNameDraft(inspected.name);
+    }
+  }, [inspected?.id, inspected?.name]);
+
+  const planets = inspected?.planets ?? [];
+  const activePlanet =
+    planets.find((p) => p.id === selectedPlanetId) ?? planets[0] ?? null;
+
+  useEffect(() => {
+    if (activePlanet) {
+      setPlanetNameDraft(activePlanet.name ?? '');
+    }
+  }, [activePlanet?.id, activePlanet?.name]);
+
+  if (!inspected) return null;
+
+  const canHavePlanets =
+    inspected.kind === 'star' &&
+    inspected.stage !== 'black_hole' &&
+    inspected.stage !== 'neutron_star';
+
+  const showPlanetsTab = canHavePlanets && activeTab === 'planets';
+
+  const commitName = () => {
+    const trimmed = nameDraft.trim();
+    if (!trimmed || trimmed === inspected.name) return;
+    if (inspected.kind === 'star') {
+      onUpdateStar(inspected.id, { name: trimmed });
+    } else {
+      onUpdateGalaxy(inspected.id, { name: trimmed, syncStarNames: true });
+    }
+  };
+
+  const commitPlanetName = () => {
+    if (!activePlanet || inspected.kind !== 'star') return;
+    const trimmed = planetNameDraft.trim();
+    if (!trimmed || trimmed === activePlanet.name) return;
+    onUpdatePlanet(inspected.id, activePlanet.id, { name: trimmed });
+  };
+
+  const activeGases: Record<string, number> = activePlanet
+    ? {
+        ...(activePlanet.atmosphereGases ??
+          getDefaultAtmosphereForPlanet(activePlanet.planetType ?? 'rocky')),
+      }
+    : {};
+
+  const atmoTelemetry = activePlanet
+    ? solvePlanetAtmosphere(activePlanet, {
+        temperature: inspected.temperature,
+        mass: inspected.mass,
+      })
+    : null;
+
+  const updateGasPartialPressure = (gasId: string, pressureBar: number) => {
+    if (!activePlanet) return;
+    const cleanP = Math.max(0, Math.min(250, Number.isFinite(pressureBar) ? pressureBar : 0));
+    const nextGases = { ...activeGases };
+    if (cleanP <= 0.00001) {
+      delete nextGases[gasId];
+    } else {
+      nextGases[gasId] = cleanP;
+    }
+    onUpdatePlanet(inspected.id, activePlanet.id, { atmosphereGases: nextGases });
+  };
+
+  const primaryIdSet = new Set(PRIMARY_PLANET_GASES.map((g) => g.id));
+  const extraGasIds = Object.keys(activeGases).filter(
+    (id) => !primaryIdSet.has(id) && (activeGases[id] ?? 0) > 0
+  );
+  const searchedGases = searchPlanetGases(gasSearchQuery);
+  const isThisPlanetActiveView =
+    planetViewMode !== 'none' && trackedPlanetId === activePlanet?.id;
+
+  const containerClass = isMobileActive
+    ? 'fixed inset-x-0 bottom-0 z-30 max-h-[62vh] overflow-y-auto cosmos-scroll rounded-t-2xl bg-[#0B0F19]/96 border-t border-slate-700/90 px-4 pt-2.5 pb-5 shadow-2xl'
+    : 'fixed top-20 left-5 z-20 w-80 max-h-[calc(100vh-14.5rem)] overflow-y-auto cosmos-scroll rounded-xl bg-[#0B0F19]/95 border border-slate-800/90 p-4 shadow-2xl';
+
+  return (
+    <aside className={containerClass}>
+      {isMobileActive && (
+        <div className="w-10 h-1 rounded-full bg-slate-700 mx-auto mb-2.5" aria-hidden="true" />
+      )}
+
+      {/* Header with Editable Name */}
+      <div className="flex items-start justify-between gap-2">
+        <div className="flex-1 min-w-0">
+          <div className="flex items-center gap-1.5">
+            <input
+              type="text"
+              value={nameDraft}
+              onChange={(e) => setNameDraft(e.target.value)}
+              onBlur={commitName}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  commitName();
+                  (e.target as HTMLInputElement).blur();
+                }
+              }}
+              aria-label="천체 이름 편집"
+              className="w-full px-2 py-1 rounded bg-slate-900/90 border border-slate-800 focus:border-sky-500 text-sm font-display font-bold text-slate-100 focus:outline-none"
+            />
+          </div>
+          <p className="text-[11px] text-slate-400 mt-1 truncate">
+            {inspected.subtitle}
+            {inspected.kind === 'star' && inspected.groupName ? ` · ${inspected.groupName}` : ''}
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={onClose}
+          aria-label="인스펙터 닫기"
+          className={`${
+            isMobileActive ? 'min-w-[44px] min-h-[44px]' : 'p-1'
+          } flex items-center justify-center rounded text-slate-400 hover:text-white hover:bg-slate-800 transition-colors cursor-pointer shrink-0`}
+        >
+          <X className="w-4 h-4" />
+        </button>
+      </div>
+
+      {/* Star / Planet Mode Tabs */}
+      {canHavePlanets && (
+        <div className="mt-3 grid grid-cols-2 gap-1 bg-slate-900/90 border border-slate-800 rounded-lg p-1">
+          <button
+            type="button"
+            onClick={() => onChangeTab('star')}
+            className={`${
+              isMobileActive ? 'min-h-[40px]' : 'py-1.5'
+            } px-2 rounded-md text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+              !showPlanetsTab
+                ? 'bg-sky-500/20 text-sky-300 border border-sky-500/40 font-semibold'
+                : 'text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            항성 속성
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              onChangeTab('planets');
+              if (planets.length > 0 && !selectedPlanetId) {
+                onSelectPlanet(planets[0].id);
+              }
+            }}
+            className={`${
+              isMobileActive ? 'min-h-[40px]' : 'py-1.5'
+            } flex items-center justify-center gap-1 px-2 rounded-md text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+              showPlanetsTab
+                ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40 font-semibold'
+                : 'text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            <Globe className="w-3.5 h-3.5" />
+            <span>행성 편집 ({planets.length})</span>
+          </button>
+        </div>
+      )}
+
+      {/* PLANET EDIT MODE */}
+      {showPlanetsTab && (
+        <div className="mt-3 pt-3 border-t border-slate-800/80 space-y-3 text-xs">
+          <div>
+            <div className="flex items-center justify-between mb-1.5">
+              <span className="text-slate-400">행성 추가 (유형 선택)</span>
+              <button
+                type="button"
+                onClick={() => onFocus(0.42)}
+                className="text-[11px] text-sky-400 hover:text-sky-300 cursor-pointer"
+              >
+                궤도 근접 확대
+              </button>
+            </div>
+            <div className="grid grid-cols-3 gap-1">
+              {PLANET_TYPE_ORDER.map((pType) => (
+                <button
+                  key={pType}
+                  type="button"
+                  onClick={() => onAddPlanet(inspected.id, pType)}
+                  className={`${
+                    isMobileActive ? 'min-h-[38px]' : 'py-1'
+                  } flex items-center justify-center gap-1 px-1.5 rounded bg-slate-900 border border-slate-800 hover:border-amber-500/45 text-[11px] text-slate-200 cursor-pointer whitespace-nowrap`}
+                >
+                  <Plus className="w-3 h-3 text-amber-400 shrink-0" />
+                  <span>{PLANET_TYPE_PRESETS[pType].label}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {planets.length === 0 ? (
+            <div className="py-5 text-center rounded-lg bg-slate-900/60 border border-slate-800/80 text-slate-400">
+              이 항성에는 행성이 없습니다. 위에서 행성 유형을 눌러 추가해 보세요.
+            </div>
+          ) : (
+            <>
+              <div className="flex flex-wrap gap-1.5">
+                {planets.map((p) => {
+                  const isSel = activePlanet?.id === p.id;
+                  return (
+                    <button
+                      key={p.id}
+                      type="button"
+                      onClick={() => onSelectPlanet(p.id)}
+                      className={`flex items-center gap-1.5 px-2.5 ${
+                        isMobileActive ? 'min-h-[38px]' : 'py-1'
+                      } rounded-lg text-[11px] border transition-colors cursor-pointer ${
+                        isSel
+                          ? 'bg-sky-500/20 text-sky-200 border-sky-500/50 font-semibold'
+                          : 'bg-slate-900/80 text-slate-300 border-slate-800 hover:border-slate-700'
+                      }`}
+                    >
+                      <span
+                        className="w-2.5 h-2.5 rounded-full shrink-0"
+                        style={{ backgroundColor: p.color }}
+                      />
+                      <span className="truncate max-w-[92px]">{p.name ?? '행성'}</span>
+                      <span className="text-slate-400 font-mono-tabular">
+                        {p.semiMajorAxis.toFixed(2)}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {activePlanet && (
+                <div className="p-3 rounded-lg bg-slate-900/75 border border-slate-800 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <input
+                      type="text"
+                      value={planetNameDraft}
+                      onChange={(e) => setPlanetNameDraft(e.target.value)}
+                      onBlur={commitPlanetName}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          commitPlanetName();
+                          (e.target as HTMLInputElement).blur();
+                        }
+                      }}
+                      aria-label="행성 이름"
+                      className="flex-1 px-2 py-1 rounded bg-slate-950 border border-slate-800 text-xs font-semibold text-slate-100 focus:outline-none focus:border-sky-500"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => onRemovePlanet(inspected.id, activePlanet.id)}
+                      aria-label="선택 행성 삭제"
+                      className="p-1.5 rounded text-rose-400 hover:bg-rose-500/15 cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+
+                  {/* Surface Landing & Close-Orbit Zoom Actions */}
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => onEnterPlanetOrbit(inspected.id, activePlanet.id)}
+                      className={`flex items-center justify-center gap-1.5 px-2 ${
+                        isMobileActive ? 'min-h-[40px]' : 'py-1.5'
+                      } rounded-lg text-[11px] font-semibold border transition-colors cursor-pointer whitespace-nowrap ${
+                        isThisPlanetActiveView && planetViewMode === 'planet_orbit'
+                          ? 'bg-sky-500/25 text-sky-200 border-sky-400/60'
+                          : 'bg-sky-500/15 text-sky-300 border-sky-500/35 hover:bg-sky-500/25'
+                      }`}
+                    >
+                      <Orbit className="w-3.5 h-3.5 shrink-0" />
+                      <span>근접 궤도 줌</span>
+                    </button>
+
+                    {isThisPlanetActiveView && planetViewMode === 'planet_surface' ? (
+                      <button
+                        type="button"
+                        onClick={onExitPlanetView}
+                        className={`flex items-center justify-center gap-1.5 px-2 ${
+                          isMobileActive ? 'min-h-[40px]' : 'py-1.5'
+                        } rounded-lg text-[11px] font-semibold bg-amber-500/25 text-amber-200 border border-amber-400/60 hover:bg-amber-500/35 transition-colors cursor-pointer whitespace-nowrap`}
+                      >
+                        <LogOut className="w-3.5 h-3.5 shrink-0" />
+                        <span>지표 이륙</span>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => onEnterPlanetSurface(inspected.id, activePlanet.id)}
+                        className={`flex items-center justify-center gap-1.5 px-2 ${
+                          isMobileActive ? 'min-h-[40px]' : 'py-1.5'
+                        } rounded-lg text-[11px] font-semibold bg-amber-500/20 text-amber-200 border border-amber-500/45 hover:bg-amber-500/30 transition-colors cursor-pointer whitespace-nowrap`}
+                      >
+                        <Compass className="w-3.5 h-3.5 shrink-0" />
+                        <span>지표면 착륙</span>
+                      </button>
+                    )}
+                  </div>
+
+                  {/* Closest Orbital Approach Distance */}
+                  <div>
+                    <div className="flex justify-between mb-0.5">
+                      <span className="text-slate-400">최대 근접 거리</span>
+                      <span className="font-mono-tabular text-sky-300">
+                        {(activePlanet.approachDistanceScale ?? DEFAULT_APPROACH_DISTANCE_SCALE).toFixed(2)} R
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={1.01}
+                      max={1.65}
+                      step={0.01}
+                      value={activePlanet.approachDistanceScale ?? DEFAULT_APPROACH_DISTANCE_SCALE}
+                      onChange={(e) =>
+                        onUpdatePlanet(inspected.id, activePlanet.id, {
+                          approachDistanceScale: parseFloat(e.target.value),
+                        })
+                      }
+                      className="cosmos-slider w-full"
+                    />
+                  </div>
+
+                  <div>
+                    <span className="text-[11px] text-slate-400 block mb-1">행성 유형</span>
+                    <div className="grid grid-cols-5 gap-1">
+                      {PLANET_TYPE_ORDER.map((pt) => {
+                        const active = (activePlanet.planetType ?? 'rocky') === pt;
+                        return (
+                          <button
+                            key={pt}
+                            type="button"
+                            onClick={() => {
+                              const spec = PLANET_TYPE_PRESETS[pt];
+                              onUpdatePlanet(inspected.id, activePlanet.id, {
+                                planetType: pt,
+                                color: spec.defaultColor,
+                                radius: spec.defaultRadius,
+                                hasRing: spec.defaultRing,
+                                atmosphereGases: getDefaultAtmosphereForPlanet(pt),
+                                axialRotationPeriodHours: getDefaultRotationPeriodHours(pt),
+                              });
+                            }}
+                            className={`py-1 rounded text-[10px] border transition-colors cursor-pointer ${
+                              active
+                                ? 'bg-amber-500/20 text-amber-200 border-amber-500/50 font-semibold'
+                                : 'bg-slate-950 text-slate-400 border-slate-800 hover:text-slate-200'
+                            }`}
+                          >
+                            {PLANET_TYPE_PRESETS[pt].label.replace(' 거인', '')}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Atmospheric & Thermal Phase Readout */}
+                  {atmoTelemetry && (
+                    <div className="p-2.5 rounded-lg bg-slate-950/90 border border-slate-800/90 space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-semibold text-slate-200">
+                          대기 · 표면 상태
+                        </span>
+                        <span className="text-[11px] font-medium text-amber-300 truncate">
+                          {atmoTelemetry.phaseLabel}
+                        </span>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-1.5 text-[11px] font-mono-tabular">
+                        <div className="px-2 py-1 rounded bg-slate-900 border border-slate-800/80">
+                          <span className="text-[10px] text-slate-400 block">총 기압</span>
+                          <span className="text-sky-300 font-semibold">
+                            {formatBarShort(atmoTelemetry.totalPressureBar)} bar
+                          </span>
+                        </div>
+                        <div className="px-2 py-1 rounded bg-slate-900 border border-slate-800/80">
+                          <span className="text-[10px] text-slate-400 block">
+                            표면 온도 (온실 +{Math.round(atmoTelemetry.greenhouseDeltaK)} K)
+                          </span>
+                          <span className="text-amber-300 font-semibold">
+                            {Math.round(atmoTelemetry.surfaceTempK)} K (
+                            {Math.round(atmoTelemetry.surfaceTempK - 273.15)}°C)
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-4 gap-1 text-[10px] font-mono-tabular">
+                        <div className="text-center px-1 py-0.5 rounded bg-slate-900/70 border border-slate-800/70">
+                          <span className="text-slate-400 block">빙하</span>
+                          <span className="text-cyan-300">
+                            {Math.round(atmoTelemetry.iceCoverage * 100)}%
+                          </span>
+                        </div>
+                        <div className="text-center px-1 py-0.5 rounded bg-slate-900/70 border border-slate-800/70">
+                          <span className="text-slate-400 block">바다</span>
+                          <span className="text-sky-300">
+                            {Math.round(atmoTelemetry.oceanCoverage * 100)}%
+                          </span>
+                        </div>
+                        <div className="text-center px-1 py-0.5 rounded bg-slate-900/70 border border-slate-800/70">
+                          <span className="text-slate-400 block">용암</span>
+                          <span className="text-orange-400">
+                            {Math.round(atmoTelemetry.lavaIntensity * 100)}%
+                          </span>
+                        </div>
+                        <div className="text-center px-1 py-0.5 rounded bg-slate-900/70 border border-slate-800/70">
+                          <span className="text-slate-400 block">구름</span>
+                          <span className="text-slate-200">
+                            {Math.round(atmoTelemetry.cloudDensity * 100)}%
+                          </span>
+                        </div>
+                      </div>
+
+                      {/* Quick Atmosphere Presets */}
+                      <div>
+                        <span className="text-[10px] text-slate-400 block mb-1">대기 프리셋</span>
+                        <div className="flex flex-wrap gap-1">
+                          {ATMOSPHERE_PRESETS.map((preset) => (
+                            <button
+                              key={preset.id}
+                              type="button"
+                              onClick={() =>
+                                onUpdatePlanet(inspected.id, activePlanet.id, {
+                                  atmosphereGases: { ...preset.gases },
+                                })
+                              }
+                              className="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-800 hover:border-sky-500/50 text-[10px] text-slate-300 hover:text-white cursor-pointer"
+                            >
+                              {preset.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      {/* Basic Mode: 5 Primary Gases */}
+                      <div className="space-y-1.5 pt-1 border-t border-slate-800/80">
+                        <span className="text-[10px] text-slate-400 block">
+                          주요 대기 기체 분압 (bar)
+                        </span>
+                        {PRIMARY_PLANET_GASES.map((gas) => {
+                          const pVal = activeGases[gas.id] ?? 0;
+                          return (
+                            <div key={gas.id} className="space-y-0.5">
+                              <div className="flex items-center justify-between gap-2 text-[11px]">
+                                <span className="text-slate-300 truncate">
+                                  {gas.nameKo}{' '}
+                                  <span className="text-slate-500 font-mono-tabular">
+                                    {gas.formula}
+                                  </span>
+                                </span>
+                                <div className="flex items-center gap-1 shrink-0">
+                                  <input
+                                    type="number"
+                                    min={0}
+                                    max={250}
+                                    step={pVal < 0.1 ? 0.01 : 0.1}
+                                    value={Number(pVal.toFixed(pVal < 0.1 ? 3 : 2))}
+                                    onChange={(e) => {
+                                      const v = parseFloat(e.target.value);
+                                      if (!Number.isNaN(v)) updateGasPartialPressure(gas.id, v);
+                                    }}
+                                    aria-label={`${gas.nameKo} 분압`}
+                                    className="w-14 px-1 py-0.5 rounded bg-slate-900 border border-slate-800 text-right font-mono-tabular text-[10px] text-slate-200"
+                                  />
+                                  <span className="text-[10px] text-slate-500">bar</span>
+                                </div>
+                              </div>
+                              <input
+                                type="range"
+                                min={0}
+                                max={1}
+                                step={0.01}
+                                value={pressureToSlider(pVal)}
+                                onChange={(e) =>
+                                  updateGasPartialPressure(
+                                    gas.id,
+                                    sliderToPressure(parseFloat(e.target.value))
+                                  )
+                                }
+                                className="cosmos-slider w-full"
+                              />
+                            </div>
+                          );
+                        })}
+                      </div>
+
+                      {/* Advanced Mode: 38-Gas Catalog Search & Partial Pressure Tuning */}
+                      <div className="pt-1 border-t border-slate-800/80">
+                        <button
+                          type="button"
+                          onClick={() => setAdvancedAtmoOpen((prev) => !prev)}
+                          className="w-full flex items-center justify-between py-1 text-[11px] font-medium text-sky-300 hover:text-sky-200 cursor-pointer"
+                        >
+                          <span>고급 기체 조성 (38종 검색 · +{extraGasIds.length}종)</span>
+                          {advancedAtmoOpen ? (
+                            <ChevronUp className="w-3.5 h-3.5" />
+                          ) : (
+                            <ChevronDown className="w-3.5 h-3.5" />
+                          )}
+                        </button>
+
+                        {advancedAtmoOpen && (
+                          <div className="mt-1.5 space-y-2">
+                            {extraGasIds.length > 0 && (
+                              <div className="space-y-1.5">
+                                {extraGasIds.map((gId) => {
+                                  const spec = PLANET_GAS_BY_ID[gId];
+                                  const pVal = activeGases[gId] ?? 0;
+                                  return (
+                                    <div
+                                      key={gId}
+                                      className="p-1.5 rounded bg-slate-900/90 border border-slate-800 space-y-1"
+                                    >
+                                      <div className="flex items-center justify-between gap-1.5 text-[10px]">
+                                        <span className="text-slate-200 truncate">
+                                          {spec?.nameKo ?? gId}{' '}
+                                          <span className="text-slate-500 font-mono-tabular">
+                                            {spec?.formula ?? gId}
+                                          </span>
+                                        </span>
+                                        <div className="flex items-center gap-1 shrink-0">
+                                          <span className="font-mono-tabular text-sky-300">
+                                            {formatBarShort(pVal)} bar
+                                          </span>
+                                          <button
+                                            type="button"
+                                            onClick={() => updateGasPartialPressure(gId, 0)}
+                                            aria-label={`${spec?.nameKo ?? gId} 제거`}
+                                            className="p-0.5 rounded text-slate-400 hover:text-rose-400 cursor-pointer"
+                                          >
+                                            <X className="w-3 h-3" />
+                                          </button>
+                                        </div>
+                                      </div>
+                                      <input
+                                        type="range"
+                                        min={0}
+                                        max={1}
+                                        step={0.01}
+                                        value={pressureToSlider(pVal)}
+                                        onChange={(e) =>
+                                          updateGasPartialPressure(
+                                            gId,
+                                            sliderToPressure(parseFloat(e.target.value))
+                                          )
+                                        }
+                                        className="cosmos-slider amber w-full"
+                                      />
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            )}
+
+                            <div className="relative">
+                              <Search className="w-3 h-3 text-slate-500 absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none" />
+                              <input
+                                type="text"
+                                value={gasSearchQuery}
+                                onChange={(e) => setGasSearchQuery(e.target.value)}
+                                placeholder="기체 검색 (SO2, 황산, 메탄, TiO...)"
+                                className="w-full pl-6 pr-2 py-1 rounded bg-slate-900 border border-slate-800 focus:border-sky-500 text-[11px] text-slate-100 placeholder:text-slate-500 focus:outline-none"
+                              />
+                            </div>
+
+                            <div className="max-h-36 overflow-y-auto cosmos-scroll rounded bg-slate-900/75 border border-slate-800 divide-y divide-slate-800/60">
+                              {searchedGases.map((gas) => {
+                                const curP = activeGases[gas.id] ?? 0;
+                                return (
+                                  <button
+                                    key={gas.id}
+                                    type="button"
+                                    onClick={() =>
+                                      updateGasPartialPressure(
+                                        gas.id,
+                                        curP > 0 ? curP + 0.05 : 0.05
+                                      )
+                                    }
+                                    className="w-full px-2 py-1.5 flex items-center justify-between gap-2 text-left hover:bg-slate-800/70 transition-colors cursor-pointer"
+                                  >
+                                    <div className="min-w-0">
+                                      <div className="text-[11px] text-slate-200 truncate">
+                                        {gas.nameKo}{' '}
+                                        <span className="font-mono-tabular text-slate-400">
+                                          {gas.formula}
+                                        </span>
+                                      </div>
+                                      <div className="text-[10px] text-slate-500 truncate">
+                                        {gas.descKo}
+                                      </div>
+                                    </div>
+                                    <span className="text-[10px] font-mono-tabular text-sky-400 shrink-0">
+                                      {curP > 0 ? `${formatBarShort(curP)} bar` : '+ 추가'}
+                                    </span>
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  <div>
+                    <div className="flex justify-between mb-0.5">
+                      <span className="text-slate-400">궤도 반경</span>
+                      <span className="font-mono-tabular text-sky-300">
+                        {activePlanet.semiMajorAxis.toFixed(3)} AU
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0.025}
+                      max={0.32}
+                      step={0.005}
+                      value={activePlanet.semiMajorAxis}
+                      onChange={(e) =>
+                        onUpdatePlanet(inspected.id, activePlanet.id, {
+                          semiMajorAxis: parseFloat(e.target.value),
+                        })
+                      }
+                      className="cosmos-slider w-full"
+                    />
+                  </div>
+
+                  <div>
+                    <div className="flex justify-between mb-0.5">
+                      <span className="text-slate-400">행성 크기 (반경)</span>
+                      <span className="font-mono-tabular text-slate-200">
+                        {activePlanet.radius.toFixed(4)}
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0.001}
+                      max={0.015}
+                      step={0.0005}
+                      value={activePlanet.radius}
+                      onChange={(e) =>
+                        onUpdatePlanet(inspected.id, activePlanet.id, {
+                          radius: parseFloat(e.target.value),
+                        })
+                      }
+                      className="cosmos-slider amber w-full"
+                    />
+                  </div>
+
+                  <div>
+                    <div className="flex justify-between mb-0.5">
+                      <span className="text-slate-400">자전 주기 (음수=역자전)</span>
+                      <span className="font-mono-tabular text-slate-200">
+                        {(activePlanet.axialRotationPeriodHours ?? getDefaultRotationPeriodHours(activePlanet.planetType)).toFixed(1)} h
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={-120}
+                      max={120}
+                      step={0.5}
+                      value={
+                        activePlanet.axialRotationPeriodHours ??
+                        getDefaultRotationPeriodHours(activePlanet.planetType)
+                      }
+                      onChange={(e) => {
+                        const val = parseFloat(e.target.value);
+                        onUpdatePlanet(inspected.id, activePlanet.id, {
+                          axialRotationPeriodHours: Math.abs(val) < 1 ? (val >= 0 ? 1 : -1) : val,
+                        });
+                      }}
+                      className="cosmos-slider w-full"
+                    />
+                  </div>
+
+                  <div>
+                    <div className="flex justify-between mb-0.5">
+                      <span className="text-slate-400">공전 속도 (음수=역행)</span>
+                      <span className="font-mono-tabular text-slate-200">
+                        {activePlanet.angularSpeed.toFixed(2)} rad/u
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={-4.0}
+                      max={4.0}
+                      step={0.05}
+                      value={activePlanet.angularSpeed}
+                      onChange={(e) =>
+                        onUpdatePlanet(inspected.id, activePlanet.id, {
+                          angularSpeed: parseFloat(e.target.value),
+                        })
+                      }
+                      className="cosmos-slider w-full"
+                    />
+                  </div>
+
+                  <div>
+                    <div className="flex justify-between mb-0.5">
+                      <span className="text-slate-400">궤도 경사각</span>
+                      <span className="font-mono-tabular text-slate-200">
+                        {((activePlanet.inclination * 180) / Math.PI).toFixed(1)}°
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={-0.75}
+                      max={0.75}
+                      step={0.02}
+                      value={activePlanet.inclination}
+                      onChange={(e) =>
+                        onUpdatePlanet(inspected.id, activePlanet.id, {
+                          inclination: parseFloat(e.target.value),
+                        })
+                      }
+                      className="cosmos-slider w-full"
+                    />
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2 pt-1">
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-[11px] text-slate-400">색상</span>
+                      {PLANET_TYPE_PRESETS[
+                        activePlanet.planetType ?? 'rocky'
+                      ].swatches.map((hex) => (
+                        <button
+                          key={hex}
+                          type="button"
+                          onClick={() =>
+                            onUpdatePlanet(inspected.id, activePlanet.id, { color: hex })
+                          }
+                          aria-label={`색상 ${hex}`}
+                          className={`w-5 h-5 rounded-full border cursor-pointer ${
+                            activePlanet.color.toLowerCase() === hex.toLowerCase()
+                              ? 'border-white scale-110'
+                              : 'border-slate-700'
+                          }`}
+                          style={{ backgroundColor: hex }}
+                        />
+                      ))}
+                      <input
+                        type="color"
+                        value={activePlanet.color}
+                        onChange={(e) =>
+                          onUpdatePlanet(inspected.id, activePlanet.id, {
+                            color: e.target.value,
+                          })
+                        }
+                        aria-label="사용자 지정 행성 색상"
+                        className="w-6 h-5 bg-transparent border-0 cursor-pointer p-0"
+                      />
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onUpdatePlanet(inspected.id, activePlanet.id, {
+                          hasRing: !activePlanet.hasRing,
+                        })
+                      }
+                      className={`px-2.5 py-1 rounded text-[11px] font-medium border transition-colors cursor-pointer ${
+                        activePlanet.hasRing
+                          ? 'bg-sky-500/20 text-sky-300 border-sky-500/45'
+                          : 'bg-slate-950 text-slate-400 border-slate-800'
+                      }`}
+                    >
+                      고리 {activePlanet.hasRing ? 'ON' : 'OFF'}
+                    </button>
+                  </div>
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      )}
+
+      {/* STAR EDITOR */}
+      {inspected.kind === 'star' && !showPlanetsTab && (
+        <div className="mt-3 pt-3 border-t border-slate-800/80 space-y-3 text-xs">
+          <div>
+            <div className="flex items-center justify-between mb-1">
+              <span className="text-slate-400">질량 (M☉)</span>
+              <input
+                type="number"
+                step="0.05"
+                min="0.02"
+                max="2000"
+                value={Number(inspected.mass.toFixed(2))}
+                onChange={(e) => {
+                  const val = parseFloat(e.target.value);
+                  if (!Number.isNaN(val)) onUpdateStar(inspected.id, { mass: val });
+                }}
+                className="w-20 px-1.5 py-0.5 rounded bg-slate-900 border border-slate-800 text-right font-mono-tabular text-slate-100"
+              />
+            </div>
+            <input
+              type="range"
+              min={0.02}
+              max={250}
+              step={0.5}
+              value={Math.min(250, inspected.mass)}
+              onChange={(e) => onUpdateStar(inspected.id, { mass: parseFloat(e.target.value) })}
+              className="cosmos-slider w-full"
+            />
+          </div>
+
+          {inspected.stage !== 'black_hole' && (
+            <div>
+              <div className="flex items-center justify-between mb-1">
+                <span className="text-slate-400">표면 온도 (K)</span>
+                <span className="font-mono-tabular text-amber-300">
+                  {Math.round(inspected.temperature ?? 5780).toLocaleString()} K
+                </span>
+              </div>
+              <input
+                type="range"
+                min={700}
+                max={45000}
+                step={100}
+                value={Math.min(45000, Math.max(700, inspected.temperature ?? 5780))}
+                onChange={(e) =>
+                  onUpdateStar(inspected.id, { temperature: parseFloat(e.target.value) })
+                }
+                className="cosmos-slider amber w-full"
+              />
+            </div>
+          )}
+
+          <div>
+            <span className="text-slate-400 block mb-1.5">분광형 (온도 연동)</span>
+            <div className="grid grid-cols-5 gap-1">
+              {SPECTRAL_ORDER.map((cls) => (
+                <button
+                  key={cls}
+                  type="button"
+                  onClick={() => onUpdateStar(inspected.id, { spectralClass: cls })}
+                  className={`py-1 rounded text-[11px] font-mono-tabular transition-colors cursor-pointer ${
+                    inspected.spectralClass === cls
+                      ? 'bg-sky-500/25 text-sky-300 border border-sky-500/45 font-semibold'
+                      : 'bg-slate-900 text-slate-400 hover:text-slate-200 border border-slate-800'
+                  }`}
+                >
+                  {cls}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div>
+            <label htmlFor="star-stage-select" className="text-slate-400 block mb-1">
+              진화 단계
+            </label>
+            <select
+              id="star-stage-select"
+              value={inspected.stage}
+              onChange={(e) =>
+                onUpdateStar(inspected.id, { stage: e.target.value as EvolutionStage })
+              }
+              className="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-800 text-xs text-slate-100 focus:outline-none focus:border-sky-500"
+            >
+              {EVOLUTION_STAGES.map((st) => (
+                <option key={st} value={st}>
+                  {STAGE_LABELS[st]}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div>
+            <span className="text-slate-400 block mb-1">속도 벡터 (Vx, Vy, Vz)</span>
+            <div className="grid grid-cols-3 gap-1.5">
+              {(['vx', 'vy', 'vz'] as const).map((axis, i) => (
+                <input
+                  key={axis}
+                  type="number"
+                  step="0.25"
+                  value={Number(inspected.velocity[i].toFixed(2))}
+                  onChange={(e) => {
+                    const val = parseFloat(e.target.value);
+                    if (!Number.isNaN(val)) onUpdateStar(inspected.id, { [axis]: val });
+                  }}
+                  className="px-2 py-1 rounded bg-slate-900 border border-slate-800 font-mono-tabular text-[11px] text-slate-100 text-right"
+                />
+              ))}
+            </div>
+          </div>
+
+          <div>
+            <span className="text-slate-400 block mb-1">3D 좌표 (X, Y, Z)</span>
+            <div className="grid grid-cols-3 gap-1.5">
+              {(['x', 'y', 'z'] as const).map((axis, i) => (
+                <input
+                  key={axis}
+                  type="number"
+                  step="0.5"
+                  value={Number(inspected.position[i].toFixed(2))}
+                  onChange={(e) => {
+                    const val = parseFloat(e.target.value);
+                    if (!Number.isNaN(val)) onUpdateStar(inspected.id, { [axis]: val });
+                  }}
+                  className="px-2 py-1 rounded bg-slate-900 border border-slate-800 font-mono-tabular text-[11px] text-slate-100 text-right"
+                />
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* GALAXY EDITOR */}
+      {inspected.kind === 'galaxy' && (
+        <div className="mt-3 pt-3 border-t border-slate-800/80 space-y-3 text-xs">
+          <div className="space-y-1">
+            {inspected.morphology && (
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-slate-400 shrink-0">허블 형태 분류</span>
+                <span className="text-sky-300 font-medium truncate">
+                  {GALAXY_MORPHOLOGY_LABELS[inspected.morphology]}
+                </span>
+              </div>
+            )}
+            {(inspected.spiralArms ?? 0) > 0 && (
+              <div className="flex items-center justify-between">
+                <span className="text-slate-400">나선팔 구조</span>
+                <span className="font-mono-tabular text-slate-200">
+                  주 나선팔 {inspected.spiralArms}개 · 곁가지
+                </span>
+              </div>
+            )}
+            <div className="flex items-center justify-between">
+              <span className="text-slate-400">가시 항성 질량</span>
+              <span className="font-mono-tabular text-slate-100">
+                {inspected.mass.toFixed(0)} M☉ (단위)
+              </span>
+            </div>
+            <div className="flex items-center justify-between">
+              <span className="text-indigo-300">암흑 물질 헤일로 (NFW)</span>
+              <span className="font-mono-tabular text-indigo-300">
+                {(inspected.darkMatterMass ?? 0).toFixed(0)} M☉ · R₂₀₀{' '}
+                {(inspected.haloRadius ?? 0).toFixed(0)}
+              </span>
+            </div>
+            <div className="flex items-center justify-between">
+              <span className="text-slate-400">성간 분자 가스</span>
+              <span className="font-mono-tabular text-amber-300">
+                {(inspected.gasReserve ?? 0).toFixed(0)} 단위
+              </span>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => onTriggerStarFormation(inspected.id)}
+            className="w-full flex items-center justify-center gap-1.5 py-2 px-3 rounded-lg text-xs font-semibold bg-amber-500/20 text-amber-300 border border-amber-500/40 hover:bg-amber-500/30 transition-colors cursor-pointer"
+          >
+            <Sparkles className="w-3.5 h-3.5" />
+            <span>은하 내부 별 생성 촉발 (+24 신생 항성)</span>
+          </button>
+
+          <div>
+            <span className="text-slate-400 block mb-1.5">암흑 물질 헤일로 질량 조절</span>
+            <div className="grid grid-cols-4 gap-1.5">
+              {[0.5, 0.8, 1.5, 2.0].map((ratio) => (
+                <button
+                  key={ratio}
+                  type="button"
+                  onClick={() => onUpdateGalaxy(inspected.id, { darkMatterScale: ratio })}
+                  className="py-1 rounded bg-slate-900 border border-slate-800 hover:border-indigo-400/60 font-mono-tabular text-[11px] text-indigo-200 cursor-pointer"
+                >
+                  ×{ratio}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div>
+            <span className="text-slate-400 block mb-1.5">가시 항성 질량 일괄 조절</span>
+            <div className="grid grid-cols-4 gap-1.5">
+              {[0.5, 0.8, 1.25, 2.0].map((ratio) => (
+                <button
+                  key={ratio}
+                  type="button"
+                  onClick={() => onUpdateGalaxy(inspected.id, { massScale: ratio })}
+                  className="py-1 rounded bg-slate-900 border border-slate-800 hover:border-sky-500/50 font-mono-tabular text-[11px] text-slate-200 cursor-pointer"
+                >
+                  ×{ratio}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div>
+            <span className="text-slate-400 block mb-1">은하 이동 속도 (Vx, Vy, Vz)</span>
+            <div className="grid grid-cols-3 gap-1.5">
+              {(['vx', 'vy', 'vz'] as const).map((axis, i) => (
+                <input
+                  key={axis}
+                  type="number"
+                  step="0.25"
+                  value={Number(inspected.velocity[i].toFixed(2))}
+                  onChange={(e) => {
+                    const val = parseFloat(e.target.value);
+                    if (!Number.isNaN(val)) onUpdateGalaxy(inspected.id, { [axis]: val });
+                  }}
+                  className="px-2 py-1 rounded bg-slate-900 border border-slate-800 font-mono-tabular text-[11px] text-slate-100 text-right"
+                />
+              ))}
+            </div>
+          </div>
+
+          <div>
+            <span className="text-slate-400 block mb-1">은하 중심 좌표 (X, Y, Z)</span>
+            <div className="grid grid-cols-3 gap-1.5">
+              {(['x', 'y', 'z'] as const).map((axis, i) => (
+                <input
+                  key={axis}
+                  type="number"
+                  step="2"
+                  value={Number(inspected.position[i].toFixed(1))}
+                  onChange={(e) => {
+                    const val = parseFloat(e.target.value);
+                    if (!Number.isNaN(val)) onUpdateGalaxy(inspected.id, { [axis]: val });
+                  }}
+                  className="px-2 py-1 rounded bg-slate-900 border border-slate-800 font-mono-tabular text-[11px] text-slate-100 text-right"
+                />
+              ))}
+            </div>
+          </div>
+
+          {inspected.memberStars && inspected.memberStars.length > 0 && (
+            <div>
+              <span className="text-slate-400 block mb-1.5">
+                소속 항성 바로 편집 ({(inspected.visualStarCount ?? inspected.starCount ?? 0).toLocaleString()}개)
+              </span>
+              <div className="max-h-32 overflow-y-auto cosmos-scroll rounded-lg bg-slate-900/70 border border-slate-800 divide-y divide-slate-800/60">
+                {inspected.memberStars.map((st) => (
+                  <button
+                    key={st.id}
+                    type="button"
+                    onClick={() => onSelectStarFromGalaxy(st.id)}
+                    className="w-full px-2.5 py-1.5 flex items-center justify-between text-left hover:bg-slate-800/70 transition-colors cursor-pointer"
+                  >
+                    <span className="text-[11px] text-slate-200 truncate">{st.name}</span>
+                    <span className="text-[10px] font-mono-tabular text-sky-400 shrink-0 ml-2">
+                      {st.spectralClass} · {st.mass.toFixed(1)}M☉
+                    </span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Footer Actions */}
+      <div className="mt-4 pt-3 border-t border-slate-800/80 flex items-center gap-2">
+        {inspected.kind === 'galaxy' ? (
+          <button
+            type="button"
+            onClick={() => onFocus(Math.max(16, (inspected.radius ?? 22) * 1.15))}
+            className={`flex-1 flex items-center justify-center gap-1.5 px-2.5 ${
+              isMobileActive ? 'min-h-[44px]' : 'py-1.5'
+            } rounded-lg text-xs font-medium bg-sky-500/15 text-sky-300 border border-sky-500/35 hover:bg-sky-500/25 transition-colors cursor-pointer whitespace-nowrap`}
+          >
+            <ZoomIn className="w-3.5 h-3.5" />
+            <span>은하 내부 확대</span>
+          </button>
+        ) : (
+          <button
+            type="button"
+            onClick={() => onFocus()}
+            className={`flex-1 flex items-center justify-center gap-1.5 px-2.5 ${
+              isMobileActive ? 'min-h-[44px]' : 'py-1.5'
+            } rounded-lg text-xs font-medium bg-sky-500/15 text-sky-300 border border-sky-500/35 hover:bg-sky-500/25 transition-colors cursor-pointer whitespace-nowrap`}
+          >
+            <Crosshair className="w-3.5 h-3.5" />
+            <span>추적</span>
+          </button>
+        )}
+
+        {inspected.kind === 'star' &&
+          inspected.stage !== 'black_hole' &&
+          inspected.stage !== 'neutron_star' &&
+          inspected.stage !== 'supernova' && (
+            <button
+              type="button"
+              onClick={onTriggerSupernova}
+              className={`flex items-center justify-center gap-1 px-2.5 ${
+                isMobileActive ? 'min-h-[44px]' : 'py-1.5'
+              } rounded-lg text-xs font-medium bg-amber-500/15 text-amber-300 border border-amber-500/35 hover:bg-amber-500/25 transition-colors cursor-pointer whitespace-nowrap`}
+            >
+              <Flame className="w-3.5 h-3.5" />
+              <span>초신성</span>
+            </button>
+          )}
+
+        <button
+          type="button"
+          onClick={onDelete}
+          aria-label="천체 삭제"
+          title="천체 삭제"
+          className={`${
+            isMobileActive ? 'min-w-[44px] min-h-[44px]' : 'p-1.5'
+          } flex items-center justify-center rounded-lg text-rose-400 hover:text-rose-300 hover:bg-rose-500/15 border border-transparent hover:border-rose-500/30 transition-colors cursor-pointer`}
+        >
+          <Trash2 className="w-3.5 h-3.5" />
+        </button>
+      </div>
+    </aside>
+  );
+};

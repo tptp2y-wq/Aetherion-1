@@ -1,0 +1,499 @@
+import { GalaxyMorphology, UniversePresetId } from '../types/universe';
+import { GLOBULAR_CLUSTER_NAMES, pickRandomSpectralClass } from './universeConstants';
+import { UniverseEngine } from './UniverseEngine';
+
+/**
+ * Generates an ultra-dense 3D Cosmic Web of 3,000+ galaxies using 64-seed Voronoi Void Ridges
+ * + smooth Zel'dovich filament displacement + populated Cosmic Voids across 8 Hubble morphologies
+ * + ultra-compact dwarf satellites.
+ */
+function seedVoronoiZeldovichCosmicWeb(
+  engine: UniverseEngine,
+  targetFilamentGalaxies: number,
+  targetVoidGalaxies: number,
+  starsPerWebGalaxy: number,
+  excludeInnerRadius = 210
+): void {
+  const voidSeeds: Array<[number, number, number]> = [];
+  const step = 1180;
+  for (let ix = -2; ix <= 1; ix += 1) {
+    for (let iy = -2; iy <= 1; iy += 1) {
+      for (let iz = -2; iz <= 1; iz += 1) {
+        const h1 = Math.sin(ix * 12.9898 + iy * 78.233 + iz * 37.719) * 43758.5453;
+        const h2 = Math.sin(ix * 39.346 + iy * 11.135 + iz * 83.155) * 24634.6345;
+        const h3 = Math.sin(ix * 73.156 + iy * 52.235 + iz * 19.832) * 19283.4123;
+        const jx = (h1 - Math.floor(h1) - 0.5) * 510;
+        const jy = (h2 - Math.floor(h2) - 0.5) * 510;
+        const jz = (h3 - Math.floor(h3) - 0.5) * 510;
+        voidSeeds.push([(ix + 0.5) * step + jx, (iy + 0.5) * step + jy, (iz + 0.5) * step + jz]);
+      }
+    }
+  }
+
+  const filamentCandidates: Array<{
+    x: number;
+    y: number;
+    z: number;
+    ridgeScore: number;
+    isKnot: boolean;
+  }> = [];
+  const voidCandidates: Array<{ x: number; y: number; z: number }> = [];
+
+  for (let i = 0; i < 48000; i += 1) {
+    const rx = (Math.random() * 2 - 1) * 2350;
+    const ry = (Math.random() * 2 - 1) * 1950;
+    const rz = (Math.random() * 2 - 1) * 2350;
+    if (Math.hypot(rx, ry, rz) < excludeInnerRadius) continue;
+
+    let d1 = Infinity;
+    let d2 = Infinity;
+    let d3 = Infinity;
+    let d4 = Infinity;
+    for (let s = 0; s < voidSeeds.length; s += 1) {
+      const seed = voidSeeds[s];
+      const dx = rx - seed[0];
+      const dy = ry - seed[1];
+      const dz = rz - seed[2];
+      const d = Math.sqrt(dx * dx + dy * dy + dz * dz);
+      if (d < d1) {
+        d4 = d3;
+        d3 = d2;
+        d2 = d1;
+        d1 = d;
+      } else if (d < d2) {
+        d4 = d3;
+        d3 = d2;
+        d2 = d;
+      } else if (d < d3) {
+        d4 = d3;
+        d3 = d;
+      } else if (d < d4) {
+        d4 = d;
+      }
+    }
+
+    const ridgeScore = (d2 - d1) * 0.72 + (d3 - d2) * 0.85;
+    if (ridgeScore < 168) {
+      const k = 0.0022;
+      const zx = rx + Math.sin(ry * k) * 56 + Math.cos(rz * k) * 36;
+      const zy = ry + Math.sin(rz * k) * 48 + Math.cos(rx * k) * 32;
+      const zz = rz + Math.sin(rx * k) * 56 + Math.cos(ry * k) * 36;
+      const isKnot = d4 - d1 < 250;
+      filamentCandidates.push({ x: zx, y: zy, z: zz, ridgeScore, isKnot });
+    } else if (d2 - d1 > 195 && voidCandidates.length < targetVoidGalaxies * 6) {
+      voidCandidates.push({ x: rx, y: ry, z: rz });
+    }
+  }
+
+  filamentCandidates.sort((a, b) => a.ridgeScore - b.ridgeScore);
+
+  const cellMap = new Map<string, Array<{ x: number; y: number; z: number }>>();
+  const spacingFilament = 34;
+  const spacingFilamentSq = spacingFilament * spacingFilament;
+  const cellLen = 50;
+
+  const isFreeSpot = (x: number, y: number, z: number, minSq: number): boolean => {
+    const cx = Math.floor(x / cellLen);
+    const cy = Math.floor(y / cellLen);
+    const cz = Math.floor(z / cellLen);
+    for (let dx = -1; dx <= 1; dx += 1) {
+      for (let dy = -1; dy <= 1; dy += 1) {
+        for (let dz = -1; dz <= 1; dz += 1) {
+          const list = cellMap.get(`${cx + dx},${cy + dy},${cz + dz}`);
+          if (!list) continue;
+          for (let k = 0; k < list.length; k += 1) {
+            const p = list[k];
+            const ox = x - p.x;
+            const oy = y - p.y;
+            const oz = z - p.z;
+            if (ox * ox + oy * oy + oz * oz < minSq) return false;
+          }
+        }
+      }
+    }
+    return true;
+  };
+
+  const registerSpot = (x: number, y: number, z: number) => {
+    const cx = Math.floor(x / cellLen);
+    const cy = Math.floor(y / cellLen);
+    const cz = Math.floor(z / cellLen);
+    const key = `${cx},${cy},${cz}`;
+    let list = cellMap.get(key);
+    if (!list) {
+      list = [];
+      cellMap.set(key, list);
+    }
+    list.push({ x, y, z });
+  };
+
+  let filamentCount = 0;
+  for (
+    let i = 0;
+    i < filamentCandidates.length && filamentCount < targetFilamentGalaxies;
+    i += 1
+  ) {
+    const c = filamentCandidates[i];
+    if (!isFreeSpot(c.x, c.y, c.z, spacingFilamentSq)) continue;
+    registerSpot(c.x, c.y, c.z);
+    filamentCount += 1;
+
+    const r = Math.random();
+    let morph: GalaxyMorphology;
+    if (c.isKnot) {
+      morph =
+        r < 0.44
+          ? 'E_giant'
+          : r < 0.68
+          ? 'S0_lenticular'
+          : r < 0.84
+          ? 'SB_barred'
+          : 'SA_grand';
+    } else {
+      morph =
+        r < 0.24
+          ? 'SA_grand'
+          : r < 0.43
+          ? 'SA_flocculent'
+          : r < 0.64
+          ? 'SB_barred'
+          : r < 0.74
+          ? 'S0_lenticular'
+          : r < 0.82
+          ? 'Irr_starburst'
+          : r < 0.92
+          ? 'dIrr_dwarf'
+          : 'dSph_ultracompact';
+    }
+
+    const galType =
+      morph === 'E_giant'
+        ? 'elliptical'
+        : morph === 'dIrr_dwarf' || morph === 'dSph_ultracompact' || morph === 'Irr_starburst'
+        ? 'dwarf'
+        : 'spiral';
+
+    const radius =
+      morph === 'dSph_ultracompact'
+        ? 1.5 + Math.random() * 1.7
+        : morph === 'dIrr_dwarf'
+        ? 7.2 + Math.random() * 3.8
+        : morph === 'Irr_starburst'
+        ? 9.5 + Math.random() * 3.5
+        : morph === 'E_giant'
+        ? 15 + Math.random() * 5.0
+        : morph === 'S0_lenticular'
+        ? 13 + Math.random() * 3.5
+        : 12.5 + Math.random() * 4.5;
+
+    const cpuStars = c.isKnot
+      ? Math.max(16, Math.round(starsPerWebGalaxy * 1.35))
+      : morph === 'dSph_ultracompact'
+      ? Math.max(10, Math.round(starsPerWebGalaxy * 0.55))
+      : galType === 'dwarf'
+      ? Math.max(12, Math.round(starsPerWebGalaxy * 0.72))
+      : starsPerWebGalaxy;
+
+    const visualStarCount = c.isKnot
+      ? Math.round(90000 + Math.random() * 45000)
+      : morph === 'dSph_ultracompact'
+      ? Math.round(4200 + Math.random() * 4500)
+      : galType === 'spiral'
+      ? Math.round(48000 + Math.random() * 42000)
+      : Math.round(16000 + Math.random() * 14000);
+
+    const arms =
+      morph === 'SA_flocculent'
+        ? 4 + Math.floor(Math.random() * 3)
+        : morph === 'SA_grand'
+        ? 2 + Math.floor(Math.random() * 3)
+        : morph === 'SB_barred'
+        ? Math.random() < 0.65
+          ? 2
+          : 4
+        : undefined;
+
+    engine.spawnGalaxy({
+      type: galType,
+      morphology: morph,
+      pos: [c.x, c.y, c.z],
+      vel: [
+        (Math.random() - 0.5) * 0.04,
+        (Math.random() - 0.5) * 0.04,
+        (Math.random() - 0.5) * 0.04,
+      ],
+      radius,
+      starCount: cpuStars,
+      visualStarCount,
+      spiralArms: arms,
+      dispersion: 0.24,
+      tiltEuler: [(Math.random() - 0.5) * 2.2, 0, (Math.random() - 0.5) * 2.2],
+    });
+  }
+
+  // Populate Cosmic Voids with isolated dwarf, ultra-compact dSph, & field spiral galaxies
+  const spacingVoidSq = 66 * 66;
+  let voidCount = 0;
+  for (let i = 0; i < voidCandidates.length && voidCount < targetVoidGalaxies; i += 1) {
+    const v = voidCandidates[i];
+    if (!isFreeSpot(v.x, v.y, v.z, spacingVoidSq)) continue;
+    registerSpot(v.x, v.y, v.z);
+    voidCount += 1;
+
+    const rVoid = Math.random();
+    const morph: GalaxyMorphology =
+      rVoid < 0.36
+        ? 'dSph_ultracompact'
+        : rVoid < 0.72
+        ? 'dIrr_dwarf'
+        : rVoid < 0.88
+        ? 'SB_barred'
+        : 'SA_flocculent';
+    const galType =
+      morph === 'SB_barred' || morph === 'SA_flocculent' ? 'spiral' : 'dwarf';
+
+    engine.spawnGalaxy({
+      type: galType,
+      morphology: morph,
+      pos: [v.x, v.y, v.z],
+      vel: [
+        (Math.random() - 0.5) * 0.03,
+        (Math.random() - 0.5) * 0.03,
+        (Math.random() - 0.5) * 0.03,
+      ],
+      radius: morph === 'dSph_ultracompact' ? 1.8 : morph === 'dIrr_dwarf' ? 8.2 : 11.5,
+      starCount: Math.max(11, Math.round(starsPerWebGalaxy * 0.68)),
+      visualStarCount:
+        morph === 'dSph_ultracompact'
+          ? Math.round(4500 + Math.random() * 4000)
+          : galType === 'spiral'
+          ? Math.round(36000 + Math.random() * 20000)
+          : Math.round(14000 + Math.random() * 10000),
+      dispersion: 0.24,
+      tiltEuler: [(Math.random() - 0.5) * 2.2, 0, (Math.random() - 0.5) * 2.2],
+    });
+  }
+}
+
+export function loadUniversePreset(engine: UniverseEngine, presetId: UniversePresetId): void {
+  engine.clearAll();
+  engine.cosmology = {
+    expansionEnabled: presetId === 'cosmic_web_filaments',
+    darkEnergyDensity: 0.7,
+    hubbleRate: 0.055,
+    scaleFactor: 1.0,
+    redshift: 0.0,
+  };
+
+  if (presetId === 'spiral_dwarf_merger') {
+    engine.spawnGalaxy({
+      name: 'Andromeda-Prime',
+      type: 'spiral',
+      morphology: 'SA_grand',
+      pos: [-10, 0, 0],
+      vel: [0.35, 0, -0.25],
+      radius: 28,
+      starCount: 1100,
+      visualStarCount: 165000,
+      coreMass: 240,
+      gasReserve: 340,
+      dispersion: 0.22,
+      tiltEuler: [0.38, 0, -0.22],
+      colorTint: '#7DD3FC',
+      spiralArms: 4,
+      pitchAngle: 5.85,
+      bulgeFraction: 0.34,
+    });
+
+    engine.spawnGalaxy({
+      name: 'NGC-Companion',
+      type: 'dwarf',
+      morphology: 'Irr_starburst',
+      pos: [38, 10, 16],
+      vel: [-1.15, -0.32, -1.55],
+      radius: 13.5,
+      starCount: 400,
+      visualStarCount: 48000,
+      coreMass: 85,
+      gasReserve: 210,
+      dispersion: 0.28,
+      tiltEuler: [-0.62, 0, 0.42],
+      colorTint: '#A5F3FC',
+      spiralArms: 3,
+    });
+
+    // Nearby Barred Spiral + Lenticular + Ultra-Compact Dwarf satellites to showcase 8-morphology hierarchy immediately
+    engine.spawnGalaxy({
+      name: 'Sculptor-Bar',
+      type: 'spiral',
+      morphology: 'SB_barred',
+      pos: [-74, -14, -46],
+      vel: [0.22, 0.08, 0.35],
+      radius: 23,
+      starCount: 540,
+      visualStarCount: 112000,
+      coreMass: 195,
+      gasReserve: 260,
+      dispersion: 0.24,
+      tiltEuler: [0.54, 0, 0.28],
+      spiralArms: 2,
+      pitchAngle: 4.15,
+      bulgeFraction: 0.25,
+    });
+
+    engine.spawnGalaxy({
+      name: 'Sombrero-S0',
+      type: 'spiral',
+      morphology: 'S0_lenticular',
+      pos: [82, -18, -58],
+      vel: [-0.15, 0.05, 0.25],
+      radius: 21,
+      starCount: 460,
+      visualStarCount: 88000,
+      coreMass: 205,
+      gasReserve: 35,
+      dispersion: 0.25,
+      tiltEuler: [-0.92, 0, 0.16],
+    });
+
+    engine.spawnGalaxy({
+      name: 'Segue-UCD-1',
+      type: 'dwarf',
+      morphology: 'dSph_ultracompact',
+      pos: [-24, 15, 19],
+      vel: [0.42, -0.58, 1.35],
+      radius: 2.3,
+      starCount: 95,
+      visualStarCount: 6800,
+      coreMass: 15,
+      dispersion: 0.26,
+      tiltEuler: [0.25, 0, -0.4],
+    });
+
+    engine.spawnGalaxy({
+      name: 'Draco-UCD-2',
+      type: 'dwarf',
+      morphology: 'dSph_ultracompact',
+      pos: [12, -14, -22],
+      vel: [-0.82, 0.45, -1.05],
+      radius: 1.8,
+      starCount: 80,
+      visualStarCount: 5400,
+      coreMass: 12,
+      dispersion: 0.24,
+      tiltEuler: [-0.35, 0, 0.55],
+    });
+
+    // Surrounding dense 3,000+ galaxy Cosmic Web filaments + voids
+    seedVoronoiZeldovichCosmicWeb(engine, 2650, 360, 15, 200);
+
+    engine.cameraTarget = [4, 2, 2];
+    engine.cameraDistance = 94;
+    engine.rebuildIndices();
+    engine.rebuildCosmicFilaments();
+    engine.initTimelineBaseline();
+    engine.prewarmTimeline(35, 2.5);
+    engine.isPlaying = true;
+    engine.direction = 1;
+    return;
+  }
+
+  if (presetId === 'stellar_nursery') {
+    const hostClusterName = GLOBULAR_CLUSTER_NAMES[0];
+    engine.addStar({
+      name: `${hostClusterName} Core-BH`,
+      groupName: hostClusterName,
+      isGalaxyCore: true,
+      stellarComponent: 'bulge',
+      pos: [0, 0, 0],
+      vel: [0, 0, 0],
+      spectralClass: 'BH',
+      massOverride: 92,
+      withPlanets: false,
+    });
+    engine.addStar({
+      name: 'Helios-Prime',
+      groupName: hostClusterName,
+      stellarComponent: 'halo',
+      pos: [6.8, 0.3, 0],
+      vel: [0, 0.15, 4.7],
+      spectralClass: 'G',
+      withPlanets: true,
+    });
+    engine.addStar({
+      name: 'Rigel-Alpha',
+      groupName: hostClusterName,
+      stellarComponent: 'halo',
+      pos: [-7.4, -0.4, 1.2],
+      vel: [0.15, -0.1, -4.4],
+      spectralClass: 'O',
+      isNewlyFormed: true,
+      withPlanets: false,
+    });
+
+    for (let i = 0; i < 240; i += 1) {
+      const theta = (i / 240) * Math.PI * 2 + Math.random() * 0.5;
+      const r = 3.2 + Math.random() * 15.5;
+      const y = (Math.random() - 0.5) * 4.2;
+      const spd = Math.sqrt((1.65 * 92) / r);
+      const cls = pickRandomSpectralClass('young');
+      engine.addStar({
+        name: `${hostClusterName} #${String(i + 1).padStart(3, '0')}`,
+        groupName: hostClusterName,
+        stellarComponent: 'halo',
+        isNewlyFormed: cls === 'O' || cls === 'B',
+        pos: [Math.cos(theta) * r, y, Math.sin(theta) * r],
+        vel: [-Math.sin(theta) * spd, (Math.random() - 0.5) * 0.35, Math.cos(theta) * spd],
+        spectralClass: cls,
+        withPlanets: i % 16 === 0,
+      });
+    }
+
+    seedVoronoiZeldovichCosmicWeb(engine, 2600, 350, 14, 185);
+    engine.cameraTarget = [0, 0, 0];
+    engine.cameraDistance = 19;
+    engine.rebuildIndices();
+    engine.rebuildCosmicFilaments();
+    engine.initTimelineBaseline();
+    engine.prewarmTimeline(25, 2.5);
+    engine.isPlaying = true;
+    engine.direction = 1;
+    return;
+  }
+
+  // cosmic_web_filaments: 3,150+ galaxies across Voronoi ridges & voids
+  engine.spawnGalaxy({
+    name: 'Laniakea-Central',
+    type: 'elliptical',
+    morphology: 'E_giant',
+    pos: [0, 0, 0],
+    vel: [0, 0, 0],
+    radius: 30,
+    starCount: 950,
+    visualStarCount: 185000,
+    coreMass: 260,
+    tiltEuler: [0.15, 0, 0.1],
+  });
+  engine.spawnGalaxy({
+    name: 'Laniakea-UCD-Satellite',
+    type: 'dwarf',
+    morphology: 'dSph_ultracompact',
+    pos: [28, 12, -16],
+    vel: [-0.6, 0.25, 1.15],
+    radius: 2.1,
+    starCount: 85,
+    visualStarCount: 6200,
+    coreMass: 14,
+    tiltEuler: [0.4, 0, -0.25],
+  });
+  seedVoronoiZeldovichCosmicWeb(engine, 2800, 380, 15, 165);
+
+  engine.cameraTarget = [0, 0, 0];
+  engine.cameraDistance = 1850;
+  engine.rebuildIndices();
+  engine.rebuildCosmicFilaments();
+  engine.initTimelineBaseline();
+  engine.prewarmTimeline(35, 2.5);
+  engine.isPlaying = true;
+  engine.direction = 1;
+}
