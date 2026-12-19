@@ -1850,6 +1850,11 @@ export function createPlanetTerrainMaterial(): THREE.ShaderMaterial {
       uOceanCoverage: { value: 0.0 },
       uLavaIntensity: { value: 0.0 },
       uHazeDensity: { value: 0.15 },
+      uVegetationCoverage: { value: 0.0 },
+      uMoistureLevel: { value: 0.0 },
+      uCloudDensity: { value: 0.42 },
+      uCloudRotY: { value: 0.0 },
+      uCloudShadowEnabled: { value: 1.0 },
     },
     vertexShader: `
       uniform float uSeed;
@@ -1858,6 +1863,7 @@ export function createPlanetTerrainMaterial(): THREE.ShaderMaterial {
       uniform float uIceCoverage;
 
       varying vec3 vUnitPos;
+      varying vec3 vWorldUnitPos;
       varying vec3 vWorldPos;
       varying vec3 vWorldNormal;
       varying float vElev;
@@ -1868,6 +1874,7 @@ export function createPlanetTerrainMaterial(): THREE.ShaderMaterial {
       void main() {
         vec3 unitP = normalize(position);
         vUnitPos = unitP;
+        vWorldUnitPos = normalize(mat3(modelMatrix) * unitP);
 
         float isGiant = step(1.5, uPlanetType) * (1.0 - step(3.5, uPlanetType));
         vec3 sampleP = unitP * 2.8 + vec3(uSeed * 1.37, uSeed * 2.11, uSeed * 0.73);
@@ -1882,7 +1889,7 @@ export function createPlanetTerrainMaterial(): THREE.ShaderMaterial {
           effectiveElev = mix(elev, seaLevel, 0.85);
         }
 
-        float dispAmp = isGiant > 0.5 ? 0.0 : 0.0028;
+        float dispAmp = isGiant > 0.5 ? 0.0 : 0.0032;
         vec3 displacedPos = unitP * (1.0 + clamp(effectiveElev, -0.45, 0.55) * dispAmp);
 
         vElev = elev;
@@ -1908,8 +1915,14 @@ export function createPlanetTerrainMaterial(): THREE.ShaderMaterial {
       uniform float uOceanCoverage;
       uniform float uLavaIntensity;
       uniform float uHazeDensity;
+      uniform float uVegetationCoverage;
+      uniform float uMoistureLevel;
+      uniform float uCloudDensity;
+      uniform float uCloudRotY;
+      uniform float uCloudShadowEnabled;
 
       varying vec3 vUnitPos;
+      varying vec3 vWorldUnitPos;
       varying vec3 vWorldPos;
       varying vec3 vWorldNormal;
       varying float vElev;
@@ -1922,6 +1935,7 @@ export function createPlanetTerrainMaterial(): THREE.ShaderMaterial {
         vec3 L = normalize(uSunDir);
         vec3 V = normalize(cameraPosition - vWorldPos);
         vec3 unitP = normalize(vUnitPos);
+        vec3 worldUnit = normalize(vWorldUnitPos);
 
         bool isGas = abs(uPlanetType - 2.0) < 0.4;
         bool isIceGiant = abs(uPlanetType - 3.0) < 0.4;
@@ -1960,35 +1974,86 @@ export function createPlanetTerrainMaterial(): THREE.ShaderMaterial {
           vec3 gradHint = vec3(micro - 0.5, micro2 - 0.5, vRidge - 0.5);
           N = normalize(N + gradHint * 0.22);
 
-          vec3 rockDark = uBaseColor * 0.54;
+          vec3 rockDark = uBaseColor * 0.52;
           vec3 rockMid = uBaseColor;
-          vec3 rockHigh = mix(uBaseColor, vec3(0.84, 0.8, 0.76), 0.42);
+          vec3 rockHigh = mix(uBaseColor, vec3(0.84, 0.80, 0.76), 0.44);
           vec3 terrainCol = mix(rockDark, rockMid, smoothstep(-0.22, 0.12, vElev));
           terrainCol = mix(terrainCol, rockHigh, smoothstep(0.14, 0.45, vElev));
 
-          if (isDesert) {
+          float absLat = abs(unitP.y);
+          float seaLevel = mix(-0.35, 0.22, clamp(uOceanCoverage, 0.0, 1.0));
+          float altAboveSea = vElev - seaLevel;
+          float oceanMask = (uOceanCoverage > 0.01) ? smoothstep(seaLevel + 0.025, seaLevel - 0.018, vElev) : 0.0;
+
+          float humidityNoise = pFbm(sp * 1.65 + vec3(4.2, 1.7, 9.1));
+          float localMoisture = clamp(
+            uMoistureLevel * 0.95 + (humidityNoise - 0.45) * 0.55 - smoothstep(0.08, 0.34, altAboveSea) * 0.35,
+            0.0,
+            1.0
+          );
+
+          if (isDesert && uVegetationCoverage < 0.15) {
             vec3 dune = mix(vec3(0.76, 0.46, 0.24), vec3(0.92, 0.68, 0.42), micro);
-            terrainCol = mix(terrainCol, dune, 0.65);
-          } else if (isOceanType || uOceanCoverage > 0.15) {
-            vec3 lush = mix(vec3(0.18, 0.42, 0.24), vec3(0.46, 0.42, 0.28), smoothstep(0.18, 0.38, vElev));
-            terrainCol = mix(terrainCol, lush, smoothstep(0.05, 0.45, uOceanCoverage) * 0.72);
+            terrainCol = mix(terrainCol, dune, 0.68);
+          } else if (isOceanType && uOceanCoverage > 0.08) {
+            vec3 fertileSoil = mix(vec3(0.32, 0.30, 0.20), vec3(0.42, 0.40, 0.28), micro);
+            terrainCol = mix(terrainCol, fertileSoil, 0.45 * (1.0 - smoothstep(0.22, 0.42, altAboveSea)));
+          }
+
+          // Multi-biome Vegetation Layer (Rainforest -> Temperate -> Taiga/Tundra -> Savanna)
+          if (uVegetationCoverage > 0.01 && oceanMask < 0.95) {
+            vec3 tropical = vec3(0.05, 0.25, 0.08);
+            vec3 temperate = mix(vec3(0.11, 0.35, 0.12), vec3(0.23, 0.42, 0.15), micro2);
+            vec3 taiga = mix(vec3(0.08, 0.21, 0.11), vec3(0.30, 0.33, 0.20), smoothstep(0.62, 0.80, absLat));
+            vec3 savanna = vec3(0.46, 0.44, 0.18);
+
+            vec3 biomeVeg = mix(tropical, temperate, smoothstep(0.18, 0.38, absLat));
+            biomeVeg = mix(biomeVeg, taiga, smoothstep(0.50, 0.72, absLat));
+            biomeVeg = mix(savanna, biomeVeg, smoothstep(0.18, 0.56, localMoisture));
+
+            float latBio = 1.0 - smoothstep(0.68, 0.92, absLat);
+            float altBio = smoothstep(-0.004, 0.018, altAboveSea) * (1.0 - smoothstep(0.18, 0.38, altAboveSea));
+            float canopyNoise = smoothstep(0.20, 0.74, micro * 0.65 + micro2 * 0.35);
+            float bioMask = clamp(
+              uVegetationCoverage * 1.45 * (0.28 + 0.72 * localMoisture) * latBio * altBio * (0.45 + 0.55 * canopyNoise),
+              0.0,
+              1.0
+            ) * (1.0 - oceanMask);
+            terrainCol = mix(terrainCol, biomeVeg, bioMask);
+          }
+
+          // Dendritic River Channels & Riparian Valleys draining to ocean level
+          float riverMask = 0.0;
+          if (uMoistureLevel > 0.10 && uIceCoverage < 0.88 && altAboveSea > -0.008 && altAboveSea < 0.30) {
+            float rVal1 = 1.0 - abs(pNoise(unitP * 11.5 + vec3(uSeed * 2.1, micro * 1.3, -uSeed * 1.4)) * 2.0 - 1.0);
+            float rVal2 = 1.0 - abs(pNoise(unitP * 23.0 + vec3(-uSeed * 1.7, micro2 * 0.8, uSeed * 2.9)) * 2.0 - 1.0);
+            float watershed = smoothstep(0.34, 0.72, humidityNoise);
+            float slopeFade = smoothstep(-0.006, 0.014, altAboveSea) * (1.0 - smoothstep(0.12, 0.28, altAboveSea));
+            float mainRiver = smoothstep(0.925 - uMoistureLevel * 0.038, 0.985, rVal1) * watershed;
+            float tributary = smoothstep(0.945 - uMoistureLevel * 0.025, 0.99, rVal2) * watershed * 0.75;
+            riverMask = clamp(max(mainRiver, tributary) * slopeFade * (1.0 - oceanMask), 0.0, 1.0);
+
+            if (uVegetationCoverage > 0.03) {
+              float riparian = smoothstep(0.84, 0.935, rVal1) * watershed * slopeFade * (1.0 - oceanMask) * (1.0 - riverMask);
+              terrainCol = mix(terrainCol, vec3(0.12, 0.38, 0.14), riparian * smoothstep(0.03, 0.25, uVegetationCoverage) * 0.82);
+            }
+            vec3 riverCol = mix(vec3(0.05, 0.24, 0.44), vec3(0.08, 0.36, 0.56), smoothstep(0.05, 0.0, altAboveSea));
+            terrainCol = mix(terrainCol, riverCol, riverMask);
           }
 
           // Dynamic Liquid Ocean Level
-          float seaLevel = mix(-0.35, 0.22, clamp(uOceanCoverage, 0.0, 1.0));
-          float oceanMask = (uOceanCoverage > 0.01) ? smoothstep(seaLevel + 0.025, seaLevel - 0.018, vElev) : 0.0;
           float shoreDepth = clamp((seaLevel - vElev) * 6.5, 0.0, 1.0);
           vec3 deepSea = mix(vec3(0.03, 0.13, 0.32), vec3(0.06, 0.32, 0.52), 1.0 - shoreDepth);
           vec3 foamLine = vec3(0.68, 0.86, 0.96);
           vec3 oceanCol = mix(deepSea, foamLine, smoothstep(0.08, 0.0, shoreDepth) * 0.45);
           terrainCol = mix(terrainCol, oceanCol, oceanMask);
-          shininess = mix(10.0, 64.0, oceanMask);
-          specStrength = mix(0.06, 0.68, oceanMask);
+          float waterMask = max(oceanMask, riverMask);
+          shininess = mix(10.0, 64.0, waterMask);
+          specStrength = mix(0.06, 0.68, waterMask);
 
           // Dynamic Glacier & Polar Ice Cap Expansion
-          float poleLat = abs(unitP.y);
           float iceThreshold = 1.18 - clamp(uIceCoverage, 0.0, 1.0) * 1.38;
-          float iceScore = poleLat * 0.72 + clamp(vElev, -0.2, 0.6) * 0.48 + micro * 0.18;
+          float iceScore = absLat * 0.72 + clamp(vElev, -0.2, 0.6) * 0.48 + micro * 0.18;
           float iceMask = (uIceCoverage > 0.01) ? smoothstep(iceThreshold, iceThreshold + 0.16, iceScore) : 0.0;
           vec3 iceCol = mix(vec3(0.82, 0.91, 0.99), vec3(0.97, 0.99, 1.0), micro2);
           terrainCol = mix(terrainCol, iceCol, iceMask);
@@ -2010,15 +2075,37 @@ export function createPlanetTerrainMaterial(): THREE.ShaderMaterial {
           albedo = terrainCol;
         }
 
-        // Physical Lighting + Atmospheric Twilight Terminator & Fresnel Scattering
+        // Physical Lighting + Real-Time Projected Cloud Shadows + Twilight Terminator
         float ndotl = dot(N, L);
         float diffuse = smoothstep(-0.08, 0.92, ndotl);
+
+        float cloudShadow = 1.0;
+        if (uCloudShadowEnabled > 0.5 && uCloudDensity > 0.015 && uTotalPressure > 0.002 && ndotl > -0.05) {
+          float sunDotW = max(0.06, dot(worldUnit, L));
+          float rayStep = min(0.085, 0.015 / sunDotW);
+          vec3 cloudWorldDir = normalize(worldUnit + L * rayStep);
+          float cRot = cos(uCloudRotY);
+          float sRot = sin(uCloudRotY);
+          vec3 cloudLocalDir = vec3(
+            cloudWorldDir.x * cRot - cloudWorldDir.z * sRot,
+            cloudWorldDir.y,
+            cloudWorldDir.x * sRot + cloudWorldDir.z * cRot
+          );
+          vec3 csp = normalize(cloudLocalDir) * 4.2 + vec3(uTime * 0.025 + uSeed * 1.1, uSeed * 0.7, -uTime * 0.018);
+          float cc1 = pFbm(csp);
+          float cc2 = pFbm(csp * 2.4 + vec3(cc1 * 1.6));
+          float cRaw = cc1 * 0.62 + cc2 * 0.48;
+          float cThresh = mix(0.84, 0.34, clamp(uCloudDensity, 0.0, 1.0));
+          float cAlpha = smoothstep(cThresh, cThresh + 0.24, cRaw) * clamp(0.28 + uCloudDensity * 0.78, 0.0, 0.94);
+          cloudShadow = 1.0 - cAlpha * 0.62 * smoothstep(-0.04, 0.24, ndotl);
+        }
+
         float twilight = exp(-pow((ndotl + 0.02) * 5.2, 2.0)) * smoothstep(0.0, 0.25, uTotalPressure);
         vec3 H = normalize(L + V);
-        float spec = pow(max(0.0, dot(N, H)), shininess) * specStrength * smoothstep(-0.02, 0.25, ndotl);
+        float spec = pow(max(0.0, dot(N, H)), shininess) * specStrength * smoothstep(-0.02, 0.25, ndotl) * cloudShadow;
 
-        vec3 ambient = albedo * (0.045 + 0.035 * clamp(uTotalPressure * 0.4, 0.0, 1.0));
-        vec3 lit = ambient + albedo * uSunColor * diffuse * 1.18 + uSunColor * spec;
+        vec3 ambient = albedo * (0.048 + 0.040 * clamp(uTotalPressure * 0.4, 0.0, 1.0));
+        vec3 lit = ambient + albedo * uSunColor * diffuse * 1.18 * cloudShadow + uSunColor * spec;
         lit += albedo * uHorizonColor * twilight * 0.34;
 
         float ndotv = max(0.0, dot(N, V));

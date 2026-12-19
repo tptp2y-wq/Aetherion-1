@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import {
   ATMOSPHERE_PRESETS,
+  computeKeplerAngularSpeed,
   getDefaultAtmosphereForPlanet,
   getDefaultRotationPeriodHours,
   PLANET_GAS_BY_ID,
@@ -26,9 +27,19 @@ import {
 } from '../simulation/planetAtmosphere';
 import {
   DEFAULT_APPROACH_DISTANCE_SCALE,
+  EARTH_RADIUS_SCENE_UNITS,
   GALAXY_MORPHOLOGY_LABELS,
+  MAX_PLANET_ANGULAR_SPEED,
+  MAX_PLANET_RADIUS,
+  MAX_PLANET_SEMI_MAJOR,
+  MAX_ROTATION_PERIOD_HOURS,
+  MIN_PLANET_ANGULAR_SPEED,
+  MIN_PLANET_RADIUS,
+  MIN_PLANET_SEMI_MAJOR,
+  MIN_ROTATION_PERIOD_HOURS,
   PLANET_TYPE_ORDER,
   PLANET_TYPE_PRESETS,
+  SCENE_UNITS_PER_AU,
   SPECTRAL_ORDER,
   STAGE_LABELS,
 } from '../simulation/universeConstants';
@@ -93,6 +104,135 @@ function formatBarShort(bar: number): string {
   if (bar < 10) return bar.toFixed(2);
   return bar.toFixed(1);
 }
+
+function posLogToSlider(val: number, min: number, max: number): number {
+  const clamped = Math.max(min, Math.min(max, val));
+  return Math.log(clamped / min) / Math.log(max / min);
+}
+
+function sliderToPosLog(t: number, min: number, max: number): number {
+  const clamped = Math.max(0, Math.min(1, t));
+  return min * Math.pow(max / min, clamped);
+}
+
+function signedLogToSlider(val: number, minAbs: number, maxAbs: number): number {
+  const abs = Math.max(minAbs, Math.min(maxAbs, Math.abs(val)));
+  const u = Math.log(abs / minAbs) / Math.log(maxAbs / minAbs);
+  return val < 0 ? 0.48 * (1 - u) : 0.52 + 0.48 * u;
+}
+
+function sliderToSignedLog(t: number, minAbs: number, maxAbs: number): number {
+  if (t < 0.5) {
+    const u = Math.max(0, Math.min(1, 1 - t / 0.48));
+    return -(minAbs * Math.pow(maxAbs / minAbs, u));
+  }
+  const u = Math.max(0, Math.min(1, (t - 0.52) / 0.48));
+  return minAbs * Math.pow(maxAbs / minAbs, u);
+}
+
+function signedAsinhToSlider(val: number, maxAbs: number, knee: number): number {
+  const clamped = Math.max(-maxAbs, Math.min(maxAbs, val));
+  const maxS = Math.asinh(maxAbs / knee);
+  return 0.5 + 0.5 * (Math.asinh(clamped / knee) / maxS);
+}
+
+function sliderToSignedAsinh(t: number, maxAbs: number, knee: number): number {
+  const norm = Math.max(-1, Math.min(1, (t - 0.5) * 2));
+  const maxS = Math.asinh(maxAbs / knee);
+  const val = knee * Math.sinh(norm * maxS);
+  return Math.abs(val) < 0.004 ? 0 : val;
+}
+
+function formatLumShort(lum: number): string {
+  if (lum < 0.01) return lum.toFixed(4);
+  if (lum < 1) return lum.toFixed(2);
+  if (lum < 100) return lum.toFixed(1);
+  return Math.round(lum).toLocaleString();
+}
+
+interface CompactNumberInputProps {
+  value: number;
+  decimals: number;
+  min?: number;
+  max?: number;
+  step?: number;
+  unit: string;
+  ariaLabel: string;
+  disabled?: boolean;
+  onCommit: (val: number) => void;
+}
+
+const CompactNumberInput: React.FC<CompactNumberInputProps> = ({
+  value,
+  decimals,
+  min,
+  max,
+  step,
+  unit,
+  ariaLabel,
+  disabled = false,
+  onCommit,
+}) => {
+  const formatted = Number(value.toFixed(decimals)).toString();
+  const [draft, setDraft] = useState(formatted);
+  const [focused, setFocused] = useState(false);
+
+  useEffect(() => {
+    if (!focused) {
+      setDraft(Number(value.toFixed(decimals)).toString());
+    }
+  }, [value, decimals, focused]);
+
+  const tryCommit = (raw: string) => {
+    const parsed = parseFloat(raw);
+    if (Number.isFinite(parsed)) {
+      const clamped =
+        min !== undefined && max !== undefined
+          ? Math.max(min, Math.min(max, parsed))
+          : parsed;
+      onCommit(clamped);
+    }
+  };
+
+  return (
+    <div className="flex items-center gap-1 shrink-0">
+      <input
+        type="number"
+        min={min}
+        max={max}
+        step={step}
+        disabled={disabled}
+        value={focused ? draft : formatted}
+        onFocus={() => {
+          setFocused(true);
+          setDraft(formatted);
+        }}
+        onChange={(e) => {
+          setDraft(e.target.value);
+          const parsed = parseFloat(e.target.value);
+          if (Number.isFinite(parsed)) {
+            onCommit(parsed);
+          }
+        }}
+        onBlur={() => {
+          setFocused(false);
+          tryCommit(draft);
+        }}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') {
+            tryCommit(draft);
+            (e.target as HTMLInputElement).blur();
+          }
+        }}
+        aria-label={ariaLabel}
+        className="w-[72px] px-1.5 py-0.5 rounded bg-slate-950 border border-slate-800 focus:border-sky-500 text-right font-mono-tabular text-[11px] text-slate-100 disabled:opacity-50 focus:outline-none"
+      />
+      <span className="text-[10px] text-slate-400 font-mono-tabular min-w-[22px]">
+        {unit}
+      </span>
+    </div>
+  );
+};
 
 export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   inspected,
@@ -176,6 +316,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
     ? solvePlanetAtmosphere(activePlanet, {
         temperature: inspected.temperature,
         mass: inspected.mass,
+        stage: inspected.stage,
       })
     : null;
 
@@ -340,9 +481,12 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                         className="w-2.5 h-2.5 rounded-full shrink-0"
                         style={{ backgroundColor: p.color }}
                       />
-                      <span className="truncate max-w-[92px]">{p.name ?? '행성'}</span>
+                      <span className="truncate max-w-[84px]">{p.name ?? '행성'}</span>
                       <span className="text-slate-400 font-mono-tabular">
-                        {p.semiMajorAxis.toFixed(2)}
+                        {(p.semiMajorAxis / SCENE_UNITS_PER_AU) < 10
+                          ? (p.semiMajorAxis / SCENE_UNITS_PER_AU).toFixed(2)
+                          : (p.semiMajorAxis / SCENE_UNITS_PER_AU).toFixed(1)}{' '}
+                        AU
                       </span>
                     </button>
                   );
@@ -390,7 +534,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                       }`}
                     >
                       <Orbit className="w-3.5 h-3.5 shrink-0" />
-                      <span>근접 궤도 줌</span>
+                      <span>궤도 관측</span>
                     </button>
 
                     {isThisPlanetActiveView && planetViewMode === 'planet_surface' ? (
@@ -428,9 +572,9 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     </div>
                     <input
                       type="range"
-                      min={1.01}
-                      max={1.65}
-                      step={0.01}
+                      min={1.008}
+                      max={2.5}
+                      step={0.008}
                       value={activePlanet.approachDistanceScale ?? DEFAULT_APPROACH_DISTANCE_SCALE}
                       onChange={(e) =>
                         onUpdatePlanet(inspected.id, activePlanet.id, {
@@ -486,22 +630,56 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                         </span>
                       </div>
 
+                      <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-[10px] font-mono-tabular text-slate-400">
+                        <span>
+                          광도 {formatLumShort(atmoTelemetry.stellarLuminositySun)} L☉
+                        </span>
+                        <span>
+                          일사{' '}
+                          {atmoTelemetry.stellarFluxEarth < 0.1
+                            ? atmoTelemetry.stellarFluxEarth.toFixed(3)
+                            : atmoTelemetry.stellarFluxEarth < 10
+                            ? atmoTelemetry.stellarFluxEarth.toFixed(2)
+                            : Math.round(atmoTelemetry.stellarFluxEarth).toLocaleString()}{' '}
+                          S⊕
+                        </span>
+                        <span>알베도 {atmoTelemetry.bondAlbedo.toFixed(2)}</span>
+                      </div>
+
                       <div className="grid grid-cols-2 gap-1.5 text-[11px] font-mono-tabular">
                         <div className="px-2 py-1 rounded bg-slate-900 border border-slate-800/80">
-                          <span className="text-[10px] text-slate-400 block">총 기압</span>
+                          <span className="text-[10px] text-slate-400 block">
+                            기압 · 물 비등점
+                          </span>
                           <span className="text-sky-300 font-semibold">
                             {formatBarShort(atmoTelemetry.totalPressureBar)} bar
+                          </span>
+                          <span className="text-[10px] text-slate-400 block">
+                            {atmoTelemetry.isSupercriticalWater
+                              ? '초임계 유체 (>221 bar)'
+                              : !atmoTelemetry.isAboveTriplePoint
+                              ? '삼중점 미만 (승화)'
+                              : `비등점 ${Math.round(atmoTelemetry.waterBoilingTempK ?? 373)} K`}
                           </span>
                         </div>
                         <div className="px-2 py-1 rounded bg-slate-900 border border-slate-800/80">
                           <span className="text-[10px] text-slate-400 block">
-                            표면 온도 (온실 +{Math.round(atmoTelemetry.greenhouseDeltaK)} K)
+                            표면 (평형 {Math.round(atmoTelemetry.equilibriumTempK)} + 온실 {Math.round(atmoTelemetry.greenhouseDeltaK)})
                           </span>
                           <span className="text-amber-300 font-semibold">
                             {Math.round(atmoTelemetry.surfaceTempK)} K (
                             {Math.round(atmoTelemetry.surfaceTempK - 273.15)}°C)
                           </span>
                         </div>
+                      </div>
+
+                      <div className="px-2 py-1 rounded bg-slate-900/80 border border-slate-800/80 flex items-center justify-between gap-2 text-[10px]">
+                        <span className="text-emerald-300 font-medium truncate">
+                          {atmoTelemetry.biomeLabel}
+                        </span>
+                        <span className="font-mono-tabular text-slate-300 shrink-0">
+                          식생 {Math.round(atmoTelemetry.vegetationCoverage * 100)}% · 거주성 {atmoTelemetry.habitabilityScore}
+                        </span>
                       </div>
 
                       <div className="grid grid-cols-4 gap-1 text-[10px] font-mono-tabular">
@@ -722,92 +900,219 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     </div>
                   )}
 
+                  {/* 1. Semi-major Axis (Log Slider + AU Numeric Input) */}
                   <div>
-                    <div className="flex justify-between mb-0.5">
-                      <span className="text-slate-400">궤도 반경</span>
-                      <span className="font-mono-tabular text-sky-300">
-                        {activePlanet.semiMajorAxis.toFixed(3)} AU
-                      </span>
+                    <div className="flex items-center justify-between gap-2 mb-0.5">
+                      <span className="text-slate-400">궤도 반경 (로그)</span>
+                      <CompactNumberInput
+                        value={activePlanet.semiMajorAxis / SCENE_UNITS_PER_AU}
+                        decimals={activePlanet.semiMajorAxis / SCENE_UNITS_PER_AU < 2 ? 3 : 2}
+                        min={MIN_PLANET_SEMI_MAJOR / SCENE_UNITS_PER_AU}
+                        max={MAX_PLANET_SEMI_MAJOR / SCENE_UNITS_PER_AU}
+                        step={0.05}
+                        unit="AU"
+                        ariaLabel="궤도 반경 (AU)"
+                        onCommit={(auVal) =>
+                          onUpdatePlanet(inspected.id, activePlanet.id, {
+                            semiMajorAxis: auVal * SCENE_UNITS_PER_AU,
+                          })
+                        }
+                      />
                     </div>
                     <input
                       type="range"
-                      min={0.025}
-                      max={0.32}
-                      step={0.005}
-                      value={activePlanet.semiMajorAxis}
+                      min={0}
+                      max={1}
+                      step={0.002}
+                      value={posLogToSlider(
+                        activePlanet.semiMajorAxis,
+                        MIN_PLANET_SEMI_MAJOR,
+                        MAX_PLANET_SEMI_MAJOR
+                      )}
                       onChange={(e) =>
                         onUpdatePlanet(inspected.id, activePlanet.id, {
-                          semiMajorAxis: parseFloat(e.target.value),
+                          semiMajorAxis: sliderToPosLog(
+                            parseFloat(e.target.value),
+                            MIN_PLANET_SEMI_MAJOR,
+                            MAX_PLANET_SEMI_MAJOR
+                          ),
                         })
                       }
                       className="cosmos-slider w-full"
                     />
                   </div>
 
+                  {/* 2. Planet Radius (Log Slider + Earth Radii Numeric Input) */}
                   <div>
-                    <div className="flex justify-between mb-0.5">
-                      <span className="text-slate-400">행성 크기 (반경)</span>
-                      <span className="font-mono-tabular text-slate-200">
-                        {activePlanet.radius.toFixed(4)}
-                      </span>
+                    <div className="flex items-center justify-between gap-2 mb-0.5">
+                      <span className="text-slate-400">행성 크기 (로그)</span>
+                      <CompactNumberInput
+                        value={activePlanet.radius / EARTH_RADIUS_SCENE_UNITS}
+                        decimals={2}
+                        min={MIN_PLANET_RADIUS / EARTH_RADIUS_SCENE_UNITS}
+                        max={MAX_PLANET_RADIUS / EARTH_RADIUS_SCENE_UNITS}
+                        step={0.1}
+                        unit="R⊕"
+                        ariaLabel="행성 반경 (지구 반지름 배수)"
+                        onCommit={(reVal) =>
+                          onUpdatePlanet(inspected.id, activePlanet.id, {
+                            radius: reVal * EARTH_RADIUS_SCENE_UNITS,
+                          })
+                        }
+                      />
                     </div>
                     <input
                       type="range"
-                      min={0.001}
-                      max={0.015}
-                      step={0.0005}
-                      value={activePlanet.radius}
+                      min={0}
+                      max={1}
+                      step={0.002}
+                      value={posLogToSlider(
+                        activePlanet.radius,
+                        MIN_PLANET_RADIUS,
+                        MAX_PLANET_RADIUS
+                      )}
                       onChange={(e) =>
                         onUpdatePlanet(inspected.id, activePlanet.id, {
-                          radius: parseFloat(e.target.value),
+                          radius: sliderToPosLog(
+                            parseFloat(e.target.value),
+                            MIN_PLANET_RADIUS,
+                            MAX_PLANET_RADIUS
+                          ),
                         })
                       }
                       className="cosmos-slider amber w-full"
                     />
                   </div>
 
+                  {/* 3. Axial Rotation Period (Signed-Log Slider + Hours Input + Tidal Lock) */}
                   <div>
-                    <div className="flex justify-between mb-0.5">
-                      <span className="text-slate-400">자전 주기 (음수=역자전)</span>
-                      <span className="font-mono-tabular text-slate-200">
-                        {(activePlanet.axialRotationPeriodHours ?? getDefaultRotationPeriodHours(activePlanet.planetType)).toFixed(1)} h
-                      </span>
+                    <div className="flex items-center justify-between gap-1.5 mb-0.5">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span className="text-slate-400 truncate">자전 주기</span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onUpdatePlanet(inspected.id, activePlanet.id, {
+                              tidallyLocked: !activePlanet.tidallyLocked,
+                            })
+                          }
+                          className={`px-1.5 py-0.5 rounded text-[10px] border transition-colors cursor-pointer shrink-0 ${
+                            activePlanet.tidallyLocked
+                              ? 'bg-sky-500/20 text-sky-200 border-sky-500/50'
+                              : 'bg-slate-950 text-slate-400 border-slate-800 hover:text-slate-200'
+                          }`}
+                        >
+                          조석 고정
+                        </button>
+                      </div>
+                      <CompactNumberInput
+                        value={
+                          activePlanet.axialRotationPeriodHours ??
+                          getDefaultRotationPeriodHours(activePlanet.planetType)
+                        }
+                        decimals={
+                          Math.abs(
+                            activePlanet.axialRotationPeriodHours ??
+                              getDefaultRotationPeriodHours(activePlanet.planetType)
+                          ) >= 100
+                            ? 0
+                            : 1
+                        }
+                        min={-MAX_ROTATION_PERIOD_HOURS}
+                        max={MAX_ROTATION_PERIOD_HOURS}
+                        step={1}
+                        unit="h"
+                        disabled={Boolean(activePlanet.tidallyLocked)}
+                        ariaLabel="자전 주기 (시간)"
+                        onCommit={(hoursVal) =>
+                          onUpdatePlanet(inspected.id, activePlanet.id, {
+                            axialRotationPeriodHours:
+                              Math.abs(hoursVal) < MIN_ROTATION_PERIOD_HOURS
+                                ? hoursVal < 0
+                                  ? -MIN_ROTATION_PERIOD_HOURS
+                                  : MIN_ROTATION_PERIOD_HOURS
+                                : hoursVal,
+                          })
+                        }
+                      />
                     </div>
                     <input
                       type="range"
-                      min={-120}
-                      max={120}
-                      step={0.5}
-                      value={
+                      min={0}
+                      max={1}
+                      step={0.002}
+                      disabled={Boolean(activePlanet.tidallyLocked)}
+                      value={signedLogToSlider(
                         activePlanet.axialRotationPeriodHours ??
-                        getDefaultRotationPeriodHours(activePlanet.planetType)
-                      }
-                      onChange={(e) => {
-                        const val = parseFloat(e.target.value);
+                          getDefaultRotationPeriodHours(activePlanet.planetType),
+                        MIN_ROTATION_PERIOD_HOURS,
+                        MAX_ROTATION_PERIOD_HOURS
+                      )}
+                      onChange={(e) =>
                         onUpdatePlanet(inspected.id, activePlanet.id, {
-                          axialRotationPeriodHours: Math.abs(val) < 1 ? (val >= 0 ? 1 : -1) : val,
-                        });
-                      }}
-                      className="cosmos-slider w-full"
+                          axialRotationPeriodHours: sliderToSignedLog(
+                            parseFloat(e.target.value),
+                            MIN_ROTATION_PERIOD_HOURS,
+                            MAX_ROTATION_PERIOD_HOURS
+                          ),
+                        })
+                      }
+                      className="cosmos-slider w-full disabled:opacity-45"
                     />
                   </div>
 
+                  {/* 4. Orbital Angular Speed (Symmetric Signed Weak-Log Slider + Input + Kepler Sync) */}
                   <div>
-                    <div className="flex justify-between mb-0.5">
-                      <span className="text-slate-400">공전 속도 (음수=역행)</span>
-                      <span className="font-mono-tabular text-slate-200">
-                        {activePlanet.angularSpeed.toFixed(2)} rad/u
-                      </span>
+                    <div className="flex items-center justify-between gap-1.5 mb-0.5">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span className="text-slate-400 truncate">공전 속도</span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onUpdatePlanet(inspected.id, activePlanet.id, {
+                              angularSpeed: computeKeplerAngularSpeed(
+                                inspected.mass,
+                                activePlanet.semiMajorAxis
+                              ),
+                            })
+                          }
+                          className="px-1.5 py-0.5 rounded text-[10px] bg-slate-950 text-sky-300 border border-slate-800 hover:border-sky-500/50 transition-colors cursor-pointer shrink-0"
+                        >
+                          케플러 동기화
+                        </button>
+                      </div>
+                      <CompactNumberInput
+                        value={activePlanet.angularSpeed}
+                        decimals={Math.abs(activePlanet.angularSpeed) < 0.2 ? 3 : 2}
+                        min={MIN_PLANET_ANGULAR_SPEED}
+                        max={MAX_PLANET_ANGULAR_SPEED}
+                        step={0.01}
+                        unit="rad/u"
+                        ariaLabel="공전 각속도"
+                        onCommit={(spdVal) =>
+                          onUpdatePlanet(inspected.id, activePlanet.id, {
+                            angularSpeed: spdVal,
+                          })
+                        }
+                      />
                     </div>
                     <input
                       type="range"
-                      min={-4.0}
-                      max={4.0}
-                      step={0.05}
-                      value={activePlanet.angularSpeed}
+                      min={0}
+                      max={1}
+                      step={0.002}
+                      value={signedAsinhToSlider(
+                        activePlanet.angularSpeed,
+                        MAX_PLANET_ANGULAR_SPEED,
+                        0.12
+                      )}
                       onChange={(e) =>
                         onUpdatePlanet(inspected.id, activePlanet.id, {
-                          angularSpeed: parseFloat(e.target.value),
+                          angularSpeed: sliderToSignedAsinh(
+                            parseFloat(e.target.value),
+                            MAX_PLANET_ANGULAR_SPEED,
+                            0.12
+                          ),
                         })
                       }
                       className="cosmos-slider w-full"

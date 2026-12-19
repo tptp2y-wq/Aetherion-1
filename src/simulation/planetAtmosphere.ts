@@ -1,9 +1,11 @@
 import {
+  EvolutionStage,
   PlanetAtmosphereTelemetry,
   PlanetGasSpec,
   PlanetOrbit,
   PlanetType,
 } from '../types/universe';
+import { SCENE_UNITS_PER_AU } from './universeConstants';
 
 export const PLANET_GAS_CATALOG: PlanetGasSpec[] = [
   // Primary 5 gases shown in basic quick-slider mode
@@ -570,7 +572,7 @@ export const ATMOSPHERE_PRESETS: AtmospherePresetSpec[] = [
   {
     id: 'mars',
     label: '화성형',
-    gases: { CO2: 0.006, N2: 0.0002, Ar: 0.0001 },
+    gases: { CO2: 0.0057, N2: 0.0002, Ar: 0.0001 },
   },
   {
     id: 'venus',
@@ -643,22 +645,122 @@ export function getDefaultRotationPeriodHours(planetType: PlanetType = 'rocky'):
   }
 }
 
+const STEFAN_BOLTZMANN = 5.670374419e-8;
+const WATER_TRIPLE_PRESSURE_BAR = 0.00611657;
+const WATER_CRITICAL_PRESSURE_BAR = 220.64;
+
 /**
- * Computes real-time planetary radiative equilibrium, multi-gas greenhouse delta,
- * pressure-dependent liquid/ice/magma phase fractions, cloud/haze opacity,
- * and Rayleigh/Mie atmospheric scattering RGB.
+ * Computes stellar bolometric luminosity in units of L☉ from stellar mass,
+ * effective photosphere temperature, and evolutionary stage.
+ */
+export function computeStellarLuminositySun(hostStar?: {
+  temperature?: number;
+  mass?: number;
+  stage?: EvolutionStage;
+}): number {
+  const stage = hostStar?.stage ?? 'main_sequence';
+  const mass = Math.max(0.05, Math.min(2000, hostStar?.mass ?? 1.0));
+  const temp = Math.max(0, Math.min(800000, hostStar?.temperature ?? 5780));
+
+  if (stage === 'black_hole') {
+    return 0.0012;
+  }
+  if (stage === 'neutron_star') {
+    return Math.max(0.004, Math.min(2.5, 0.04 * Math.pow(Math.max(5000, temp) / 100000, 2.0)));
+  }
+  if (stage === 'white_dwarf') {
+    return Math.max(0.0002, Math.min(18, 0.00012 * Math.pow(Math.max(2500, temp) / 5780, 4.0)));
+  }
+  if (stage === 'red_giant') {
+    return Math.max(
+      25,
+      Math.min(120_000, 220 * Math.pow(Math.min(40, mass), 1.35) * Math.pow(Math.max(2200, temp) / 3400, 2.2))
+    );
+  }
+  if (stage === 'supernova') {
+    return 250_000;
+  }
+
+  // Main-sequence broken power-law mass-luminosity relation + manual T_eff adjustment
+  let baseL: number;
+  if (mass < 0.43) {
+    baseL = 0.23 * Math.pow(mass, 2.3);
+  } else if (mass <= 2.0) {
+    baseL = Math.pow(mass, 4.0);
+  } else if (mass <= 25.0) {
+    baseL = 1.4 * Math.pow(mass, 3.5);
+  } else {
+    baseL = 2900 * mass;
+  }
+
+  const expectedMsTemp = 5780 * Math.pow(Math.min(50, mass), 0.54);
+  const tempMod =
+    temp > 0
+      ? Math.max(0.12, Math.min(16, Math.pow(temp / Math.max(1500, expectedMsTemp), 1.8)))
+      : 1.0;
+
+  return Math.max(0.0002, Math.min(500_000, baseL * tempMod));
+}
+
+/**
+ * Computes water boiling point (K) via Clausius-Clapeyron relation.
+ * Returns null below triple point (0.00612 bar -> sublimates directly)
+ * or at/above critical point (220.64 bar -> supercritical fluid).
+ */
+export function computeWaterBoilingPointK(pressureBar: number): {
+  boilingK: number | null;
+  isAboveTriplePoint: boolean;
+  isSupercriticalWater: boolean;
+} {
+  if (pressureBar < WATER_TRIPLE_PRESSURE_BAR) {
+    return { boilingK: null, isAboveTriplePoint: false, isSupercriticalWater: false };
+  }
+  if (pressureBar >= WATER_CRITICAL_PRESSURE_BAR) {
+    return { boilingK: null, isAboveTriplePoint: true, isSupercriticalWater: true };
+  }
+  // R_v / dH_vap = 461.5 / 2.257e6 = 2.0447e-4 K^-1
+  const invT = 1 / 373.15 - 0.00020447 * Math.log(pressureBar / 1.01325);
+  const boilingK = Math.max(273.16, Math.min(647.096, 1 / invT));
+  return { boilingK, isAboveTriplePoint: true, isSupercriticalWater: false };
+}
+
+/**
+ * Suggests Keplerian scene angular speed scaled from solar ~0.045 at 1 AU (0.072 u).
+ */
+export function computeKeplerAngularSpeed(starMass: number, semiMajorAxis: number): number {
+  const au = Math.max(0.08, semiMajorAxis / SCENE_UNITS_PER_AU);
+  const raw = 0.045 * Math.sqrt(Math.max(0.05, starMass) / Math.pow(au, 3));
+  return Math.max(0.005, Math.min(32.0, Number(raw.toFixed(4))));
+}
+
+function clamp01(v: number): number {
+  return v < 0 ? 0 : v > 1 ? 1 : v;
+}
+
+function smoothstepJS(edge0: number, edge1: number, x: number): number {
+  const t = clamp01((x - edge0) / (edge1 - edge0));
+  return t * t * (3 - 2 * t);
+}
+
+/**
+ * Computes real-time planetary radiative equilibrium, multi-gas Eddington greenhouse +
+ * Clausius-Clapeyron vapor feedback, pressure-dependent liquid/ice/magma phase fractions,
+ * biome & vegetation distribution, and Rayleigh/Mie atmospheric scattering RGB.
  */
 export function solvePlanetAtmosphere(
   planet: PlanetOrbit,
-  hostStar?: { temperature?: number; mass?: number }
+  hostStar?: { temperature?: number; mass?: number; stage?: EvolutionStage }
 ): PlanetAtmosphereTelemetry {
   const pType: PlanetType = planet.planetType ?? 'rocky';
   const gases = planet.atmosphereGases ?? getDefaultAtmosphereForPlanet(pType);
 
   let totalPressureBar = 0;
-  let greenhouseScore = 0;
+  let traceTauRaw = 0;
+  let continuumTauRaw = 0;
+  let nonCondensingPressure = 0;
   let cloudWeighted = 0;
   let hazeWeighted = 0;
+  let sulfurCloudWeight = 0;
   let scatterR = 0;
   let scatterG = 0;
   let scatterB = 0;
@@ -669,18 +771,25 @@ export function solvePlanetAtmosphere(
   for (const [gasId, rawP] of Object.entries(gases)) {
     const p = Math.max(0, Number.isFinite(rawP) ? rawP : 0);
     if (p <= 1e-6) continue;
-    const spec = PLANET_GAS_BY_ID[gasId];
-    if (!spec) {
-      totalPressureBar += p;
-      continue;
-    }
     totalPressureBar += p;
+    const spec = PLANET_GAS_BY_ID[gasId];
+    if (!spec) continue;
 
-    // Logarithmic band saturation + pressure broadening
-    const effTau = Math.log1p(p * 4.2) * spec.greenhouseWeight;
-    greenhouseScore += effTau;
+    if (gasId !== 'H2O') {
+      nonCondensingPressure += p;
+    }
+    if (gasId === 'SO2' || gasId === 'H2SO4' || gasId === 'NH3') {
+      sulfurCloudWeight += p * spec.cloudFactor;
+    }
 
-    // Weight spectral color using sub-linear saturation so trace strong absorbers stay expressive
+    // 1. Saturated IR dipole bands (CO2, CH4, H2O, N2O, NH3...) saturating near ~0.00018 bar
+    if (spec.greenhouseWeight >= 0.35) {
+      traceTauRaw += 0.036 * spec.greenhouseWeight * Math.log1p(p / 0.00018);
+    }
+    // 2. Pressure-broadened continuum & Collision-Induced Absorption (Venus CO2, Gas Giant H2-He)
+    continuumTauRaw += spec.greenhouseWeight * Math.pow(p, 1.04) * 0.72;
+
+    // Spectral Rayleigh/Mie tint weights
     const optWeight = Math.pow(p, 0.72);
     scatterR += spec.scatterColor[0] * optWeight;
     scatterG += spec.scatterColor[1] * optWeight;
@@ -690,7 +799,7 @@ export function solvePlanetAtmosphere(
     horizonG += spec.hazeColor[1] * optWeight;
     horizonB += spec.hazeColor[2] * optWeight;
 
-    cloudWeighted += Math.log1p(p * 6.0) * spec.cloudFactor;
+    cloudWeighted += Math.log1p(p * 6.5) * spec.cloudFactor;
     hazeWeighted += Math.log1p(p * 5.0) * spec.hazeFactor;
   }
 
@@ -702,121 +811,251 @@ export function solvePlanetAtmosphere(
   const skyScatterRgb: [number, number, number] =
     totalOptWeight > 1e-5
       ? [
-          Math.min(1, scatterR / Math.max(0.001, scatterR + scatterG + scatterB) * 1.95),
-          Math.min(1, scatterG / Math.max(0.001, scatterR + scatterG + scatterB) * 1.95),
-          Math.min(1, scatterB / Math.max(0.001, scatterR + scatterG + scatterB) * 1.95),
+          Math.min(1, (scatterR / Math.max(0.001, scatterR + scatterG + scatterB)) * 1.95),
+          Math.min(1, (scatterG / Math.max(0.001, scatterR + scatterG + scatterB)) * 1.95),
+          Math.min(1, (scatterB / Math.max(0.001, scatterR + scatterG + scatterB)) * 1.95),
         ]
       : [0.22, 0.52, 0.96];
 
   const skyHorizonRgb: [number, number, number] =
     totalOptWeight > 1e-5
       ? [
-          Math.min(1, horizonR / Math.max(0.001, horizonR + horizonG + horizonB) * 2.15),
-          Math.min(1, horizonG / Math.max(0.001, horizonR + horizonG + horizonB) * 2.15),
-          Math.min(1, horizonB / Math.max(0.001, horizonR + horizonG + horizonB) * 2.15),
+          Math.min(1, (horizonR / Math.max(0.001, horizonR + horizonG + horizonB)) * 2.15),
+          Math.min(1, (horizonG / Math.max(0.001, horizonR + horizonG + horizonB)) * 2.15),
+          Math.min(1, (horizonB / Math.max(0.001, horizonR + horizonG + horizonB)) * 2.15),
         ]
       : [0.85, 0.72, 0.58];
 
-  // Calibrate star flux around existing micro-AU scale (aEarth ~ 0.072 for G-type star)
-  const starTemp = Math.max(1200, Math.min(45000, hostStar?.temperature ?? 5780));
-  const starMass = Math.max(0.08, Math.min(200, hostStar?.mass ?? 1.0));
-  const aEarthRef =
-    0.072 * Math.max(0.45, Math.min(2.8, Math.pow(starTemp / 5780, 1.15) * Math.pow(starMass, 0.38)));
-  const a = Math.max(0.015, planet.semiMajorAxis);
+  // Host star bolometric luminosity & exact AU irradiance
+  const starMass = Math.max(0.05, Math.min(2000, hostStar?.mass ?? 1.0));
+  const stellarLuminositySun = computeStellarLuminositySun(hostStar);
+  const orbitalDistanceAu = Math.max(0.05, planet.semiMajorAxis / SCENE_UNITS_PER_AU);
+  const stellarFluxEarth = stellarLuminositySun / (orbitalDistanceAu * orbitalDistanceAu);
+  const insolationWm2 = 1361 * stellarFluxEarth;
+  const orbitalPeriodDays = 365.25 * Math.sqrt(Math.pow(orbitalDistanceAu, 3) / Math.max(0.05, starMass));
 
-  // Albedo blends clear surface + ice + cloud deck
-  const baseAlbedo =
+  const cloudDensityRaw = Math.min(
+    1,
+    cloudWeighted * 0.52 * Math.min(1, totalPressureBar * 3.5 + 0.015)
+  );
+  const hazeDensity = Math.min(
+    1,
+    hazeWeighted * 0.38 * Math.min(1, totalPressureBar * 4.0 + 0.01)
+  );
+
+  // Two-pass radiative equilibrium & ice-albedo / water-vapor positive feedback
+  const surfaceClearAlbedo =
     pType === 'ocean'
-      ? 0.24
+      ? 0.12
       : pType === 'ice_giant'
-      ? 0.42
+      ? 0.34
       : pType === 'gas_giant'
-      ? 0.38
+      ? 0.34
       : pType === 'desert'
-      ? 0.31
-      : 0.16;
+      ? 0.28
+      : 0.14;
 
-  const cloudDensityRaw = Math.min(1, cloudWeighted * 0.48 * Math.min(1, totalPressureBar * 3.5 + 0.02));
-  const hazeDensity = Math.min(1, hazeWeighted * 0.38 * Math.min(1, totalPressureBar * 4.0 + 0.01));
+  const pressureBroadening = 1 + 0.22 * Math.log10(1 + totalPressureBar);
+  const ciaBackground = 0.004 * Math.pow(nonCondensingPressure, 1.35);
+  const sulfurAlbedoLift = Math.min(0.32, sulfurCloudWeight * 0.32);
 
-  // Equilibrium temperature ~ 255 K * (1 - A)^0.25 * sqrt(aEarthRef / a)
-  const approxBondAlbedo = Math.min(0.76, baseAlbedo + cloudDensityRaw * 0.28);
-  const equilibriumTempK = Math.max(
-    32,
-    255 * Math.pow((1 - approxBondAlbedo) / 0.7, 0.25) * Math.sqrt(aEarthRef / a)
+  // Pass 1 baseline albedo & temperature estimate
+  const initCloudAlbedo =
+    cloudDensityRaw * (0.28 + sulfurAlbedoLift) + hazeDensity * 0.12;
+  const initAlbedo = Math.min(0.78, Math.max(0.05, surfaceClearAlbedo * (1 - cloudDensityRaw * 0.55) + initCloudAlbedo));
+  const internalFluxWm2 = pType === 'gas_giant' ? 7.5 : pType === 'ice_giant' ? 1.2 : 0;
+
+  const pass1EqK = Math.max(
+    18,
+    Math.pow((insolationWm2 * (1 - initAlbedo)) / (4 * STEFAN_BOLTZMANN), 0.25)
   );
 
-  // Pressure broadening amplifies IR trapping smoothly across 0.01..100+ bar
-  const pressureBroadening = 1 + 0.18 * Math.log10(1 + totalPressureBar);
-  const internalHeat = pType === 'gas_giant' ? 42 : pType === 'ice_giant' ? 18 : 0;
-  const greenhouseDeltaK = Math.min(
-    980,
-    greenhouseScore * 16.5 * pressureBroadening + internalHeat
-  );
-  const surfaceTempK = equilibriumTempK + greenhouseDeltaK;
+  const hasWaterReservoir =
+    pType === 'ocean' ||
+    (gases.H2O ?? 0) >= 0.003 ||
+    (pType !== 'gas_giant' && pType !== 'ice_giant' && totalPressureBar >= 0.05 && (gases.H2O ?? 0) > 0.001);
 
-  // Phase evaluation: glacier vs liquid ocean vs magma/lava
-  const freezingK = 266;
-  const boilingK = 373 + Math.min(240, 48 * Math.log1p(totalPressureBar));
-  const meltingCrustK = 880;
+  const phaseBoiling = computeWaterBoilingPointK(totalPressureBar);
+
+  // Moist Clausius-Clapeyron water-vapor feedback when oceans / humid H2O reservoir exist
+  const vaporFeedbackRaw =
+    hasWaterReservoir && phaseBoiling.isAboveTriplePoint && pType !== 'gas_giant' && pType !== 'ice_giant'
+      ? smoothstepJS(232, 295, pass1EqK) * (pType === 'ocean' ? 0.38 : 0.24)
+      : 0;
+
+  const tauEff = Math.min(
+    220,
+    (traceTauRaw + vaporFeedbackRaw) * pressureBroadening + continuumTauRaw * pressureBroadening + ciaBackground
+  );
+
+  // Ice coverage feedback refines Bond Albedo in pass 2
+  const approxSurfK =
+    Math.pow((insolationWm2 * (1 - initAlbedo) * (1 + 0.75 * tauEff)) / (4 * STEFAN_BOLTZMANN) + internalFluxWm2 / STEFAN_BOLTZMANN, 0.25);
 
   let iceCoverage = 0;
-  if (surfaceTempK < 292) {
-    iceCoverage = Math.max(0, Math.min(1, (292 - surfaceTempK) / 76));
+  if (approxSurfK < 292) {
+    iceCoverage = clamp01((292 - approxSurfK) / 72);
   }
   if (pType === 'ice_giant') {
-    iceCoverage = Math.max(iceCoverage, 0.35);
+    iceCoverage = Math.max(iceCoverage, 0.38);
   }
 
+  // Hot worlds boil away low clouds unless refractory clouds (H2SO4, SiO, TiO) remain
+  const liquidCloudRetain =
+    approxSurfK > 540
+      ? Math.max(0.16, 1 - (approxSurfK - 540) / 800) +
+        Math.min(0.85, (gases.H2SO4 ?? 0) * 1.5 + (gases.SiO ?? 0) + (gases.SiO2 ?? 0) + (gases.Fe ?? 0))
+      : 1.0;
+  const cloudDensity = clamp01(cloudDensityRaw * liquidCloudRetain);
+
+  const iceReflectLift =
+    pType === 'gas_giant' || pType === 'ice_giant' ? 0 : iceCoverage * 0.26 * (1 - cloudDensity * 0.65);
+  const bondAlbedo = Math.max(
+    0.05,
+    Math.min(
+      0.84,
+      surfaceClearAlbedo * (1 - iceCoverage * 0.65) * (1 - cloudDensity * 0.55) +
+        iceReflectLift +
+        cloudDensity * (0.28 + sulfurAlbedoLift) +
+        hazeDensity * 0.12
+    )
+  );
+
+  // Final pass 2 Stefan-Boltzmann + Eddington grey greenhouse equilibrium
+  const equilibriumTempK = Math.max(
+    18,
+    Math.pow((insolationWm2 * (1 - bondAlbedo)) / (4 * STEFAN_BOLTZMANN), 0.25)
+  );
+  const surfaceTempK = Math.max(
+    equilibriumTempK,
+    Math.pow(
+      (insolationWm2 * (1 - bondAlbedo) * (1 + 0.75 * tauEff)) / (4 * STEFAN_BOLTZMANN) +
+        internalFluxWm2 / STEFAN_BOLTZMANN,
+      0.25
+    )
+  );
+  const greenhouseDeltaK = Math.max(0, surfaceTempK - equilibriumTempK);
+
+  // Re-evaluate final ice & pressure-dependent liquid ocean coverage
+  iceCoverage = 0;
+  if (surfaceTempK < 292) {
+    iceCoverage = clamp01((292 - surfaceTempK) / 72);
+  }
+  if (pType === 'ice_giant') {
+    iceCoverage = Math.max(iceCoverage, 0.38);
+  }
+
+  const freezingK = Math.max(266, 273.15 - Math.min(6, totalPressureBar * 0.08));
   let oceanCoverage = 0;
-  const hasWaterSupport =
-    pType === 'ocean' ||
-    (gases.H2O ?? 0) >= 0.004 ||
-    (pType !== 'gas_giant' && totalPressureBar >= 0.05 && (gases.H2O ?? 0) > 0.001);
+  const effectiveBoilLimitK = phaseBoiling.isSupercriticalWater
+    ? 647.1
+    : phaseBoiling.boilingK ?? 0;
 
   if (
     pType !== 'gas_giant' &&
     pType !== 'ice_giant' &&
-    totalPressureBar >= 0.006 &&
-    hasWaterSupport &&
-    surfaceTempK >= freezingK - 18 &&
-    surfaceTempK <= boilingK
+    phaseBoiling.isAboveTriplePoint &&
+    hasWaterReservoir &&
+    surfaceTempK >= freezingK - 10 &&
+    surfaceTempK <= effectiveBoilLimitK
   ) {
-    const freezeFade = Math.max(0, Math.min(1, (surfaceTempK - (freezingK - 18)) / 26));
-    const boilFade = Math.max(0, Math.min(1, (boilingK - surfaceTempK) / 36));
-    const baseOcean = pType === 'ocean' ? 0.68 : Math.min(0.62, 0.16 + (gases.H2O ?? 0) * 1.6);
+    const freezeFade = smoothstepJS(freezingK - 10, freezingK + 12, surfaceTempK);
+    const boilFade = smoothstepJS(effectiveBoilLimitK, effectiveBoilLimitK - 28, surfaceTempK);
+    const baseOcean =
+      pType === 'ocean' ? 0.68 : Math.min(0.62, 0.16 + (gases.H2O ?? 0) * 1.8);
     oceanCoverage = baseOcean * freezeFade * boilFade;
   }
 
   let lavaIntensity = 0;
+  const meltingCrustK = 880;
   if (pType !== 'gas_giant' && pType !== 'ice_giant' && surfaceTempK > meltingCrustK) {
-    lavaIntensity = Math.max(0, Math.min(1, (surfaceTempK - meltingCrustK) / 520));
+    lavaIntensity = clamp01((surfaceTempK - meltingCrustK) / 520);
   }
 
-  // Boil off excess liquid clouds if ultra-hot unless sulfuric/silicate clouds present
-  const tempCloudMod =
-    surfaceTempK > 550
-      ? Math.max(0.18, 1 - (surfaceTempK - 550) / 800) + Math.min(0.6, (gases.SiO ?? 0) + (gases.H2SO4 ?? 0))
-      : 1.0;
-  const cloudDensity = Math.max(0, Math.min(1, cloudDensityRaw * tempCloudMod));
+  // Moisture, Vegetation & Biome Modeling
+  const isTerrestrial = pType === 'rocky' || pType === 'ocean' || pType === 'desert';
+  const moistureLevel = isTerrestrial
+    ? clamp01(
+        oceanCoverage * 1.15 +
+          Math.min(0.35, (gases.H2O ?? 0) * 14) * (phaseBoiling.isAboveTriplePoint ? 1 : 0.15)
+      )
+    : 0;
+
+  const tempBioScore =
+    smoothstepJS(264, 281, surfaceTempK) * smoothstepJS(344, 322, surfaceTempK);
+  const pressBioScore = smoothstepJS(0.08, 0.35, totalPressureBar) * smoothstepJS(45, 8, totalPressureBar);
+  const co2O2Support = Math.max(
+    0.15,
+    Math.min(1.0, ((gases.CO2 ?? 0) > 0.00005 ? 0.55 : 0.15) + ((gases.O2 ?? 0) > 0.01 ? 0.45 : 0.2))
+  );
+  const toxicPenalty =
+    1 - clamp01(((gases.H2SO4 ?? 0) * 4 + (gases.Cl2 ?? 0) * 5 + (gases.HF ?? 0) * 6) * 0.45);
+  const vegetationCoverage = isTerrestrial
+    ? clamp01(
+        tempBioScore *
+          pressBioScore *
+          smoothstepJS(0.06, 0.45, moistureLevel) *
+          co2O2Support *
+          toxicPenalty *
+          (1 - lavaIntensity) *
+          (1 - iceCoverage * 0.72) *
+          1.15
+      )
+    : 0;
+
+  // Earth-Similarity & Habitability Score (0..100)
+  let habitabilityScore = 0;
+  if (isTerrestrial) {
+    const tHab = Math.exp(-Math.pow((surfaceTempK - 288) / 28, 2));
+    const pHab =
+      totalPressureBar >= 0.05 && totalPressureBar <= 15
+        ? Math.exp(-Math.pow(Math.log10(Math.max(0.02, totalPressureBar)), 2) / 1.1)
+        : 0;
+    const waterHab = oceanCoverage > 0.05 ? 0.6 + 0.4 * smoothstepJS(0.05, 0.55, oceanCoverage) : 0.08;
+    const breathHab = clamp01(
+      0.35 + ((gases.O2 ?? 0) >= 0.08 && (gases.O2 ?? 0) <= 0.45 ? 0.45 : 0) + ((gases.N2 ?? 0) >= 0.2 ? 0.2 : 0)
+    );
+    habitabilityScore = Math.round(clamp01(tHab * pHab * waterHab * breathHab * toxicPenalty) * 100);
+  }
 
   let phaseLabel = '건조 암석 지대';
-  if (lavaIntensity > 0.25) {
+  let biomeLabel = '황무지 · 암석 크레이터';
+  if (lavaIntensity > 0.22) {
     phaseLabel = '지각 용융 · 용암 바다';
-  } else if (totalPressureBar < 0.003) {
+    biomeLabel = '용암 대양 · 규산염 열곡';
+  } else if (totalPressureBar < 0.002) {
     phaseLabel = surfaceTempK < 250 ? '진공 동결 세계' : '무대기 진공 세계';
+    biomeLabel = surfaceTempK < 250 ? '진공 빙하 크레이터' : '노출 암반 · 레골리스';
+  } else if (!phaseBoiling.isAboveTriplePoint && pType !== 'gas_giant' && pType !== 'ice_giant') {
+    phaseLabel = '삼중점 미만 (승화 영역)';
+    biomeLabel = surfaceTempK < 255 ? '극저압 드라이아이스 사막' : '초희박 대기 건조 지대';
   } else if (pType === 'gas_giant') {
-    phaseLabel = surfaceTempK > 800 ? '열목성 대류 대기' : '다층 암모니아 구름 대기';
+    phaseLabel = surfaceTempK > 750 ? '열목성 대류 대기' : '다층 암모니아 구름 대기';
+    biomeLabel = surfaceTempK > 750 ? '금속 증기 제트기류' : '암모니아·수증기 띠 구름';
   } else if (pType === 'ice_giant') {
     phaseLabel = '메탄 · 얼음 대류권';
+    biomeLabel = '메탄 상층운 · 초이온 맨틀';
+  } else if (phaseBoiling.isSupercriticalWater && surfaceTempK > 640 && (gases.H2O ?? 0) > 0.05) {
+    phaseLabel = '초임계 증기 대기';
+    biomeLabel = '고압 스팀 온실 환경';
+  } else if (vegetationCoverage >= 0.42 && oceanCoverage >= 0.16) {
+    phaseLabel = '생명권 · 액체 해양 안정';
+    biomeLabel = surfaceTempK > 296 ? '열대 우림 · 군도 해양' : '온대 활엽수림 · 대륙 하천';
+  } else if (vegetationCoverage >= 0.15) {
+    phaseLabel = oceanCoverage >= 0.22 ? '해양 · 아한대 식생' : '스텝 초원 · 오아시스';
+    biomeLabel = surfaceTempK < 279 ? '타이가 침엽수 · 툰드라' : '초원 · 사바나 유역';
   } else if (oceanCoverage >= 0.22) {
     phaseLabel = iceCoverage > 0.35 ? '해양 · 광역 빙하 공존' : '액체 해양 안정';
+    biomeLabel = iceCoverage > 0.35 ? '극지 빙붕 · 한랭 해양' : '나암 대륙 · 원시 해양';
   } else if (iceCoverage >= 0.65) {
     phaseLabel = '전구 빙하기';
-  } else if (surfaceTempK > 450) {
-    phaseLabel = totalPressureBar > 10 ? '초고압 폭주 온실' : '초고온 작열 대기';
+    biomeLabel = '전지구 빙상 · 동결 고원';
+  } else if (surfaceTempK > (effectiveBoilLimitK || 373)) {
+    phaseLabel = totalPressureBar > 10 ? '초고압 폭주 온실' : '물 비등점 초과 (증발)';
+    biomeLabel = '작열 사막 · 열수 분출구';
   } else if (oceanCoverage > 0.02) {
     phaseLabel = '얕은 분지 · 오아시스';
+    biomeLabel = '건조 분지 · 계절성 호수';
   }
 
   return {
@@ -832,5 +1071,19 @@ export function solvePlanetAtmosphere(
     skyScatterRgb,
     skyHorizonRgb,
     phaseLabel,
+    stellarLuminositySun,
+    orbitalDistanceAu,
+    stellarFluxEarth,
+    insolationWm2,
+    orbitalPeriodDays,
+    bondAlbedo,
+    waterBoilingTempK: phaseBoiling.boilingK,
+    isAboveTriplePoint: phaseBoiling.isAboveTriplePoint,
+    isSupercriticalWater: phaseBoiling.isSupercriticalWater,
+    vegetationCoverage,
+    moistureLevel,
+    habitabilityScore,
+    biomeLabel,
   };
 }
+

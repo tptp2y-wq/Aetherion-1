@@ -1,5 +1,5 @@
 import React from 'react';
-import { Compass, Globe, LogOut, Orbit } from 'lucide-react';
+import { Compass, Globe, LogOut, Orbit, Pause, Play, Sun } from 'lucide-react';
 import { solvePlanetAtmosphere } from '../simulation/planetAtmosphere';
 import { formatPlanetTimeSpeed } from '../simulation/universeConstants';
 import { PlanetOrbit, StarEntity, TelemetrySnapshot } from '../types/universe';
@@ -12,6 +12,12 @@ interface SurfaceSkyHudProps {
   onSwitchToSurface: () => void;
   onSwitchToOrbit: () => void;
   onExit: () => void;
+  onToggleOrbitalAutoTour: (enabled: boolean) => void;
+  onUpdateOrbitalIllumination: (
+    auto: boolean,
+    azimuthDeg?: number,
+    elevationDeg?: number
+  ) => void;
 }
 
 export const SurfaceSkyHud: React.FC<SurfaceSkyHudProps> = ({
@@ -22,6 +28,8 @@ export const SurfaceSkyHud: React.FC<SurfaceSkyHudProps> = ({
   onSwitchToSurface,
   onSwitchToOrbit,
   onExit,
+  onToggleOrbitalAutoTour,
+  onUpdateOrbitalIllumination,
 }) => {
   const mode = telemetry.planetViewMode;
   if (mode === 'none') return null;
@@ -32,12 +40,18 @@ export const SurfaceSkyHud: React.FC<SurfaceSkyHudProps> = ({
   const az = ((Math.round(telemetry.surfaceAzimuthDeg) % 360) + 360) % 360;
   const el = Math.round(telemetry.surfaceElevationDeg);
 
+  const boilSummary = atmo.isSupercriticalWater
+    ? '초임계 유체'
+    : !atmo.isAboveTriplePoint
+    ? '삼중점 미만'
+    : `비등점 ${Math.round(atmo.waterBoilingTempK ?? 373)} K`;
+
   return (
     <div
-      className={`pointer-events-auto fixed z-20 rounded-xl bg-[#0B0F19]/94 border border-slate-800/90 shadow-2xl ${
+      className={`pointer-events-auto fixed z-20 rounded-xl bg-[#0B0F19]/95 border border-slate-800/90 shadow-2xl ${
         isMobileActive
           ? 'inset-x-2.5 top-12 px-3 py-2'
-          : 'top-16 right-5 w-auto max-w-[440px] px-3.5 py-2.5'
+          : 'top-16 right-5 w-auto max-w-[490px] px-3.5 py-2.5'
       }`}
     >
       <div className="flex items-center justify-between gap-3">
@@ -51,7 +65,7 @@ export const SurfaceSkyHud: React.FC<SurfaceSkyHudProps> = ({
             <span className="truncate">{planet.name ?? '행성'}</span>
             <span className="text-slate-600">·</span>
             <span className="text-[11px] font-medium text-sky-300 shrink-0">
-              {isSurface ? '지표면 천구 관측' : '근접 궤도 선회'}
+              {isSurface ? '지표면 천구 관측' : '궤도 관측 모드'}
             </span>
           </div>
 
@@ -62,7 +76,22 @@ export const SurfaceSkyHud: React.FC<SurfaceSkyHudProps> = ({
             <span className="text-slate-600">·</span>
             <span>{atmo.totalPressureBar.toFixed(atmo.totalPressureBar < 0.1 ? 3 : 2)} bar</span>
             <span className="text-slate-600">·</span>
-            <span className="text-slate-400">{atmo.phaseLabel}</span>
+            <span className="text-sky-300">
+              {atmo.orbitalDistanceAu < 1
+                ? atmo.orbitalDistanceAu.toFixed(2)
+                : atmo.orbitalDistanceAu.toFixed(1)}{' '}
+              AU
+            </span>
+            <span className="text-slate-600">·</span>
+            <span className="text-slate-400">{boilSummary}</span>
+          </div>
+
+          <div className="mt-0.5 flex flex-wrap items-center gap-x-2 text-[10px] text-slate-400">
+            <span className="text-emerald-300/90 font-medium">{atmo.biomeLabel}</span>
+            <span className="text-slate-600">·</span>
+            <span className="font-mono-tabular">
+              식생 {Math.round(atmo.vegetationCoverage * 100)}% · 거주성 {atmo.habitabilityScore}
+            </span>
           </div>
         </div>
 
@@ -75,7 +104,7 @@ export const SurfaceSkyHud: React.FC<SurfaceSkyHudProps> = ({
             {isSurface ? (
               <>
                 <Orbit className="w-3.5 h-3.5 text-sky-400" />
-                <span>궤도로</span>
+                <span>궤도 관측</span>
               </>
             ) : (
               <>
@@ -97,14 +126,112 @@ export const SurfaceSkyHud: React.FC<SurfaceSkyHudProps> = ({
         </div>
       </div>
 
-      {isSurface && (
+      {isSurface ? (
         <div className="mt-1.5 pt-1.5 border-t border-slate-800/80 flex flex-wrap items-center justify-between gap-2 text-[10px] text-slate-400">
           <span className="font-mono-tabular text-slate-300">
-            방위 {az}° · 고도 {el >= 0 ? `+${el}` : el}° · 배속 {formatPlanetTimeSpeed(telemetry.planetTimeSpeedSecPerSec)}
+            방위 {az}° · 고도 {el >= 0 ? `+${el}` : el}° · 배속{' '}
+            {formatPlanetTimeSpeed(telemetry.planetTimeSpeedSecPerSec)}
           </span>
           <span className="text-slate-400">
             드래그 시야 회전 · 클릭 정보 · 더블클릭 천체로 이동 · Esc 이륙
           </span>
+        </div>
+      ) : (
+        <div className="mt-2 pt-2 border-t border-slate-800/80 space-y-2 text-[11px]">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => onToggleOrbitalAutoTour(!telemetry.orbitalAutoTour)}
+                className={`flex items-center gap-1 px-2 py-1 rounded border text-[10px] font-medium transition-colors cursor-pointer ${
+                  telemetry.orbitalAutoTour
+                    ? 'bg-sky-500/20 border-sky-500/45 text-sky-200'
+                    : 'bg-slate-900 border-slate-700 text-slate-300 hover:text-white'
+                }`}
+              >
+                {telemetry.orbitalAutoTour ? (
+                  <Pause className="w-3 h-3" />
+                ) : (
+                  <Play className="w-3 h-3" />
+                )}
+                <span>저궤도 선회 {telemetry.orbitalAutoTour ? 'ON' : 'OFF'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() =>
+                  onUpdateOrbitalIllumination(
+                    !telemetry.orbitalIlluminationAuto,
+                    telemetry.orbitalIlluminationAzimuthDeg,
+                    telemetry.orbitalIlluminationElevationDeg
+                  )
+                }
+                className={`flex items-center gap-1 px-2 py-1 rounded border text-[10px] font-medium transition-colors cursor-pointer ${
+                  !telemetry.orbitalIlluminationAuto
+                    ? 'bg-amber-500/20 border-amber-500/45 text-amber-200'
+                    : 'bg-slate-900 border-slate-700 text-slate-300 hover:text-white'
+                }`}
+              >
+                <Sun className="w-3 h-3" />
+                <span>
+                  조명 각도: {telemetry.orbitalIlluminationAuto ? '실제 항성 방향' : '수동 위상'}
+                </span>
+              </button>
+            </div>
+
+            <span className="text-[10px] text-slate-500">드래그 회전 · 휠 확대 · Esc 복귀</span>
+          </div>
+
+          {!telemetry.orbitalIlluminationAuto && (
+            <div className="grid grid-cols-2 gap-3 pt-0.5">
+              <div>
+                <div className="flex justify-between text-[10px] text-slate-400 mb-0.5">
+                  <span>조명 방위각</span>
+                  <span className="font-mono-tabular text-amber-300">
+                    {Math.round(telemetry.orbitalIlluminationAzimuthDeg)}°
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={-180}
+                  max={180}
+                  step={1}
+                  value={telemetry.orbitalIlluminationAzimuthDeg}
+                  onChange={(e) =>
+                    onUpdateOrbitalIllumination(
+                      false,
+                      parseFloat(e.target.value),
+                      telemetry.orbitalIlluminationElevationDeg
+                    )
+                  }
+                  className="cosmos-slider amber w-full"
+                />
+              </div>
+              <div>
+                <div className="flex justify-between text-[10px] text-slate-400 mb-0.5">
+                  <span>조명 고도</span>
+                  <span className="font-mono-tabular text-amber-300">
+                    {Math.round(telemetry.orbitalIlluminationElevationDeg)}°
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={-65}
+                  max={65}
+                  step={1}
+                  value={telemetry.orbitalIlluminationElevationDeg}
+                  onChange={(e) =>
+                    onUpdateOrbitalIllumination(
+                      false,
+                      telemetry.orbitalIlluminationAzimuthDeg,
+                      parseFloat(e.target.value)
+                    )
+                  }
+                  className="cosmos-slider amber w-full"
+                />
+              </div>
+            </div>
+          )}
         </div>
       )}
     </div>

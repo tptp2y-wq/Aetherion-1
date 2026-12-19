@@ -340,6 +340,7 @@ export class UniverseSceneController {
   private surfaceDragActive = false;
   private surfaceDragLast = { x: 0, y: 0 };
   private surfaceFov = 56;
+  private isOrbitDragging = false;
 
   // Tool, Pick Filter, Visualization & Pen Configuration
   public activeTool: InteractionTool = 'orbit';
@@ -456,11 +457,15 @@ export class UniverseSceneController {
     this.controls.minDistance = MIN_CAMERA_DISTANCE;
     this.controls.maxDistance = MAX_CAMERA_DISTANCE;
     this.controls.addEventListener('start', () => {
+      this.isOrbitDragging = true;
       this.flyDistanceTarget = null;
       this.flyTargetPos = null;
       if (this.lastPointerButton === 2) {
         this.followSelectedId = null;
       }
+    });
+    this.controls.addEventListener('end', () => {
+      this.isOrbitDragging = false;
     });
 
     const hemi = new THREE.HemisphereLight(0x60a5fa, 0x0f172a, 0.78);
@@ -838,7 +843,7 @@ export class UniverseSceneController {
   }
 
   private buildHeroPlanetRig(): void {
-    this.heroSphereGeo = new THREE.SphereGeometry(1, 96, 64);
+    this.heroSphereGeo = new THREE.SphereGeometry(1, 128, 96);
     this.heroCloudGeo = new THREE.SphereGeometry(1, 64, 48);
     this.heroRingGeo = new THREE.RingGeometry(1.38, 2.42, 72);
 
@@ -1115,7 +1120,7 @@ export class UniverseSceneController {
     const camDist = this.camera.position.distanceTo(this.controls.target);
 
     // 1. Extreme Close-Range 3D Planet Raycast + Sky Sibling Planet Projection
-    if ((camDist < PLANET_VISIBILITY_MAX_DIST || inSurface) && this.pickFilter !== 'galaxy') {
+    if (this.pickFilter !== 'galaxy' && (this.detailBundles.size > 0 || inSurface)) {
       this.planetPickScratch.length = 0;
       for (const bundle of this.detailBundles.values()) {
         if (!bundle.planetsGroup.visible) continue;
@@ -1495,6 +1500,26 @@ export class UniverseSceneController {
     return this.getTrackedPlanet();
   }
 
+  public setOrbitalAutoTour(enabled: boolean): void {
+    this.engine.orbitalAutoTour = enabled;
+    this.emitTelemetryNow();
+  }
+
+  public setOrbitalIllumination(
+    auto: boolean,
+    azimuthDeg?: number,
+    elevationDeg?: number
+  ): void {
+    this.engine.orbitalIlluminationAuto = auto;
+    if (azimuthDeg !== undefined && Number.isFinite(azimuthDeg)) {
+      this.engine.orbitalIlluminationAzimuthDeg = Math.max(-180, Math.min(180, azimuthDeg));
+    }
+    if (elevationDeg !== undefined && Number.isFinite(elevationDeg)) {
+      this.engine.orbitalIlluminationElevationDeg = Math.max(-65, Math.min(65, elevationDeg));
+    }
+    this.emitTelemetryNow();
+  }
+
   public enterPlanetOrbit(starId: string, planetId: string): void {
     const star = this.engine.stars.find((s) => s.id === starId);
     const planet = star?.planets.find((p) => p.id === planetId);
@@ -1507,6 +1532,7 @@ export class UniverseSceneController {
     this.trackedPlanetStarId = starId;
     this.trackedPlanetId = planetId;
     this.engine.planetViewMode = 'planet_orbit';
+    this.engine.orbitalAutoTour = true;
     this.surfaceDragActive = false;
 
     this.computePlanetWorldPos(star, planet, _planetPos);
@@ -1529,10 +1555,10 @@ export class UniverseSceneController {
       this.controls.target.copy(_planetPos);
       this.camera.position.copy(_planetPos).addScaledVector(_surfNormal, planet.radius * (approachScale + 0.55));
       this.flyTargetPos = null;
-      this.flyDistanceTarget = planet.radius * (approachScale + 0.35);
+      this.flyDistanceTarget = planet.radius * Math.max(1.38, approachScale + 0.45);
     } else {
       this.flyTargetPos = _planetPos.clone();
-      this.flyDistanceTarget = planet.radius * Math.max(1.22, approachScale + 0.38);
+      this.flyDistanceTarget = planet.radius * Math.max(1.38, approachScale + 0.45);
     }
 
     this.renderer.domElement.style.cursor = this.activeTool === 'paint' ? 'crosshair' : 'grab';
@@ -1550,6 +1576,7 @@ export class UniverseSceneController {
     this.trackedPlanetStarId = starId;
     this.trackedPlanetId = planetId;
     this.engine.planetViewMode = 'planet_surface';
+    this.engine.orbitalAutoTour = false;
 
     // Land near golden sunlit twilight-day belt (~24 deg above horizon) so atmosphere, sun, planets & deep sky glow together
     this.computePlanetWorldPos(star, planet, _planetPos);
@@ -1589,6 +1616,7 @@ export class UniverseSceneController {
     const prevStarId = this.trackedPlanetStarId;
 
     this.engine.planetViewMode = 'none';
+    this.engine.orbitalAutoTour = false;
     this.trackedPlanetStarId = null;
     this.trackedPlanetId = null;
     this.hasLastTrackedPlanetPos = false;
@@ -1651,7 +1679,11 @@ export class UniverseSceneController {
     if (zoomDistanceOverride !== undefined) {
       this.flyDistanceTarget = zoomDistanceOverride;
     } else if (info.kind === 'star') {
-      this.flyDistanceTarget = info.planets && info.planets.length > 0 ? 0.32 : 0.65;
+      const maxOrbit = (info.planets ?? []).reduce((m, p) => Math.max(m, p.semiMajorAxis), 0);
+      this.flyDistanceTarget =
+        info.planets && info.planets.length > 0
+          ? Math.min(9.5, Math.max(0.32, maxOrbit * 2.25))
+          : 0.65;
     } else {
       this.flyDistanceTarget = Math.max(24, (info.radius ?? 24) * 2.1);
     }
@@ -1797,6 +1829,16 @@ export class UniverseSceneController {
               if (Math.abs(nextDist - desiredDist) / Math.max(0.0005, desiredDist) < 0.015) {
                 this.flyDistanceTarget = null;
               }
+            } else if (
+              this.engine.orbitalAutoTour &&
+              !this.isOrbitDragging &&
+              !this.flyTargetPos
+            ) {
+              _vec3A
+                .copy(this.camera.position)
+                .sub(this.controls.target)
+                .applyAxisAngle(_upAxis, delta * 0.16);
+              this.camera.position.copy(this.controls.target).add(_vec3A);
             }
             this.controls.update();
           }
@@ -3114,7 +3156,16 @@ export class UniverseSceneController {
     const spin = planet.axialSpinAngle ?? 0;
 
     this.computePlanetWorldPos(star, planet, _planetPos);
-    _sunDir.set(star.x, star.y, star.z).sub(_planetPos).normalize();
+    if (!inSurface && !this.engine.orbitalIlluminationAuto) {
+      const az = THREE.MathUtils.degToRad(this.engine.orbitalIlluminationAzimuthDeg);
+      const el = THREE.MathUtils.degToRad(this.engine.orbitalIlluminationElevationDeg);
+      const cosEl = Math.cos(el);
+      _sunDir.set(cosEl * Math.cos(az), Math.sin(el), cosEl * Math.sin(az)).normalize();
+    } else {
+      _sunDir.set(star.x, star.y, star.z).sub(_planetPos).normalize();
+    }
+
+    const cloudRotY = spin * 1.08 + elapsedSec * 0.008;
 
     this.heroPlanetGroup.visible = true;
     this.heroPlanetGroup.position.copy(_planetPos);
@@ -3143,10 +3194,15 @@ export class UniverseSceneController {
     tUni.uOceanCoverage.value = atmo.oceanCoverage;
     tUni.uLavaIntensity.value = atmo.lavaIntensity;
     tUni.uHazeDensity.value = atmo.hazeDensity;
+    tUni.uVegetationCoverage.value = atmo.vegetationCoverage;
+    tUni.uMoistureLevel.value = atmo.moistureLevel;
+    tUni.uCloudDensity.value = atmo.cloudDensity;
+    tUni.uCloudRotY.value = cloudRotY;
+    tUni.uCloudShadowEnabled.value = inSurface ? 0.65 : 1.0;
 
     this.heroCloudMesh.visible = atmo.cloudDensity > 0.015 && atmo.totalPressureBar > 0.002;
     this.heroCloudMesh.scale.setScalar(planet.radius * (inSurface ? 1.032 : 1.012));
-    this.heroCloudMesh.rotation.y = spin * 1.08 + elapsedSec * 0.008;
+    this.heroCloudMesh.rotation.y = cloudRotY;
     const cUni = this.heroCloudMat.uniforms;
     cUni.uTime.value = elapsedSec;
     cUni.uSeed.value = seedVal;
@@ -3235,6 +3291,8 @@ export class UniverseSceneController {
         const dSq = dx * dx + dy * dy + dz * dz;
         const isInspected = s.id === this.engine.inspectedId;
         const isTrackedHost = s.id === this.trackedPlanetStarId;
+        const maxOrbitAxis = s.planets.reduce((m, p) => Math.max(m, p.semiMajorAxis), 0);
+        const inspectedMaxCam = Math.max(24, maxOrbitAxis * 4.5);
         const inRange =
           isTrackedHost ||
           (s.stage === 'supernova'
@@ -3242,7 +3300,7 @@ export class UniverseSceneController {
             : s.isGalaxyCore
             ? camDist < 32 && dSq < detailRadiusSq * 2.5
             : isInspected
-            ? camDist < 24
+            ? camDist < inspectedMaxCam
             : camDist < 14 && dSq < detailRadiusSq);
 
         if (inRange) {
@@ -3373,11 +3431,13 @@ export class UniverseSceneController {
           bundle.supernovaMesh.visible = false;
         }
 
-        const showPlanets = isTrackedHost || camDist < PLANET_VISIBILITY_MAX_DIST;
+        const maxOrbitAxis = s.planets.reduce((m, p) => Math.max(m, p.semiMajorAxis), 0);
+        const starPlanetVisMax = Math.max(PLANET_VISIBILITY_MAX_DIST, maxOrbitAxis * 2.5);
+        const showPlanets = isTrackedHost || camDist < starPlanetVisMax;
         const planetFade = isTrackedHost
           ? 1.0
           : showPlanets
-          ? Math.min(1, (PLANET_VISIBILITY_MAX_DIST - camDist) / 0.65)
+          ? Math.min(1, (starPlanetVisMax - camDist) / Math.max(0.65, starPlanetVisMax * 0.2))
           : 0;
         bundle.planetsGroup.visible = showPlanets;
         for (let pIdx = 0; pIdx < s.planets.length; pIdx += 1) {

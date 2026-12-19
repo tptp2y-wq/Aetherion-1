@@ -30,14 +30,20 @@ import {
   inferScaleFromDistance,
   KEYFRAME_REAL_INTERVAL_SEC,
   MAX_ACTIVE_NBODY_STARS,
+  MAX_PLANET_ANGULAR_SPEED,
+  MAX_PLANET_RADIUS,
   MAX_PLANET_SEMI_MAJOR,
   MAX_PLANET_TIME_SPEED,
+  MAX_ROTATION_PERIOD_HOURS,
   MAX_TIMELINE_KEYFRAMES,
   MAX_TOTAL_STARS,
   MAX_TRAIL_POINTS,
   MAX_TIME_SPEED,
+  MIN_PLANET_ANGULAR_SPEED,
+  MIN_PLANET_RADIUS,
   MIN_PLANET_SEMI_MAJOR,
   MIN_PLANET_TIME_SPEED,
+  MIN_ROTATION_PERIOD_HOURS,
   MIN_TIME_SPEED,
   MYR_PER_PHYSICS_UNIT,
   OPEN_CLUSTER_NAMES,
@@ -52,6 +58,8 @@ import {
   temperatureToSpectralClass,
 } from './universeConstants';
 import {
+  computeKeplerAngularSpeed,
+  computeStellarLuminositySun,
   getDefaultAtmosphereForPlanet,
   getDefaultRotationPeriodHours,
 } from './planetAtmosphere';
@@ -292,6 +300,10 @@ export class UniverseEngine {
   public surfaceAltitudeKm = 0;
   public surfaceAzimuthDeg = 0;
   public surfaceElevationDeg = 42;
+  public orbitalAutoTour = false;
+  public orbitalIlluminationAuto = true;
+  public orbitalIlluminationAzimuthDeg = 35;
+  public orbitalIlluminationElevationDeg = 18;
   public isMobileActive = false;
   public cameraDistance = 105;
   public cameraTarget: [number, number, number] = [0, 0, 0];
@@ -348,6 +360,10 @@ export class UniverseEngine {
     this.surfaceAltitudeKm = 0;
     this.surfaceAzimuthDeg = 0;
     this.surfaceElevationDeg = 42;
+    this.orbitalAutoTour = false;
+    this.orbitalIlluminationAuto = true;
+    this.orbitalIlluminationAzimuthDeg = 35;
+    this.orbitalIlluminationElevationDeg = 18;
     this.planetDirtyStarIds.clear();
     this.cosmology.scaleFactor = 1.0;
     this.cosmology.redshift = 0.0;
@@ -942,13 +958,23 @@ export class UniverseEngine {
         if (s.planets.length === 0) continue;
         for (let pIdx = 0; pIdx < s.planets.length; pIdx += 1) {
           const p = s.planets[pIdx];
-          const rotHours = Math.max(
-            1,
-            p.axialRotationPeriodHours ?? getDefaultRotationPeriodHours(p.planetType)
-          );
-          const spinDelta = (dtRealSec / (rotHours * 3600)) * Math.PI * 2;
-          p.axialSpinAngle = (((p.axialSpinAngle ?? 0) + spinDelta) % (Math.PI * 2) + Math.PI * 2) % (Math.PI * 2);
           p.angle += p.angularSpeed * 6.0 * dtYears;
+          if (p.tidallyLocked) {
+            p.axialSpinAngle = (((-p.angle) % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2);
+          } else {
+            const rawRot = p.axialRotationPeriodHours ?? getDefaultRotationPeriodHours(p.planetType);
+            const sign = rawRot < 0 ? -1 : 1;
+            const rotHours =
+              sign *
+              Math.max(
+                MIN_ROTATION_PERIOD_HOURS,
+                Math.min(MAX_ROTATION_PERIOD_HOURS, Math.abs(rawRot))
+              );
+            const spinDelta = (dtRealSec / (rotHours * 3600)) * Math.PI * 2;
+            p.axialSpinAngle =
+              (((p.axialSpinAngle ?? 0) + spinDelta) % (Math.PI * 2) + Math.PI * 2) %
+              (Math.PI * 2);
+          }
         }
       }
 
@@ -1709,10 +1735,26 @@ export class UniverseEngine {
     for (let i = 0; i < this.stars.length; i += 1) {
       const s = this.stars[i];
       if (s.planets.length > 0 && visualPlanetDt > 0) {
-        for (let p = 0; p < s.planets.length; p += 1) {
-          s.planets[p].angle += s.planets[p].angularSpeed * visualPlanetDt;
-          s.planets[p].axialSpinAngle =
-            ((s.planets[p].axialSpinAngle ?? 0) + visualPlanetDt * 2.2) % (Math.PI * 2);
+        for (let pIdx = 0; pIdx < s.planets.length; pIdx += 1) {
+          const planet = s.planets[pIdx];
+          planet.angle += planet.angularSpeed * visualPlanetDt;
+          if (planet.tidallyLocked) {
+            planet.axialSpinAngle =
+              (((-planet.angle) % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2);
+          } else {
+            const rawRot =
+              planet.axialRotationPeriodHours ?? getDefaultRotationPeriodHours(planet.planetType);
+            const sign = rawRot < 0 ? -1 : 1;
+            const absRot = Math.max(
+              MIN_ROTATION_PERIOD_HOURS,
+              Math.min(MAX_ROTATION_PERIOD_HOURS, Math.abs(rawRot))
+            );
+            const rateScale = 24 / (sign * absRot);
+            planet.axialSpinAngle =
+              (((planet.axialSpinAngle ?? 0) + visualPlanetDt * rateScale * 2.2) % (Math.PI * 2) +
+                Math.PI * 2) %
+              (Math.PI * 2);
+          }
         }
       }
 
@@ -2415,7 +2457,13 @@ export class UniverseEngine {
     if (opts.withPlanets && opts.spectralClass !== 'BH' && opts.spectralClass !== 'NS') {
       const pCount = 3 + Math.floor(Math.random() * 3);
       const roman = ['b', 'c', 'd', 'e', 'f'];
-      let cursorAxis = Math.max(starRadius * 2.15, 0.032);
+      const hostMass = opts.massOverride ?? preset.mass;
+      const lumSun = computeStellarLuminositySun({
+        temperature: preset.temperature,
+        mass: hostMass,
+      });
+      const lumScale = Math.max(0.35, Math.min(3.2, Math.sqrt(lumSun)));
+      let cursorAxis = Math.max(starRadius * 2.15, 0.036 * lumScale);
       for (let i = 0; i < pCount; i += 1) {
         const pType: PlanetType =
           i === 0
@@ -2428,15 +2476,17 @@ export class UniverseEngine {
             ? 'ice_giant'
             : 'desert';
         const pSpec = PLANET_TYPE_PRESETS[pType];
-        const dist = Number(cursorAxis.toFixed(3));
-        cursorAxis += 0.02 + Math.random() * 0.018;
+        const dist = Number(
+          Math.max(MIN_PLANET_SEMI_MAJOR, Math.min(MAX_PLANET_SEMI_MAJOR, cursorAxis)).toFixed(4)
+        );
+        cursorAxis += (0.032 + Math.random() * 0.028) * lumScale;
         planets.push({
           id: nextId('pl'),
           name: `${autoName} ${roman[i] ?? i + 1}`,
           planetType: pType,
           semiMajorAxis: dist,
           angle: Math.random() * Math.PI * 2,
-          angularSpeed: Number((0.045 / Math.pow(Math.max(0.03, dist), 1.2)).toFixed(2)),
+          angularSpeed: computeKeplerAngularSpeed(hostMass, dist),
           radius: pSpec.defaultRadius * (0.85 + Math.random() * 0.3),
           color: pSpec.swatches[i % pSpec.swatches.length] ?? pSpec.defaultColor,
           hasRing: pSpec.defaultRing && i >= 2,
@@ -2445,6 +2495,7 @@ export class UniverseEngine {
           approachDistanceScale: DEFAULT_APPROACH_DISTANCE_SCALE,
           axialSpinAngle: Math.random() * Math.PI * 2,
           axialRotationPeriodHours: getDefaultRotationPeriodHours(pType),
+          tidallyLocked: false,
         });
       }
     }
@@ -3381,20 +3432,24 @@ export class UniverseEngine {
 
     const spec = PLANET_TYPE_PRESETS[planetType] ?? PLANET_TYPE_PRESETS.rocky;
     const letters = 'bcdefghijklmnopqrstuvwxyz';
-    const minAnchor = Math.max(s.radius * 2.15, 0.03);
-    const maxAxis = s.planets.reduce((m, p) => Math.max(m, p.semiMajorAxis), minAnchor - 0.02);
-    const semiMajorAxis =
+    const minAnchor = Math.max(s.radius * 2.15, 0.032);
+    const maxAxis = s.planets.reduce((m, p) => Math.max(m, p.semiMajorAxis), minAnchor - 0.025);
+    const rawAxis =
       custom?.semiMajorAxis ??
-      Number(Math.min(MAX_PLANET_SEMI_MAJOR, maxAxis + 0.024).toFixed(3));
+      Number(Math.min(MAX_PLANET_SEMI_MAJOR, maxAxis + 0.035).toFixed(4));
+    const clampedAxis = Math.max(MIN_PLANET_SEMI_MAJOR, Math.min(MAX_PLANET_SEMI_MAJOR, rawAxis));
+    const clampedRadius = Math.max(
+      MIN_PLANET_RADIUS,
+      Math.min(MAX_PLANET_RADIUS, custom?.radius ?? spec.defaultRadius)
+    );
     const planet: PlanetOrbit = {
       id: nextId('pl'),
       name: custom?.name ?? `${s.name} ${letters[s.planets.length % letters.length]}`,
       planetType,
-      semiMajorAxis: Math.max(MIN_PLANET_SEMI_MAJOR, Math.min(MAX_PLANET_SEMI_MAJOR, semiMajorAxis)),
+      semiMajorAxis: clampedAxis,
       angle: custom?.angle ?? Math.random() * Math.PI * 2,
-      angularSpeed:
-        custom?.angularSpeed ?? Number((0.045 / Math.pow(Math.max(0.03, semiMajorAxis), 1.2)).toFixed(2)),
-      radius: custom?.radius ?? spec.defaultRadius,
+      angularSpeed: custom?.angularSpeed ?? computeKeplerAngularSpeed(s.mass, clampedAxis),
+      radius: clampedRadius,
       color: custom?.color ?? spec.defaultColor,
       hasRing: custom?.hasRing ?? spec.defaultRing,
       inclination: custom?.inclination ?? (Math.random() - 0.5) * 0.12,
@@ -3405,6 +3460,7 @@ export class UniverseEngine {
       axialSpinAngle: custom?.axialSpinAngle ?? Math.random() * Math.PI * 2,
       axialRotationPeriodHours:
         custom?.axialRotationPeriodHours ?? getDefaultRotationPeriodHours(planetType),
+      tidallyLocked: custom?.tidallyLocked ?? false,
     };
 
     s.planets.push(planet);
@@ -3449,10 +3505,13 @@ export class UniverseEngine {
       geometryDirty = true;
     }
     if (patch.angularSpeed !== undefined && Number.isFinite(patch.angularSpeed)) {
-      p.angularSpeed = Math.max(-6.0, Math.min(6.0, patch.angularSpeed));
+      p.angularSpeed = Math.max(
+        MIN_PLANET_ANGULAR_SPEED,
+        Math.min(MAX_PLANET_ANGULAR_SPEED, patch.angularSpeed)
+      );
     }
     if (patch.radius !== undefined && Number.isFinite(patch.radius)) {
-      p.radius = Math.max(0.001, Math.min(0.015, patch.radius));
+      p.radius = Math.max(MIN_PLANET_RADIUS, Math.min(MAX_PLANET_RADIUS, patch.radius));
     }
     if (patch.color !== undefined) {
       if (p.color !== patch.color) geometryDirty = true;
@@ -3476,13 +3535,25 @@ export class UniverseEngine {
       p.atmosphereGases = cleaned;
     }
     if (patch.approachDistanceScale !== undefined && Number.isFinite(patch.approachDistanceScale)) {
-      p.approachDistanceScale = Math.max(1.01, Math.min(1.65, patch.approachDistanceScale));
+      p.approachDistanceScale = Math.max(1.008, Math.min(2.5, patch.approachDistanceScale));
     }
     if (
       patch.axialRotationPeriodHours !== undefined &&
       Number.isFinite(patch.axialRotationPeriodHours)
     ) {
-      p.axialRotationPeriodHours = Math.max(1, Math.min(5000, patch.axialRotationPeriodHours));
+      const sign = patch.axialRotationPeriodHours < 0 ? -1 : 1;
+      p.axialRotationPeriodHours =
+        sign *
+        Math.max(
+          MIN_ROTATION_PERIOD_HOURS,
+          Math.min(MAX_ROTATION_PERIOD_HOURS, Math.abs(patch.axialRotationPeriodHours))
+        );
+    }
+    if (patch.tidallyLocked !== undefined) {
+      p.tidallyLocked = patch.tidallyLocked;
+      if (p.tidallyLocked) {
+        p.axialSpinAngle = (((-p.angle) % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2);
+      }
     }
     if (patch.axialSpinAngle !== undefined && Number.isFinite(patch.axialSpinAngle)) {
       p.axialSpinAngle = patch.axialSpinAngle;
@@ -3622,6 +3693,10 @@ export class UniverseEngine {
       surfaceAltitudeKm: this.surfaceAltitudeKm,
       surfaceAzimuthDeg: this.surfaceAzimuthDeg,
       surfaceElevationDeg: this.surfaceElevationDeg,
+      orbitalAutoTour: this.orbitalAutoTour,
+      orbitalIlluminationAuto: this.orbitalIlluminationAuto,
+      orbitalIlluminationAzimuthDeg: this.orbitalIlluminationAzimuthDeg,
+      orbitalIlluminationElevationDeg: this.orbitalIlluminationElevationDeg,
       isMobileActive: this.isMobileActive,
       timeline: {
         currentTime: this.currentTime,
@@ -3746,13 +3821,17 @@ export class UniverseEngine {
         ...p,
         semiMajorAxis:
           p.semiMajorAxis > MAX_PLANET_SEMI_MAJOR
-            ? Number(Math.max(MIN_PLANET_SEMI_MAJOR, p.semiMajorAxis * 0.14).toFixed(3))
+            ? Number(Math.max(MIN_PLANET_SEMI_MAJOR, p.semiMajorAxis * 0.14).toFixed(4))
             : p.semiMajorAxis,
-        radius: p.radius > 0.015 ? Number(Math.max(0.0018, p.radius * 0.12).toFixed(4)) : p.radius,
+        radius:
+          p.radius > MAX_PLANET_RADIUS
+            ? Number(Math.max(MIN_PLANET_RADIUS, p.radius * 0.12).toFixed(4))
+            : p.radius,
         atmosphereGases: p.atmosphereGases ?? getDefaultAtmosphereForPlanet(pType),
         approachDistanceScale: p.approachDistanceScale ?? DEFAULT_APPROACH_DISTANCE_SCALE,
         axialSpinAngle: p.axialSpinAngle ?? 0,
         axialRotationPeriodHours: p.axialRotationPeriodHours ?? getDefaultRotationPeriodHours(pType),
+        tidallyLocked: p.tidallyLocked ?? false,
       };
     };
 

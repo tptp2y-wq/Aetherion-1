@@ -94,6 +94,19 @@ export interface PlanetAtmosphereTelemetry {
   skyScatterRgb: [number, number, number];
   skyHorizonRgb: [number, number, number];
   phaseLabel: string;
+  stellarLuminositySun: number;
+  orbitalDistanceAu: number;
+  stellarFluxEarth: number;
+  insolationWm2: number;
+  orbitalPeriodDays: number;
+  bondAlbedo: number;
+  waterBoilingTempK: number | null;
+  isAboveTriplePoint: boolean;
+  isSupercriticalWater: boolean;
+  vegetationCoverage: number;
+  moistureLevel: number;
+  habitabilityScore: number;
+  biomeLabel: string;
 }
 
 export interface PlanetOrbit {
@@ -111,6 +124,7 @@ export interface PlanetOrbit {
   approachDistanceScale?: number;
   axialSpinAngle?: number;
   axialRotationPeriodHours?: number;
+  tidallyLocked?: boolean;
 }
 
 export interface StarEntity {
@@ -309,6 +323,10 @@ export interface TelemetrySnapshot {
   surfaceAltitudeKm: number;
   surfaceAzimuthDeg: number;
   surfaceElevationDeg: number;
+  orbitalAutoTour: boolean;
+  orbitalIlluminationAuto: boolean;
+  orbitalIlluminationAzimuthDeg: number;
+  orbitalIlluminationElevationDeg: number;
   isMobileActive: boolean;
   timeline: TimelineState;
   inspected: InspectedObject | null;

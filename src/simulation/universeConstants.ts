@@ -27,11 +27,20 @@ export const MIN_TIME_SPEED = 0.0001;
 export const MAX_TIME_SPEED = 10000;
 
 // Micro-scale 1/50 stellar & planetary ratios while keeping galaxy scale (16..58 units) intact
-export const MIN_CAMERA_DISTANCE = 0.0001;
+// 1.00 real AU maps cleanly to 0.072 scene units (Mercury ~0.028, Earth 0.072, Mars 0.110, Jupiter 0.374, Neptune 2.16, Kuiper ~3.60)
+export const MIN_CAMERA_DISTANCE = 0.00005;
 export const MAX_CAMERA_DISTANCE = 5400;
-export const PLANET_VISIBILITY_MAX_DIST = 1.65;
-export const MIN_PLANET_SEMI_MAJOR = 0.025;
-export const MAX_PLANET_SEMI_MAJOR = 0.32;
+export const SCENE_UNITS_PER_AU = 0.072;
+export const EARTH_RADIUS_SCENE_UNITS = 0.0024;
+export const PLANET_VISIBILITY_MAX_DIST = 4.5;
+export const MIN_PLANET_SEMI_MAJOR = 0.014; // ~0.194 AU
+export const MAX_PLANET_SEMI_MAJOR = 3.6; // 50.0 AU
+export const MIN_PLANET_RADIUS = 0.0003; // ~0.125 R⊕
+export const MAX_PLANET_RADIUS = 0.045; // ~18.75 R⊕
+export const MIN_ROTATION_PERIOD_HOURS = 1.5;
+export const MAX_ROTATION_PERIOD_HOURS = 100_000;
+export const MIN_PLANET_ANGULAR_SPEED = -32.0;
+export const MAX_PLANET_ANGULAR_SPEED = 32.0;
 export const DEFAULT_APPROACH_DISTANCE_SCALE = 1.04;
 export const MIN_PLANET_TIME_SPEED = 1; // 1 sec / sec (real-time)
 export const MAX_PLANET_TIME_SPEED = 157_680_000; // 5 yr / sec

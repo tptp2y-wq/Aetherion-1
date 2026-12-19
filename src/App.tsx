@@ -83,6 +83,10 @@ export default function App() {
     surfaceAltitudeKm: 0,
     surfaceAzimuthDeg: 0,
     surfaceElevationDeg: 42,
+    orbitalAutoTour: false,
+    orbitalIlluminationAuto: true,
+    orbitalIlluminationAzimuthDeg: 35,
+    orbitalIlluminationElevationDeg: 18,
     timeline: {
       currentTime: 0,
       maxTime: 0.00001,
@@ -438,6 +442,17 @@ export default function App() {
     controllerRef.current?.exitPlanetView(true);
   }, []);
 
+  const handleToggleOrbitalAutoTour = useCallback((enabled: boolean) => {
+    controllerRef.current?.setOrbitalAutoTour(enabled);
+  }, []);
+
+  const handleUpdateOrbitalIllumination = useCallback(
+    (auto: boolean, azimuthDeg?: number, elevationDeg?: number) => {
+      controllerRef.current?.setOrbitalIllumination(auto, azimuthDeg, elevationDeg);
+    },
+    []
+  );
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
@@ -534,6 +549,8 @@ export default function App() {
             handleEnterPlanetOrbit(trackedPlanetContext.star.id, trackedPlanetContext.planet.id)
           }
           onExit={handleExitPlanetView}
+          onToggleOrbitalAutoTour={handleToggleOrbitalAutoTour}
+          onUpdateOrbitalIllumination={handleUpdateOrbitalIllumination}
         />
       )}
 
