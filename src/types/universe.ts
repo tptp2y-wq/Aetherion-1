@@ -218,11 +218,12 @@ export interface GraphicsConfig {
   gravitationalLensing: boolean;
   lensingStrength: number; // 0.3 ~ 2.5
   bloomEnabled: boolean;
-  bloomStrength: number; // 0.1 ~ 1.4
+  bloomStrength: number; // 0.1 ~ 2.0
   dustLanesEnabled: boolean;
   diffractionSpikes: boolean;
   nebulaBackdrop: boolean;
   chromaticAberration: boolean;
+  falseColorWavelength: boolean;
 }
 
 export interface TimelineState {

@@ -156,6 +156,35 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </p>
                 ))}
               </div>
+
+              {/* JWST-Style False-Color Mode Toggle for Non-Optical Wavelengths */}
+              <div className="mt-3 pt-3 border-t border-slate-800/70 flex items-center justify-between gap-4">
+                <div>
+                  <div className="text-xs font-semibold text-slate-200 flex items-center gap-1.5">
+                    <Sparkles className="w-3.5 h-3.5 text-amber-400" />
+                    <span>타 파장 의사색상 (JWST 모드)</span>
+                  </div>
+                  <p className="text-[11px] text-slate-400 mt-0.5 leading-relaxed">
+                    가시광선은 항상 실제 분광색을 표시하며, 켜짐 시 적외선·자외선·X선·전파·감마선에 파장별 의사색상을 입힙니다. 끄면 순수 복사 강도(단색)로 표시됩니다.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onUpdateGraphics({
+                      falseColorWavelength: !graphicsConfig.falseColorWavelength,
+                    })
+                  }
+                  aria-pressed={graphicsConfig.falseColorWavelength}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    graphicsConfig.falseColorWavelength
+                      ? 'bg-amber-500/20 text-amber-300 border border-amber-500/45'
+                      : 'bg-slate-900 text-slate-300 border border-slate-800 hover:text-white'
+                  }`}
+                >
+                  {graphicsConfig.falseColorWavelength ? '의사색상' : '광도 단색'}
+                </button>
+              </div>
             </div>
 
             {/* Dark Matter Halo & Internal Star Formation Toggles */}
@@ -354,7 +383,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <input
                     type="range"
                     min={0.1}
-                    max={1.35}
+                    max={2.0}
                     step={0.05}
                     value={graphicsConfig.bloomStrength}
                     onChange={(e) =>

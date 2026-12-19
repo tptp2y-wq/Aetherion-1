@@ -522,6 +522,7 @@ export default function App() {
         telemetry={telemetry}
         expansionEnabled={expansionEnabled}
         wavelengthBands={wavelengthBands}
+        falseColorWavelength={graphicsConfig.falseColorWavelength}
         showDarkMatter={showDarkMatter}
         gravitationalLensing={graphicsConfig.gravitationalLensing}
         isMobileActive={telemetry.isMobileActive}

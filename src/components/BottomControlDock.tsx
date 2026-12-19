@@ -120,7 +120,9 @@ export const BottomControlDock: React.FC<BottomControlDockProps> = ({
   const maxT = Math.max(0.00001, timeline.maxTime);
   const progressPct = Math.max(0, Math.min(100, (timeline.currentTime / maxT) * 100));
   const logSpeed = Math.max(-4, Math.min(4, Math.log10(Math.max(0.0001, timeline.speed))));
-  const isSurfaceMode = telemetry.planetViewMode === 'planet_surface';
+  const isSurfaceMode =
+    telemetry.planetViewMode === 'planet_surface' ||
+    telemetry.planetViewMode === 'planet_orbit';
   const maxPlanetLog = Math.log10(MAX_PLANET_TIME_SPEED);
   const planetLogSpeed = Math.max(
     0,
@@ -424,7 +426,7 @@ export const BottomControlDock: React.FC<BottomControlDockProps> = ({
                       step={0.02}
                       value={planetLogSpeed}
                       onChange={(e) => onSetPlanetSpeed(Math.pow(10, parseFloat(e.target.value)))}
-                      aria-label="지표면 관측 시간 배속 (1초/s ~ 5년/s)"
+                      aria-label="행성 관측 시간 배속 (1초/s ~ 5년/s)"
                       className="cosmos-slider amber w-20 sm:w-28"
                     />
                     <span className="text-[11px] font-mono-tabular text-amber-300 font-semibold whitespace-nowrap">

@@ -21,8 +21,12 @@ import {
   MIN_CAMERA_DISTANCE,
   PLANET_VISIBILITY_MAX_DIST,
   SCALE_CAMERA_TARGETS,
+  SCENE_UNITS_PER_AU,
 } from '../simulation/universeConstants';
-import { solvePlanetAtmosphere } from '../simulation/planetAtmosphere';
+import {
+  computeStellarLuminositySun,
+  solvePlanetAtmosphere,
+} from '../simulation/planetAtmosphere';
 import {
   computeSpiralLogCoord,
   createGpuStarSampleScratch,
@@ -515,8 +519,8 @@ export class UniverseSceneController {
     this.bloomPass = new UnrealBloomPass(
       new THREE.Vector2(width, height),
       this.graphicsConfig.bloomStrength,
-      0.36,
-      0.78
+      0.44,
+      0.58
     );
     this.composer.addPass(this.bloomPass);
 
@@ -569,10 +573,10 @@ export class UniverseSceneController {
     geo.setAttribute('aTemp', new THREE.BufferAttribute(temps, 1));
     geo.setAttribute('aFlags', new THREE.BufferAttribute(flags, 3));
 
-    const mat = createCosmicParticleMaterial(2.4);
+    const mat = createCosmicParticleMaterial(1.85);
     mat.uniforms.uPixelRatio.value = this.renderer.getPixelRatio();
-    mat.uniforms.uOpacity.value = 0.42;
-    mat.uniforms.uBrightness.value = 0.75;
+    mat.uniforms.uOpacity.value = 0.56;
+    mat.uniforms.uBrightness.value = 1.35;
     mat.uniforms.uDiffractionSpikes.value = 0.0;
     mat.uniforms.uGravLenses.value = this.gravLensPosArr;
     mat.uniforms.uGravLensParams.value = this.gravLensParamArr;
@@ -1419,12 +1423,19 @@ export class UniverseSceneController {
 
     this.nebulaMesh.visible = this.graphicsConfig.nebulaBackdrop;
     const lensEnabledVal = this.graphicsConfig.gravitationalLensing ? 1.0 : 0.0;
+    const falseColorVal = this.graphicsConfig.falseColorWavelength ? 1.0 : 0.0;
     this.bgStarsMat.uniforms.uGravLensEnabled.value = lensEnabledVal;
     this.nebulaMat.uniforms.uGravLensEnabled.value = lensEnabledVal;
     this.allStarsMat.uniforms.uGravLensEnabled.value = lensEnabledVal;
     this.gpuGalaxyMat.uniforms.uGravLensEnabled.value = lensEnabledVal;
     this.spiralDustMat.uniforms.uGravLensEnabled.value = lensEnabledVal;
     this.mobileImpostorMat.uniforms.uGravLensEnabled.value = lensEnabledVal;
+    this.allStarsMat.uniforms.uFalseColorMode.value = falseColorVal;
+    this.gpuGalaxyMat.uniforms.uFalseColorMode.value = falseColorVal;
+    this.spiralDustMat.uniforms.uFalseColorMode.value = falseColorVal;
+    this.mobileImpostorMat.uniforms.uFalseColorMode.value = falseColorVal;
+    this.bgStarsMat.uniforms.uFalseColorMode.value = falseColorVal;
+    this.nebulaMat.uniforms.uFalseColorMode.value = falseColorVal;
 
     // Desktop GPU 2M Hybrid vs Mobile 2D Impostor + 3D 56K Hybrid
     this.gpuGalaxyPoints.visible = !this.isMobileActive || this.gpuActiveStarDrawCount > 0;
@@ -1637,10 +1648,10 @@ export class UniverseSceneController {
       if (host) {
         this.controls.target.set(host.x, host.y, host.z);
         if (wasSurface) {
-          this.camera.position.set(host.x, host.y + 0.14, host.z + 0.28);
+          this.camera.position.set(host.x, host.y + 0.028, host.z + 0.056);
         } else {
           this.flyTargetPos = new THREE.Vector3(host.x, host.y, host.z);
-          this.flyDistanceTarget = Math.max(0.28, this.camera.position.distanceTo(this.controls.target));
+          this.flyDistanceTarget = Math.max(0.055, this.camera.position.distanceTo(this.controls.target));
         }
       }
     }
@@ -1682,8 +1693,8 @@ export class UniverseSceneController {
       const maxOrbit = (info.planets ?? []).reduce((m, p) => Math.max(m, p.semiMajorAxis), 0);
       this.flyDistanceTarget =
         info.planets && info.planets.length > 0
-          ? Math.min(9.5, Math.max(0.32, maxOrbit * 2.25))
-          : 0.65;
+          ? Math.min(1.25, Math.max(0.048, maxOrbit * 2.35))
+          : 0.095;
     } else {
       this.flyDistanceTarget = Math.max(24, (info.radius ?? 24) * 2.1);
     }
@@ -1768,7 +1779,7 @@ export class UniverseSceneController {
           if (this.engine.planetViewMode === 'planet_surface') {
             const spin = planet.axialSpinAngle ?? 0;
             _surfNormal.copy(this.surfaceLocalNormal).applyAxisAngle(_upAxis, spin).normalize();
-            const eyeRadius = planet.radius * 1.0055;
+            const eyeRadius = planet.radius * 1.008;
             this.camera.position.copy(_planetPos).addScaledVector(_surfNormal, eyeRadius);
 
             _surfEast.crossVectors(_upAxis, _surfNormal);
@@ -2482,15 +2493,15 @@ export class UniverseSceneController {
     const trackedRadius = tracked ? tracked.planet.radius : 0.005;
     let targetNear: number;
     if (this.engine.planetViewMode === 'planet_surface') {
-      targetNear = Math.max(0.00003, trackedRadius * 0.0065);
+      targetNear = Math.max(0.0000003, trackedRadius * 0.0032);
     } else if (this.engine.planetViewMode === 'planet_orbit') {
       targetNear = THREE.MathUtils.clamp(
-        Math.min(camDist * 0.012, Math.max(0.000035, (camDist - trackedRadius) * 0.18)),
-        0.000035,
+        Math.min(camDist * 0.012, Math.max(0.0000015, (camDist - trackedRadius) * 0.16)),
+        0.0000015,
         1.0
       );
     } else {
-      targetNear = THREE.MathUtils.clamp(camDist * 0.012, 0.002, 1.0);
+      targetNear = THREE.MathUtils.clamp(camDist * 0.012, 0.0004, 1.0);
     }
     if (Math.abs(this.camera.near - targetNear) / this.camera.near > 0.25) {
       this.camera.near = targetNear;
@@ -2500,14 +2511,25 @@ export class UniverseSceneController {
     if (this.engine.planetViewMode === 'none') {
       this.backgroundGroup.rotation.y = elapsedSec * 0.0014;
     }
+    const falseColorVal = this.graphicsConfig.falseColorWavelength ? 1.0 : 0.0;
+    const surfaceSkyVal = this.engine.planetViewMode === 'planet_surface' ? 1.0 : 0.0;
     this.allStarsMat.uniforms.uRedshift.value = this.engine.cosmology.redshift;
     this.allStarsMat.uniforms.uWavelengthMask.value = this.wavelengthMask;
+    this.allStarsMat.uniforms.uFalseColorMode.value = falseColorVal;
+    this.allStarsMat.uniforms.uSurfaceSkyMode.value = surfaceSkyVal;
     this.gpuGalaxyMat.uniforms.uRedshift.value = this.engine.cosmology.redshift;
     this.gpuGalaxyMat.uniforms.uWavelengthMask.value = this.wavelengthMask;
+    this.gpuGalaxyMat.uniforms.uFalseColorMode.value = falseColorVal;
+    this.gpuGalaxyMat.uniforms.uSurfaceSkyMode.value = surfaceSkyVal;
     this.spiralDustMat.uniforms.uWavelengthMask.value = this.wavelengthMask;
+    this.spiralDustMat.uniforms.uFalseColorMode.value = falseColorVal;
     this.mobileImpostorMat.uniforms.uWavelengthMask.value = this.wavelengthMask;
+    this.mobileImpostorMat.uniforms.uFalseColorMode.value = falseColorVal;
     this.bgStarsMat.uniforms.uWavelengthMask.value = this.wavelengthMask;
+    this.bgStarsMat.uniforms.uFalseColorMode.value = falseColorVal;
+    this.bgStarsMat.uniforms.uSurfaceSkyMode.value = surfaceSkyVal;
     this.nebulaMat.uniforms.uWavelengthMask.value = this.wavelengthMask;
+    this.nebulaMat.uniforms.uFalseColorMode.value = falseColorVal;
 
     // 0. Camera-Vicinity 3D Auto-Materialization (every virtual galaxy star becomes a live editable 3D star!)
     this.engine.syncCameraVicinityMaterialization();
@@ -2575,7 +2597,7 @@ export class UniverseSceneController {
       const baseRing =
         inspected.kind === 'galaxy'
           ? Math.max(8, (inspected.radius ?? 22) * 0.9)
-          : Math.max(0.018, (inspected.radius ?? 0.025) * 2.4, camDist * 0.022);
+          : Math.max(0.0022, (inspected.radius ?? 0.0012) * 2.8, camDist * 0.022);
       this.selectionRing.scale.setScalar(baseRing);
     } else {
       this.selectionRing.visible = false;
@@ -3266,17 +3288,19 @@ export class UniverseSceneController {
   }
 
   private syncCloseRangeStarDetails(camDist: number, elapsedSec: number): void {
-    const detailRadius = Math.max(2.6, camDist * 1.35);
+    const detailRadius = Math.max(0.45, camDist * 1.45);
     const detailRadiusSq = detailRadius * detailRadius;
     const maxDetailCount = this.isMobileActive ? 32 : 72;
     const haloScale = this.graphicsConfig.bloomEnabled ? 1.0 : 0.45;
+    const falseColorVal = this.graphicsConfig.falseColorWavelength ? 1.0 : 0.0;
     const inPlanetView = this.engine.planetViewMode !== 'none';
     const inSurface = this.engine.planetViewMode === 'planet_surface';
+    const trackedSurfaceCtx = inSurface ? this.getTrackedPlanet() : null;
     let planetHighlightPlaced = false;
 
     const activeIds = this.detailActiveIdsScratch;
     activeIds.clear();
-    if (camDist < 65 || inPlanetView) {
+    if (camDist < 16 || inPlanetView) {
       const candidates = this.detailCandidatesScratch;
       candidates.length = 0;
       const tx = this.controls.target.x;
@@ -3285,23 +3309,26 @@ export class UniverseSceneController {
 
       for (let i = 0; i < this.engine.stars.length; i += 1) {
         const s = this.engine.stars[i];
+        const isTrackedHost = s.id === this.trackedPlanetStarId;
+        // In planet_surface mode, ONLY the host star renders as a 3D disk; all neighboring stars remain pinpoint dots
+        if (inSurface && !isTrackedHost) continue;
+
         const dx = s.x - tx;
         const dy = s.y - ty;
         const dz = s.z - tz;
         const dSq = dx * dx + dy * dy + dz * dz;
         const isInspected = s.id === this.engine.inspectedId;
-        const isTrackedHost = s.id === this.trackedPlanetStarId;
         const maxOrbitAxis = s.planets.reduce((m, p) => Math.max(m, p.semiMajorAxis), 0);
-        const inspectedMaxCam = Math.max(24, maxOrbitAxis * 4.5);
+        const inspectedMaxCam = Math.max(2.6, maxOrbitAxis * 5.0);
         const inRange =
           isTrackedHost ||
           (s.stage === 'supernova'
-            ? camDist < 65
+            ? camDist < 16
             : s.isGalaxyCore
-            ? camDist < 32 && dSq < detailRadiusSq * 2.5
+            ? camDist < 14 && dSq < detailRadiusSq * 4.0
             : isInspected
             ? camDist < inspectedMaxCam
-            : camDist < 14 && dSq < detailRadiusSq);
+            : camDist < 2.4 && dSq < detailRadiusSq);
 
         if (inRange) {
           candidates.push({ s, dSq: isTrackedHost ? 0 : dSq });
@@ -3352,66 +3379,91 @@ export class UniverseSceneController {
 
         const hasHighEnergy = (this.wavelengthMask & (8 | 32)) !== 0;
 
+        // Physically scale ONLY the host star's apparent disk from planet_surface by angular diameter vs distance
+        let displayRadius = s.radius;
+        if (inSurface && isTrackedHost && trackedSurfaceCtx) {
+          const dScene = Math.max(0.0005, trackedSurfaceCtx.planet.semiMajorAxis);
+          const distAu = Math.max(0.02, dScene / SCENE_UNITS_PER_AU);
+          const lumSun = computeStellarLuminositySun(s);
+          const rSolar =
+            Math.sqrt(Math.max(1e-6, lumSun)) *
+            Math.pow(5778 / Math.max(700, s.temperature || 5778), 2);
+          const rAu = rSolar * 0.00465047;
+          const angularRad = THREE.MathUtils.clamp(
+            Math.asin(Math.min(0.42, rAu / distAu)),
+            0.0025,
+            0.36
+          );
+          displayRadius = Math.max(0.00004, dScene * Math.tan(angularRad));
+        }
+
         if (s.stage === 'black_hole') {
           if (s.isGalaxyCore) {
-            bundle.coreMesh.scale.setScalar(Math.max(0.025, s.radius * 0.85));
+            bundle.coreMesh.scale.setScalar(Math.max(0.008, displayRadius * 0.85));
             if (bundle.accretionMesh && bundle.accretionMaterial) {
-              bundle.accretionMesh.scale.setScalar(Math.max(0.04, s.radius * 2.1));
+              bundle.accretionMesh.scale.setScalar(Math.max(0.015, displayRadius * 2.1));
               bundle.accretionMaterial.uniforms.uTime.value = elapsedSec;
               bundle.accretionMaterial.uniforms.uOpacity.value = detailAlpha;
               bundle.accretionMaterial.uniforms.uWavelengthMask.value = this.wavelengthMask;
+              bundle.accretionMaterial.uniforms.uFalseColorMode.value = falseColorVal;
             }
             if (bundle.lensingMesh && bundle.lensingMaterial) {
               bundle.lensingMesh.visible =
                 this.isMobileActive && this.graphicsConfig.gravitationalLensing;
-              bundle.lensingMesh.scale.setScalar(Math.max(0.05, s.radius * 2.5));
+              bundle.lensingMesh.scale.setScalar(Math.max(0.02, displayRadius * 2.5));
               bundle.lensingMesh.quaternion.copy(this.camera.quaternion);
               bundle.lensingMaterial.uniforms.uOpacity.value = detailAlpha;
             }
-            bundle.coronaSprite.scale.setScalar(s.radius * 2.6 * haloScale);
+            bundle.coronaSprite.scale.setScalar(displayRadius * 2.6 * haloScale);
             bundle.coronaMaterial.opacity = detailAlpha * (hasHighEnergy ? 0.72 : 0.3);
           } else {
-            bundle.coreMesh.scale.setScalar(Math.max(0.01, s.radius));
+            bundle.coreMesh.scale.setScalar(Math.max(0.0004, displayRadius));
             if (bundle.lensingMesh && bundle.lensingMaterial) {
               bundle.lensingMesh.visible =
                 this.isMobileActive && this.graphicsConfig.gravitationalLensing;
-              bundle.lensingMesh.scale.setScalar(Math.max(0.02, s.radius * 2.2));
+              bundle.lensingMesh.scale.setScalar(Math.max(0.002, displayRadius * 2.2));
               bundle.lensingMesh.quaternion.copy(this.camera.quaternion);
               bundle.lensingMaterial.uniforms.uOpacity.value =
                 detailAlpha * (hasHighEnergy ? 0.82 : 0.32);
             }
-            bundle.coronaSprite.scale.setScalar(Math.max(0.03, s.radius * 2.4 * haloScale));
+            bundle.coronaSprite.scale.setScalar(Math.max(0.002, displayRadius * 2.4 * haloScale));
             bundle.coronaMaterial.opacity = hasHighEnergy ? detailAlpha * 0.38 : 0.0;
           }
         } else {
-          bundle.coreMesh.scale.setScalar(s.radius);
+          bundle.coreMesh.scale.setScalar(displayRadius);
           const mat = bundle.coreMaterial as THREE.ShaderMaterial;
           if (mat.uniforms) {
             mat.uniforms.uTime.value = elapsedSec;
             mat.uniforms.uOpacity.value = detailAlpha;
             mat.uniforms.uColor.value.set(s.colorHex);
-            mat.uniforms.uIntensity.value = s.stage === 'supernova' ? 2.6 : 1.65;
+            mat.uniforms.uIntensity.value = s.stage === 'supernova' ? 3.5 : 2.35;
             mat.uniforms.uTemp.value = s.temperature;
             mat.uniforms.uWavelengthMask.value = this.wavelengthMask;
+            if (mat.uniforms.uFalseColorMode) {
+              mat.uniforms.uFalseColorMode.value = falseColorVal;
+            }
           }
           const isBD = s.temperature > 10 && s.temperature < 2300;
           const hasIR = (this.wavelengthMask & 2) !== 0;
           const hasOnlyOptical = this.wavelengthMask === 1;
-          const dimCool = isBD && hasOnlyOptical ? 0.25 : isBD && hasIR ? 1.15 : 1.0;
+          const dimCool = isBD && hasOnlyOptical ? 0.16 : isBD && hasIR ? 1.15 : 1.0;
           bundle.coronaSprite.scale.setScalar(
-            s.radius *
+            displayRadius *
               haloScale *
-              (s.stage === 'supernova' ? 4.2 : isBD && hasOnlyOptical ? 1.6 : 2.1)
+              (s.stage === 'supernova' ? 4.4 : isBD && hasOnlyOptical ? 1.35 : 2.55)
           );
-          bundle.coronaMaterial.color.set(isBD && hasIR ? '#F59E0B' : s.colorHex);
+          const useFalse = this.graphicsConfig.falseColorWavelength;
+          bundle.coronaMaterial.color.set(
+            isBD && hasIR && useFalse ? '#F59E0B' : hasIR && !useFalse ? '#E2E8F0' : s.colorHex
+          );
           bundle.coronaMaterial.opacity =
             detailAlpha *
             dimCool *
             (s.stage === 'supernova'
-              ? 0.85
+              ? 0.92
               : (this.wavelengthMask & (8 | 32)) === this.wavelengthMask
-              ? 0.1
-              : 0.45);
+              ? 0.12
+              : 0.52);
         }
 
         if (s.stage === 'supernova') {
@@ -3424,7 +3476,7 @@ export class UniverseSceneController {
           }
           const progress = Math.min(1, s.supernovaTimer / 2.8);
           bundle.supernovaMesh.visible = true;
-          bundle.supernovaMesh.scale.setScalar(s.radius * 3.2 + progress * 1.35);
+          bundle.supernovaMesh.scale.setScalar(displayRadius * 3.2 + progress * 0.22);
           bundle.supernovaMaterial!.uniforms.uProgress.value = progress;
           bundle.supernovaMaterial!.uniforms.uTime.value = elapsedSec;
         } else if (bundle.supernovaMesh) {
@@ -3432,12 +3484,12 @@ export class UniverseSceneController {
         }
 
         const maxOrbitAxis = s.planets.reduce((m, p) => Math.max(m, p.semiMajorAxis), 0);
-        const starPlanetVisMax = Math.max(PLANET_VISIBILITY_MAX_DIST, maxOrbitAxis * 2.5);
+        const starPlanetVisMax = Math.max(PLANET_VISIBILITY_MAX_DIST, maxOrbitAxis * 2.6);
         const showPlanets = isTrackedHost || camDist < starPlanetVisMax;
         const planetFade = isTrackedHost
           ? 1.0
           : showPlanets
-          ? Math.min(1, (starPlanetVisMax - camDist) / Math.max(0.65, starPlanetVisMax * 0.2))
+          ? Math.min(1, (starPlanetVisMax - camDist) / Math.max(0.12, starPlanetVisMax * 0.22))
           : 0;
         bundle.planetsGroup.visible = showPlanets;
         for (let pIdx = 0; pIdx < s.planets.length; pIdx += 1) {
@@ -3471,7 +3523,7 @@ export class UniverseSceneController {
             this.planetSelectionRing.visible = true;
             this.planetSelectionRing.position.set(s.x + px, s.y + py, s.z + pz);
             this.planetSelectionRing.quaternion.copy(this.camera.quaternion);
-            this.planetSelectionRing.scale.setScalar(Math.max(0.004, p.radius * 1.75));
+            this.planetSelectionRing.scale.setScalar(Math.max(0.0006, p.radius * 1.85));
           }
         }
 

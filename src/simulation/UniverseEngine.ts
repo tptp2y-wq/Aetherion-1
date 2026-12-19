@@ -948,7 +948,7 @@ export class UniverseEngine {
     if (!this.isPlaying) return;
     const clampedReal = Math.min(0.04, Math.max(0.001, realDeltaSec));
 
-    if (this.planetViewMode === 'planet_surface') {
+    if (this.planetViewMode === 'planet_surface' || this.planetViewMode === 'planet_orbit') {
       const dtRealSec = clampedReal * this.planetTimeSpeedSecPerSec * this.direction;
       const dtYears = dtRealSec / 31_557_600;
       const dtMyr = dtYears / 1_000_000;
@@ -1785,7 +1785,7 @@ export class UniverseEngine {
         s.rgbCache = hexToRgbUnit('#FF5E3A');
       } else if (s.stage === 'red_giant') {
         const prog = Math.min(1, (s.age - s.lifespan * 0.8) / (s.lifespan * 0.2));
-        s.radius = Math.min(0.095, s.baseRadius * (1 + prog * 1.6));
+        s.radius = Math.min(0.012, s.baseRadius * (1 + prog * 1.6));
         if (s.age >= s.lifespan) {
           if (s.mass >= 7.5) {
             s.stage = 'supernova';
@@ -1796,7 +1796,7 @@ export class UniverseEngine {
             s.spectralClass = 'O';
           } else {
             s.stage = 'white_dwarf';
-            s.radius = Math.max(0.01, s.baseRadius * 0.45);
+            s.radius = Math.max(0.0004, s.baseRadius * 0.45);
             s.colorHex = '#E2F1FF';
             s.rgbCache = hexToRgbUnit('#E2F1FF');
             s.temperature = 28000;
@@ -1813,15 +1813,15 @@ export class UniverseEngine {
           if (s.mass >= 18) {
             s.stage = 'black_hole';
             s.spectralClass = 'BH';
-            s.radius = s.isGalaxyCore ? 0.042 : 0.013;
+            s.radius = s.isGalaxyCore ? 0.012 : 0.00055;
             s.baseRadius = s.radius;
             s.colorHex = s.isGalaxyCore ? '#F59E0B' : '#334155';
             s.temperature = 0;
           } else {
             s.stage = 'neutron_star';
             s.spectralClass = 'NS';
-            s.radius = 0.012;
-            s.baseRadius = 0.012;
+            s.radius = 0.00045;
+            s.baseRadius = 0.00045;
             s.colorHex = '#67E8F9';
             s.temperature = 550000;
           }
@@ -2450,7 +2450,7 @@ export class UniverseEngine {
       )}`;
 
     const isBH = opts.spectralClass === 'BH';
-    const starRadius = isBH ? (opts.isGalaxyCore ? 0.042 : 0.013) : preset.radius;
+    const starRadius = isBH ? (opts.isGalaxyCore ? 0.012 : 0.00055) : preset.radius;
     const starColor = isBH ? (opts.isGalaxyCore ? '#F59E0B' : '#334155') : preset.colorHex;
 
     const planets: PlanetOrbit[] = [];
@@ -2463,7 +2463,7 @@ export class UniverseEngine {
         mass: hostMass,
       });
       const lumScale = Math.max(0.35, Math.min(3.2, Math.sqrt(lumSun)));
-      let cursorAxis = Math.max(starRadius * 2.15, 0.036 * lumScale);
+      let cursorAxis = Math.max(starRadius * 2.8, 0.004 * lumScale);
       for (let i = 0; i < pCount; i += 1) {
         const pType: PlanetType =
           i === 0
@@ -2477,9 +2477,9 @@ export class UniverseEngine {
             : 'desert';
         const pSpec = PLANET_TYPE_PRESETS[pType];
         const dist = Number(
-          Math.max(MIN_PLANET_SEMI_MAJOR, Math.min(MAX_PLANET_SEMI_MAJOR, cursorAxis)).toFixed(4)
+          Math.max(MIN_PLANET_SEMI_MAJOR, Math.min(MAX_PLANET_SEMI_MAJOR, cursorAxis)).toFixed(5)
         );
-        cursorAxis += (0.032 + Math.random() * 0.028) * lumScale;
+        cursorAxis += (0.0036 + Math.random() * 0.0032) * lumScale;
         planets.push({
           id: nextId('pl'),
           name: `${autoName} ${roman[i] ?? i + 1}`,
@@ -2909,7 +2909,7 @@ export class UniverseEngine {
       s.spectralClass = patch.spectralClass;
       s.temperature = preset.temperature;
       const nextRadius =
-        patch.spectralClass === 'BH' ? (s.isGalaxyCore ? 0.042 : 0.013) : preset.radius;
+        patch.spectralClass === 'BH' ? (s.isGalaxyCore ? 0.012 : 0.00055) : preset.radius;
       s.baseRadius = nextRadius;
       s.radius = nextRadius;
       s.colorHex =
@@ -2934,14 +2934,14 @@ export class UniverseEngine {
       if (patch.stage === 'black_hole') {
         s.spectralClass = 'BH';
         s.colorHex = s.isGalaxyCore ? '#F59E0B' : '#334155';
-        s.radius = s.isGalaxyCore ? 0.042 : 0.013;
+        s.radius = s.isGalaxyCore ? 0.012 : 0.00055;
         s.baseRadius = s.radius;
         s.temperature = 0;
       } else if (patch.stage === 'neutron_star') {
         s.spectralClass = 'NS';
         s.colorHex = '#67E8F9';
-        s.radius = 0.012;
-        s.baseRadius = 0.012;
+        s.radius = 0.00045;
+        s.baseRadius = 0.00045;
         s.temperature = 550000;
       } else if (patch.stage === 'supernova') {
         s.supernovaTimer = 0.002;
@@ -2950,12 +2950,12 @@ export class UniverseEngine {
         s.temperature = 3300;
         s.spectralClass = temperatureToSpectralClass(3300);
         s.colorHex = '#FF5E3A';
-        s.radius = Math.min(0.095, s.baseRadius * 2.1);
+        s.radius = Math.min(0.012, s.baseRadius * 2.1);
       } else if (patch.stage === 'white_dwarf') {
         s.temperature = 28000;
         s.spectralClass = temperatureToSpectralClass(28000);
         s.colorHex = '#E2F1FF';
-        s.radius = Math.max(0.01, s.baseRadius * 0.45);
+        s.radius = Math.max(0.0004, s.baseRadius * 0.45);
       } else {
         s.radius = s.baseRadius;
         if (s.temperature <= 0) s.temperature = 5780;
@@ -3432,11 +3432,11 @@ export class UniverseEngine {
 
     const spec = PLANET_TYPE_PRESETS[planetType] ?? PLANET_TYPE_PRESETS.rocky;
     const letters = 'bcdefghijklmnopqrstuvwxyz';
-    const minAnchor = Math.max(s.radius * 2.15, 0.032);
-    const maxAxis = s.planets.reduce((m, p) => Math.max(m, p.semiMajorAxis), minAnchor - 0.025);
+    const minAnchor = Math.max(s.radius * 2.8, 0.0036);
+    const maxAxis = s.planets.reduce((m, p) => Math.max(m, p.semiMajorAxis), minAnchor - 0.0028);
     const rawAxis =
       custom?.semiMajorAxis ??
-      Number(Math.min(MAX_PLANET_SEMI_MAJOR, maxAxis + 0.035).toFixed(4));
+      Number(Math.min(MAX_PLANET_SEMI_MAJOR, maxAxis + 0.004).toFixed(5));
     const clampedAxis = Math.max(MIN_PLANET_SEMI_MAJOR, Math.min(MAX_PLANET_SEMI_MAJOR, rawAxis));
     const clampedRadius = Math.max(
       MIN_PLANET_RADIUS,
@@ -3817,16 +3817,28 @@ export class UniverseEngine {
 
     const normalizePlanet = (p: PlanetOrbit): PlanetOrbit => {
       const pType = p.planetType ?? 'rocky';
+      const scaledAxis =
+        p.semiMajorAxis > MAX_PLANET_SEMI_MAJOR
+          ? Number(
+              Math.max(
+                MIN_PLANET_SEMI_MAJOR,
+                Math.min(MAX_PLANET_SEMI_MAJOR, p.semiMajorAxis * (1 / 9))
+              ).toFixed(5)
+            )
+          : Math.max(MIN_PLANET_SEMI_MAJOR, p.semiMajorAxis);
+      const scaledRadius =
+        p.radius > MAX_PLANET_RADIUS
+          ? Number(
+              Math.max(
+                MIN_PLANET_RADIUS,
+                Math.min(MAX_PLANET_RADIUS, p.radius * 0.2)
+              ).toFixed(5)
+            )
+          : Math.max(MIN_PLANET_RADIUS, p.radius);
       return {
         ...p,
-        semiMajorAxis:
-          p.semiMajorAxis > MAX_PLANET_SEMI_MAJOR
-            ? Number(Math.max(MIN_PLANET_SEMI_MAJOR, p.semiMajorAxis * 0.14).toFixed(4))
-            : p.semiMajorAxis,
-        radius:
-          p.radius > MAX_PLANET_RADIUS
-            ? Number(Math.max(MIN_PLANET_RADIUS, p.radius * 0.12).toFixed(4))
-            : p.radius,
+        semiMajorAxis: scaledAxis,
+        radius: scaledRadius,
         atmosphereGases: p.atmosphereGases ?? getDefaultAtmosphereForPlanet(pType),
         approachDistanceScale: p.approachDistanceScale ?? DEFAULT_APPROACH_DISTANCE_SCALE,
         axialSpinAngle: p.axialSpinAngle ?? 0,
@@ -3836,8 +3848,11 @@ export class UniverseEngine {
     };
 
     const normalizeStarRadius = (r: number, isCore: boolean, stage: StarEntity['stage']): number => {
-      if (stage === 'black_hole') return isCore ? Math.min(0.055, r * 0.12) : Math.min(0.016, r * 0.12);
-      if (r > 0.095) return Number(Math.max(0.01, r * 0.09).toFixed(4));
+      if (stage === 'black_hole') {
+        if (isCore) return r > 0.02 ? 0.012 : Math.max(0.004, r);
+        return r > 0.003 ? 0.00055 : Math.max(0.00025, r);
+      }
+      if (r > 0.008) return Number(Math.max(0.00045, Math.min(0.008, r * 0.055)).toFixed(5));
       return r;
     };
 

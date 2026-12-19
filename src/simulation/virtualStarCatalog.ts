@@ -12,11 +12,13 @@ import {
   hexToRgbUnit,
   PLANET_TYPE_ORDER,
   PLANET_TYPE_PRESETS,
+  SCENE_UNITS_PER_AU,
   SPECTRAL_PRESETS,
   temperatureToColorHex,
   temperatureToSpectralClass,
 } from './universeConstants';
 import {
+  computeKeplerAngularSpeed,
   getDefaultAtmosphereForPlanet,
   getDefaultRotationPeriodHours,
 } from './planetAtmosphere';
@@ -1342,15 +1344,16 @@ export function buildCompactDeterministicPlanets(
   const count = 1 + (hashSlot32(galSeed, slotIdx, 23) % 3);
   const letters = 'bcdefgh';
   const planets: PlanetOrbit[] = [];
-  let cursorAxis = Math.max(starRadius * 2.15, 0.032);
+  let cursorAxis = Math.max(starRadius * 2.8, 0.45 * SCENE_UNITS_PER_AU);
 
   for (let i = 0; i < count; i += 1) {
     const rType = hashSlot32(galSeed, slotIdx, 30 + i) % PLANET_TYPE_ORDER.length;
     const pType: PlanetType = PLANET_TYPE_ORDER[rType];
     const spec = PLANET_TYPE_PRESETS[pType];
-    const semiMajorAxis = Number(cursorAxis.toFixed(3));
-    cursorAxis += 0.02 + rand01(galSeed, slotIdx, 40 + i) * 0.018;
+    const semiMajorAxis = Number(cursorAxis.toFixed(5));
+    cursorAxis += (0.28 + rand01(galSeed, slotIdx, 40 + i) * 0.34) * SCENE_UNITS_PER_AU;
     const angle = rand01(galSeed, slotIdx, 50 + i) * Math.PI * 2;
+    const starMass = SPECTRAL_PRESETS[spectralClass]?.mass ?? 1.0;
 
     planets.push({
       id: `vpl_${galSeed.toString(36)}_${slotIdx}_${i}`,
@@ -1358,7 +1361,7 @@ export function buildCompactDeterministicPlanets(
       planetType: pType,
       semiMajorAxis,
       angle,
-      angularSpeed: Number((0.045 / Math.pow(Math.max(0.03, semiMajorAxis), 1.2)).toFixed(2)),
+      angularSpeed: computeKeplerAngularSpeed(starMass, semiMajorAxis),
       radius: spec.defaultRadius,
       color: spec.defaultColor,
       hasRing: spec.defaultRing,

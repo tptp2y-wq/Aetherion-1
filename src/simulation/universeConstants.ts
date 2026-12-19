@@ -26,17 +26,18 @@ export const MYR_PER_PHYSICS_UNIT = 40.0;
 export const MIN_TIME_SPEED = 0.0001;
 export const MAX_TIME_SPEED = 10000;
 
-// Micro-scale 1/50 stellar & planetary ratios while keeping galaxy scale (16..58 units) intact
-// 1.00 real AU maps cleanly to 0.072 scene units (Mercury ~0.028, Earth 0.072, Mars 0.110, Jupiter 0.374, Neptune 2.16, Kuiper ~3.60)
-export const MIN_CAMERA_DISTANCE = 0.00005;
+// Realistic compact stellar & planetary scale ratio (~9x tighter than prior 0.072 u/AU)
+// 1.00 real AU maps to 0.008 scene units (Mercury ~0.0031, Earth 0.008, Mars 0.012, Jupiter 0.0416, Neptune 0.24, Kuiper ~0.40)
+// Orbits stay isolated inside their host star's neighborhood while distant stars remain bright pinpoints.
+export const MIN_CAMERA_DISTANCE = 0.00001;
 export const MAX_CAMERA_DISTANCE = 5400;
-export const SCENE_UNITS_PER_AU = 0.072;
-export const EARTH_RADIUS_SCENE_UNITS = 0.0024;
-export const PLANET_VISIBILITY_MAX_DIST = 4.5;
-export const MIN_PLANET_SEMI_MAJOR = 0.014; // ~0.194 AU
-export const MAX_PLANET_SEMI_MAJOR = 3.6; // 50.0 AU
-export const MIN_PLANET_RADIUS = 0.0003; // ~0.125 R⊕
-export const MAX_PLANET_RADIUS = 0.045; // ~18.75 R⊕
+export const SCENE_UNITS_PER_AU = 0.008;
+export const EARTH_RADIUS_SCENE_UNITS = 0.00048;
+export const PLANET_VISIBILITY_MAX_DIST = 0.56;
+export const MIN_PLANET_SEMI_MAJOR = 0.0016; // 0.20 AU
+export const MAX_PLANET_SEMI_MAJOR = 0.4; // 50.0 AU
+export const MIN_PLANET_RADIUS = 0.00008; // ~0.167 R⊕
+export const MAX_PLANET_RADIUS = 0.009; // ~18.75 R⊕
 export const MIN_ROTATION_PERIOD_HOURS = 1.5;
 export const MAX_ROTATION_PERIOD_HOURS = 100_000;
 export const MIN_PLANET_ANGULAR_SPEED = -32.0;
@@ -46,7 +47,7 @@ export const MIN_PLANET_TIME_SPEED = 1; // 1 sec / sec (real-time)
 export const MAX_PLANET_TIME_SPEED = 157_680_000; // 5 yr / sec
 
 export const SCALE_CAMERA_TARGETS: Record<CosmicScale, number> = {
-  stellar: 0.65,
+  stellar: 0.095,
   galaxy: 86,
   cosmic_web: 1850,
 };
@@ -65,7 +66,7 @@ export const PLANET_TYPE_PRESETS: Record<PlanetType, PlanetTypeSpec> = {
     id: 'rocky',
     label: '암석형',
     defaultColor: '#94A3B8',
-    defaultRadius: 0.0022,
+    defaultRadius: 0.00046,
     defaultRing: false,
     swatches: ['#94A3B8', '#CBD5E1', '#A8A29E', '#78716C'],
   },
@@ -73,7 +74,7 @@ export const PLANET_TYPE_PRESETS: Record<PlanetType, PlanetTypeSpec> = {
     id: 'ocean',
     label: '해양형',
     defaultColor: '#38BDF8',
-    defaultRadius: 0.0026,
+    defaultRadius: 0.00054,
     defaultRing: false,
     swatches: ['#38BDF8', '#2563EB', '#2DD4BF', '#34D399'],
   },
@@ -81,7 +82,7 @@ export const PLANET_TYPE_PRESETS: Record<PlanetType, PlanetTypeSpec> = {
     id: 'desert',
     label: '사막형',
     defaultColor: '#FB923C',
-    defaultRadius: 0.0023,
+    defaultRadius: 0.00048,
     defaultRing: false,
     swatches: ['#FB923C', '#EA580C', '#F59E0B', '#D97706'],
   },
@@ -89,7 +90,7 @@ export const PLANET_TYPE_PRESETS: Record<PlanetType, PlanetTypeSpec> = {
     id: 'gas_giant',
     label: '가스 거인',
     defaultColor: '#FBBF24',
-    defaultRadius: 0.0046,
+    defaultRadius: 0.00105,
     defaultRing: true,
     swatches: ['#FBBF24', '#FDBA74', '#E2E8F0', '#F87171'],
   },
@@ -97,7 +98,7 @@ export const PLANET_TYPE_PRESETS: Record<PlanetType, PlanetTypeSpec> = {
     id: 'ice_giant',
     label: '얼음 거인',
     defaultColor: '#60A5FA',
-    defaultRadius: 0.0038,
+    defaultRadius: 0.00082,
     defaultRing: true,
     swatches: ['#60A5FA', '#22D3EE', '#818CF8', '#A78BFA'],
   },
@@ -117,11 +118,12 @@ export const DEFAULT_GRAPHICS_CONFIG: GraphicsConfig = {
   gravitationalLensing: true,
   lensingStrength: 1.15,
   bloomEnabled: true,
-  bloomStrength: 0.44,
+  bloomStrength: 0.85,
   dustLanesEnabled: true,
   diffractionSpikes: true,
   nebulaBackdrop: true,
   chromaticAberration: false,
+  falseColorWavelength: true,
 };
 
 export function graphicsPresetPatch(preset: GraphicsQualityPreset): Partial<GraphicsConfig> {
@@ -142,7 +144,7 @@ export function graphicsPresetPatch(preset: GraphicsQualityPreset): Partial<Grap
       gravitationalLensing: true,
       lensingStrength: 1.35,
       bloomEnabled: true,
-      bloomStrength: 0.56,
+      bloomStrength: 1.18,
       dustLanesEnabled: true,
       diffractionSpikes: true,
       nebulaBackdrop: true,
@@ -154,7 +156,7 @@ export function graphicsPresetPatch(preset: GraphicsQualityPreset): Partial<Grap
     gravitationalLensing: true,
     lensingStrength: 1.15,
     bloomEnabled: true,
-    bloomStrength: 0.44,
+    bloomStrength: 0.85,
     dustLanesEnabled: true,
     diffractionSpikes: true,
     nebulaBackdrop: true,
@@ -198,7 +200,7 @@ export const WAVELENGTH_BANDS: WavelengthSpec[] = [
     shortLabel: '가시광',
     rangeLabel: '380–750 nm',
     accentColor: '#38BDF8',
-    desc: '항성의 실제 흑체 복사 온도와 나선팔을 보여줍니다 (갈색·적색왜성은 어둡게 보임).',
+    desc: '항성의 실제 흑체 복사 분광색(O~M형·갈색왜성)과 나선팔을 보여줍니다.',
   },
   {
     id: 'infrared',
@@ -292,79 +294,79 @@ export const SPECTRAL_PRESETS: Record<SpectralClass, SpectralPreset> = {
     spectralClass: 'O',
     label: 'O형 청색 초거성',
     mass: 28.0,
-    radius: 0.058,
+    radius: 0.0032,
     temperature: 41000,
     lifespan: 12,
-    colorHex: '#8FB6FF',
+    colorHex: '#6BA4FF',
   },
   B: {
     spectralClass: 'B',
     label: 'B형 청백색 주계열성',
     mass: 11.5,
-    radius: 0.044,
+    radius: 0.0024,
     temperature: 19500,
     lifespan: 45,
-    colorHex: '#AFCBFF',
+    colorHex: '#9AC0FF',
   },
   A: {
     spectralClass: 'A',
     label: 'A형 백색 주계열성',
     mass: 2.3,
-    radius: 0.034,
+    radius: 0.0018,
     temperature: 9100,
     lifespan: 380,
-    colorHex: '#E8F0FF',
+    colorHex: '#E5EEFF',
   },
   F: {
     spectralClass: 'F',
     label: 'F형 황백색 주계열성',
     mass: 1.45,
-    radius: 0.029,
+    radius: 0.0014,
     temperature: 6700,
     lifespan: 2200,
-    colorHex: '#FFF6E3',
+    colorHex: '#FFF5DC',
   },
   G: {
     spectralClass: 'G',
     label: 'G형 태양형 항성',
     mass: 1.0,
-    radius: 0.024,
+    radius: 0.0011,
     temperature: 5780,
     lifespan: 10000,
-    colorHex: '#FFE4B5',
+    colorHex: '#FFDD99',
   },
   K: {
     spectralClass: 'K',
     label: 'K형 주황색 왜성',
     mass: 0.72,
-    radius: 0.02,
+    radius: 0.00085,
     temperature: 4350,
     lifespan: 35000,
-    colorHex: '#FFB570',
+    colorHex: '#FFA454',
   },
   M: {
     spectralClass: 'M',
     label: 'M형 적색 왜성',
     mass: 0.28,
-    radius: 0.015,
+    radius: 0.0006,
     temperature: 3050,
     lifespan: 120000,
-    colorHex: '#FF7048',
+    colorHex: '#FF5C38',
   },
   BD: {
     spectralClass: 'BD',
     label: '갈색 왜성 (L/T형)',
     mass: 0.055,
-    radius: 0.011,
+    radius: 0.00048,
     temperature: 1450,
     lifespan: 999999,
-    colorHex: '#94353D',
+    colorHex: '#8E2B3A',
   },
   NS: {
     spectralClass: 'NS',
     label: '중성자별 (펄서)',
     mass: 1.85,
-    radius: 0.012,
+    radius: 0.00045,
     temperature: 650000,
     lifespan: 999999,
     colorHex: '#67E8F9',
@@ -373,7 +375,7 @@ export const SPECTRAL_PRESETS: Record<SpectralClass, SpectralPreset> = {
     spectralClass: 'BH',
     label: '항성 질량 블랙홀',
     mass: 14.0,
-    radius: 0.012,
+    radius: 0.00055,
     temperature: 0,
     lifespan: 999999,
     colorHex: '#475569',
@@ -485,18 +487,18 @@ export function temperatureToColorHex(kelvin: number): string {
 }
 
 export function inferScaleFromDistance(distance: number): CosmicScale {
-  if (distance < 6.5) return 'stellar';
+  if (distance < 2.2) return 'stellar';
   if (distance < 340) return 'galaxy';
   return 'cosmic_web';
 }
 
 export function formatCosmicDistance(distance: number): string {
-  if (distance < 1.65) {
-    const au = Math.max(0.5, distance * 60);
-    return `${au < 10 ? au.toFixed(1) : Math.round(au)} AU`;
+  if (distance < 0.85) {
+    const au = Math.max(0.05, distance / SCENE_UNITS_PER_AU);
+    return `${au < 1 ? au.toFixed(2) : au < 10 ? au.toFixed(1) : Math.round(au)} AU`;
   }
   if (distance < 12) {
-    const parsecs = Math.max(0.01, (distance - 1.4) * 0.45);
+    const parsecs = Math.max(0.01, (distance - 0.7) * 0.45);
     return `${parsecs.toFixed(2)} pc`;
   }
   if (distance < 340) {

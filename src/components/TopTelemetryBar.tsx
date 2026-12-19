@@ -11,6 +11,7 @@ interface TopTelemetryBarProps {
   telemetry: TelemetrySnapshot;
   expansionEnabled: boolean;
   wavelengthBands: WavelengthBand[];
+  falseColorWavelength: boolean;
   showDarkMatter: boolean;
   gravitationalLensing: boolean;
   isMobileActive: boolean;
@@ -31,6 +32,7 @@ export const TopTelemetryBar: React.FC<TopTelemetryBarProps> = ({
   telemetry,
   expansionEnabled,
   wavelengthBands,
+  falseColorWavelength,
   showDarkMatter,
   gravitationalLensing,
   isMobileActive,
@@ -95,6 +97,11 @@ export const TopTelemetryBar: React.FC<TopTelemetryBarProps> = ({
             {telemetry.cosmicAgeGyr.toFixed(3)} Gyr (+
             {formatCosmicTimeSpan(telemetry.timeline.currentTime)}) · a{' '}
             {telemetry.scaleFactor.toFixed(3)} · {waveLabel}
+            {wavelengthBands.some((b) => b !== 'optical')
+              ? falseColorWavelength
+                ? ' (의사색)'
+                : ' (광도단색)'
+              : ''}
             {gravitationalLensing ? ' · 렌즈' : ''}
             {showDarkMatter ? ' · 암흑물질' : ''}
             {expansionEnabled ? ' · 팽창' : ''}

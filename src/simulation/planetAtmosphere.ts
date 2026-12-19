@@ -725,7 +725,7 @@ export function computeWaterBoilingPointK(pressureBar: number): {
 }
 
 /**
- * Suggests Keplerian scene angular speed scaled from solar ~0.045 at 1 AU (0.072 u).
+ * Suggests Keplerian scene angular speed scaled from solar ~0.045 at 1 AU (0.008 u).
  */
 export function computeKeplerAngularSpeed(starMass: number, semiMajorAxis: number): number {
   const au = Math.max(0.08, semiMajorAxis / SCENE_UNITS_PER_AU);
