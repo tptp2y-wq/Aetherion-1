@@ -76,7 +76,44 @@ export function createSharedGravLensUniformArray(): THREE.Vector4[] {
   return arr;
 }
 
+const BLACKBODY_GLSL = `
+  vec3 blackbodyColor(float tempK) {
+    float t = clamp(tempK, 700.0, 45000.0);
+    // Smooth hermite-interpolated chroma-rich Planckian ramp (700K crimson -> 45000K blue-violet)
+    vec3 c0 = vec3(0.45, 0.08, 0.03); // 700K
+    vec3 c1 = vec3(0.76, 0.17, 0.06); // 1500K
+    vec3 c2 = vec3(1.00, 0.30, 0.09); // 2600K
+    vec3 c3 = vec3(1.00, 0.45, 0.16); // 3400K
+    vec3 c4 = vec3(1.00, 0.62, 0.28); // 4200K
+    vec3 c5 = vec3(1.00, 0.78, 0.46); // 5000K
+    vec3 c6 = vec3(1.00, 0.91, 0.72); // 5800K
+    vec3 c7 = vec3(0.98, 0.96, 0.93); // 6800K
+    vec3 c8 = vec3(0.88, 0.93, 1.00); // 8200K
+    vec3 c9 = vec3(0.70, 0.84, 1.00); // 10500K
+    vec3 c10 = vec3(0.50, 0.72, 1.00); // 15000K
+    vec3 c11 = vec3(0.36, 0.60, 1.00); // 23000K
+    vec3 c12 = vec3(0.28, 0.50, 1.00); // 35000K
+    vec3 c13 = vec3(0.24, 0.42, 1.00); // 45000K
+
+    if (t < 1500.0) return mix(c0, c1, smoothstep(700.0, 1500.0, t));
+    if (t < 2600.0) return mix(c1, c2, smoothstep(1500.0, 2600.0, t));
+    if (t < 3400.0) return mix(c2, c3, smoothstep(2600.0, 3400.0, t));
+    if (t < 4200.0) return mix(c3, c4, smoothstep(3400.0, 4200.0, t));
+    if (t < 5000.0) return mix(c4, c5, smoothstep(4200.0, 5000.0, t));
+    if (t < 5800.0) return mix(c5, c6, smoothstep(5000.0, 5800.0, t));
+    if (t < 6800.0) return mix(c6, c7, smoothstep(5800.0, 6800.0, t));
+    if (t < 8200.0) return mix(c7, c8, smoothstep(6800.0, 8200.0, t));
+    if (t < 10500.0) return mix(c8, c9, smoothstep(8200.0, 10500.0, t));
+    if (t < 15000.0) return mix(c9, c10, smoothstep(10500.0, 15000.0, t));
+    if (t < 23000.0) return mix(c10, c11, smoothstep(15000.0, 23000.0, t));
+    if (t < 35000.0) return mix(c11, c12, smoothstep(23000.0, 35000.0, t));
+    return mix(c12, c13, smoothstep(35000.0, 45000.0, t));
+  }
+`;
+
 const MULTI_BAND_STAR_FRAG_FN = `
+  ${BLACKBODY_GLSL}
+
   vec4 evaluateStarSpectrum(
     vec2 uv,
     vec3 baseColor,
@@ -96,9 +133,9 @@ const MULTI_BAND_STAR_FRAG_FN = `
     float r2 = dot(uv, uv) * 4.0;
     if (r2 > 1.0) discard;
 
-    // Tight intense star core for crisp pinpoint stars that trigger rich bloom
-    float core = exp(-r2 * mix(22.0, 14.0, haloScale));
-    float halo = exp(-r2 * 3.8) * 0.30 * haloScale;
+    // Tight intense star core for crisp pinpoint stars that preserve rich spectral hue under bloom
+    float core = exp(-r2 * mix(21.0, 13.5, haloScale));
+    float halo = exp(-r2 * 3.6) * 0.34 * haloScale;
 
     // 4-point JWST/Hubble diffraction spikes for bright close stars
     float spikes = 0.0;
@@ -111,9 +148,10 @@ const MULTI_BAND_STAR_FRAG_FN = `
 
     float baseAlpha = (core + halo + spikes) * baseOpacity * depthFade;
 
+    vec3 spectralCol = temp > 10.0 ? mix(baseColor, blackbodyColor(temp), 0.78) : baseColor;
     vec3 baseCol = mix(
-      baseColor,
-      vec3(baseColor.r * 1.15, baseColor.g * 0.72, baseColor.b * 0.48),
+      spectralCol,
+      vec3(spectralCol.r * 1.18, spectralCol.g * 0.68, spectralCol.b * 0.42),
       clamp(redshift * 0.35, 0.0, 0.65)
     );
 
@@ -130,9 +168,9 @@ const MULTI_BAND_STAR_FRAG_FN = `
     vec3 accumCol = vec3(0.0);
     float accumAlpha = 0.0;
 
-    // Optical ALWAYS preserves true spectral/blackbody colors (O/B/A/F/G/K/M/BD)
+    // Optical ALWAYS preserves true continuous blackbody colors (700K crimson -> 45000K blue-white)
     if (hasBand(wavelengthMask, 1.0)) {
-      float optW = isStellarBH ? 0.16 : isBD ? 0.56 : isCoolM ? 0.85 : 1.08;
+      float optW = isStellarBH ? 0.16 : isBD ? 0.62 : isCoolM ? 0.90 : 1.06;
       vec3 optCol = isStellarBH ? vec3(0.24, 0.28, 0.38) : baseCol;
       accumCol += optCol * optW;
       accumAlpha += baseAlpha * optW;
@@ -204,8 +242,9 @@ const MULTI_BAND_STAR_FRAG_FN = `
     vec3 finalCol = accumCol * normScale;
     float finalAlpha = clamp(accumAlpha * normScale, 0.0, 1.35);
 
-    // Stronger HDR core radiance so compact pinpoint stars glow brilliantly in bloom mode
-    return vec4(finalCol * (brightness + core * 1.42 + spikes * 1.05), finalAlpha);
+    // Balanced HDR radiance so bloom glows richly WITH spectral color instead of clipping everything to white
+    vec3 tintGlow = mix(finalCol, vec3(dot(finalCol, vec3(0.299, 0.587, 0.114))) + finalCol * 0.55, 0.12);
+    return vec4(tintGlow * (brightness * 0.78 + core * 0.92 + spikes * 0.78), finalAlpha);
   }
 `;
 
@@ -216,7 +255,7 @@ export function createCosmicParticleMaterial(baseSize: number): THREE.ShaderMate
       uBaseSize: { value: baseSize },
       uOpacity: { value: 1.0 },
       uRedshift: { value: 0.0 },
-      uBrightness: { value: 1.85 },
+      uBrightness: { value: 1.55 },
       uWavelengthMask: { value: 1.0 },
       uFalseColorMode: { value: 1.0 },
       uSurfaceSkyMode: { value: 0.0 },
@@ -374,7 +413,7 @@ export function createGpuGalaxyStarsMaterial(texSize: number): THREE.ShaderMater
       uPixelRatio: { value: 1.0 },
       uOpacity: { value: 0.85 },
       uRedshift: { value: 0.0 },
-      uBrightness: { value: 1.65 },
+      uBrightness: { value: 1.35 },
       uWavelengthMask: { value: 1.0 },
       uFalseColorMode: { value: 1.0 },
       uSurfaceSkyMode: { value: 0.0 },
@@ -409,6 +448,7 @@ export function createGpuGalaxyStarsMaterial(texSize: number): THREE.ShaderMater
       varying float vSpikeStrength;
 
       ${HAS_BAND_GLSL}
+      ${BLACKBODY_GLSL}
       ${GR_VERTEX_LENS_GLSL}
 
       void main() {
@@ -546,7 +586,7 @@ export function createGpuGalaxyStarsMaterial(texSize: number): THREE.ShaderMater
         applyGravitationalLensViewPos(mvPos, lensMag);
         float dist = max(0.08, -mvPos.z);
 
-        vec3 starCol = color;
+        vec3 starCol = baseTemp > 10.0 ? mix(color, blackbodyColor(baseTemp), 0.72) : color;
         float effTemp = baseTemp;
         float sizeShock = 1.0;
         float rNormGal = rLocal / gRadius;
@@ -554,17 +594,19 @@ export function createGpuGalaxyStarsMaterial(texSize: number): THREE.ShaderMater
         if (isDisk > 0.5 && isSpiralDisk) {
           if (crestBoost > 0.28) {
             float obFactor = clamp((effTemp - 4200.0) / 8000.0, 0.0, 1.0) * 0.68 + (kindFlag > 0.5 ? 0.52 : 0.14);
-            starCol = mix(color, vec3(0.62, 0.84, 1.0), crestBoost * obFactor * 0.54);
-            effTemp = mix(effTemp, min(36000.0, effTemp * 1.18), crestBoost * obFactor);
+            effTemp = mix(effTemp, min(36000.0, effTemp * 1.24 + 2800.0), crestBoost * obFactor * 0.65);
+            starCol = mix(starCol, blackbodyColor(effTemp), crestBoost * obFactor * 0.62);
             sizeShock = 1.0 + crestBoost * (0.24 + obFactor * 0.2);
           } else if (crestBoost < 0.14) {
             sizeShock = 0.86;
           }
         } else if (isDisk < 0.5) {
-          // Warm golden-ivory nuclear bulge glow rising smoothly into r=0
-          float nuclearProx = 1.0 - smoothstep(0.0, 0.18, rNormGal);
-          starCol = mix(starCol, vec3(1.0, 0.86, 0.62), nuclearProx * 0.42);
-          sizeShock = 1.0 + nuclearProx * 0.26;
+          // Warm continuous K/G-giant nuclear bulge gradient rising smoothly into r=0
+          float nuclearProx = 1.0 - smoothstep(0.0, 0.22, rNormGal);
+          float coreTemp = mix(3400.0, 5200.0, clamp(nuclearProx * 0.7 + (baseTemp - 2500.0) / 14000.0 * 0.3, 0.0, 1.0));
+          starCol = mix(starCol, blackbodyColor(coreTemp), nuclearProx * 0.58);
+          effTemp = mix(effTemp, coreTemp, nuclearProx * 0.45);
+          sizeShock = 1.0 + nuclearProx * 0.24;
         }
 
         vColor = starCol;
@@ -979,18 +1021,25 @@ export const MAX_POST_LENSES = 16;
 
 export function createGravitationalLensingPassShader() {
   const initialLenses: THREE.Vector4[] = [];
+  const initialLensDepths: THREE.Vector4[] = [];
   for (let i = 0; i < MAX_POST_LENSES; i += 1) {
     initialLenses.push(new THREE.Vector4(-10, -10, 0, 0));
+    initialLensDepths.push(new THREE.Vector4(1e9, 0, 0, 0));
   }
 
   return {
     uniforms: {
       tDiffuse: { value: null },
+      tDepth: { value: null },
       uEnabled: { value: 1.0 },
+      uHasDepth: { value: 0.0 },
+      uCameraNear: { value: 0.04 },
+      uCameraFar: { value: 38000.0 },
       uAspect: { value: 1.77 },
       uStrength: { value: 1.15 },
       uLensCount: { value: 0 },
       uLenses: { value: initialLenses }, // x, y: screen UV, z: thetaE_uv, w: bCrit_uv (2.598 * r_s)
+      uLensDepths: { value: initialLensDepths }, // x: linear view dist, y: r_s, z: 0, w: 0
     },
     vertexShader: `
       varying vec2 vUv;
@@ -1001,13 +1050,23 @@ export function createGravitationalLensingPassShader() {
     `,
     fragmentShader: `
       uniform sampler2D tDiffuse;
+      uniform sampler2D tDepth;
       uniform float uEnabled;
+      uniform float uHasDepth;
+      uniform float uCameraNear;
+      uniform float uCameraFar;
       uniform float uAspect;
       uniform float uStrength;
       uniform int uLensCount;
       uniform vec4 uLenses[${MAX_POST_LENSES}];
+      uniform vec4 uLensDepths[${MAX_POST_LENSES}];
 
       varying vec2 vUv;
+
+      float linearizeDepth(float d) {
+        float zNdc = d * 2.0 - 1.0;
+        return (2.0 * uCameraNear * uCameraFar) / max(1e-6, uCameraFar + uCameraNear - zNdc * (uCameraFar - uCameraNear));
+      }
 
       void main() {
         if (uEnabled < 0.5 || uLensCount <= 0) {
@@ -1019,12 +1078,23 @@ export function createGravitationalLensingPassShader() {
         vec2 aspectScale = vec2(uAspect, 1.0);
         vec2 totalDeflect = vec2(0.0);
         float shadowMask = 1.0;
+        float nearestActiveLensDist = 1e9;
+        float nearestActiveGuard = 0.0;
+
+        float fragDist = uCameraFar;
+        if (uHasDepth > 0.5) {
+          float rawD = texture2D(tDepth, uv).r;
+          fragDist = rawD >= 0.99999 ? uCameraFar : linearizeDepth(rawD);
+        }
 
         for (int i = 0; i < ${MAX_POST_LENSES}; i++) {
           if (i >= uLensCount) break;
           vec4 lens = uLenses[i];
+          vec4 lDepth = uLensDepths[i];
           float rE = lens.z;
           float bCrit = lens.w;
+          float lensDist = lDepth.x;
+          float lensRs = lDepth.y;
           if (rE <= 0.0001) continue;
 
           vec2 delta = (uv - lens.xy) * aspectScale;
@@ -1032,6 +1102,19 @@ export function createGravitationalLensingPassShader() {
           float maxRange = rE * 6.0;
 
           if (b < maxRange) {
+            // Strict GR causality: NEVER distort or darken the lens itself or anything strictly in front of it
+            float guard = max(lensRs * 1.15, lensDist * 0.008);
+            bool isBehindLens = uHasDepth < 0.5 || fragDist > (lensDist + guard);
+
+            if (!isBehindLens) {
+              continue;
+            }
+
+            if (lensDist < nearestActiveLensDist) {
+              nearestActiveLensDist = lensDist;
+              nearestActiveGuard = guard;
+            }
+
             // Exact Schwarzschild critical impact parameter capture shadow (b_c = 3*sqrt(3)/2 * r_s)
             if (bCrit > 0.0008) {
               float capture = smoothstep(bCrit * 0.94, bCrit * 1.04, b);
@@ -1047,7 +1130,22 @@ export function createGravitationalLensingPassShader() {
           }
         }
 
+        if (dot(totalDeflect, totalDeflect) <= 1e-10 && shadowMask >= 0.999) {
+          gl_FragColor = texture2D(tDiffuse, uv);
+          return;
+        }
+
         vec2 sampleUv = clamp(uv - totalDeflect / aspectScale, vec2(0.001), vec2(0.999));
+
+        // Second-side causality check: never pull foreground pixels or the lens disk itself into the Einstein ring
+        if (uHasDepth > 0.5 && nearestActiveLensDist < 1e8) {
+          float sRaw = texture2D(tDepth, sampleUv).r;
+          float sampleDist = sRaw >= 0.99999 ? uCameraFar : linearizeDepth(sRaw);
+          if (sampleDist <= nearestActiveLensDist + nearestActiveGuard) {
+            sampleUv = uv;
+          }
+        }
+
         vec4 lensedTex = texture2D(tDiffuse, sampleUv);
         gl_FragColor = vec4(lensedTex.rgb * shadowMask, lensedTex.a);
       }
@@ -1437,10 +1535,20 @@ export function createMobileImpostorMaterial(atlas: GalaxyImpostorAtlas): THREE.
 const planetTexCache = new Map<string, THREE.CanvasTexture>();
 let cachedRingTexture: THREE.CanvasTexture | null = null;
 
-export function getPlanetAlbedoTexture(planetType: PlanetType, colorHex: string): THREE.CanvasTexture {
+export function getPlanetAlbedoTexture(
+  planetType: PlanetType,
+  colorHex: string,
+  maxAnisotropy = 4
+): THREE.CanvasTexture {
   const key = `${planetType}_${colorHex.toLowerCase()}`;
   const existing = planetTexCache.get(key);
-  if (existing) return existing;
+  if (existing) {
+    if (existing.anisotropy < maxAnisotropy) {
+      existing.anisotropy = Math.max(1, maxAnisotropy);
+      existing.needsUpdate = true;
+    }
+    return existing;
+  }
 
   if (planetTexCache.size > 48) {
     const firstKey = planetTexCache.keys().next().value;
@@ -1450,16 +1558,17 @@ export function getPlanetAlbedoTexture(planetType: PlanetType, colorHex: string)
     }
   }
 
-  const w = 128;
-  const h = 64;
+  const w = 512;
+  const h = 256;
   const canvas = document.createElement('canvas');
   canvas.width = w;
   canvas.height = h;
   const ctx = canvas.getContext('2d')!;
 
   const base = new THREE.Color(colorHex);
-  const dark = base.clone().multiplyScalar(0.58);
-  const light = base.clone().lerp(new THREE.Color(0xffffff), 0.32);
+  const dark = base.clone().multiplyScalar(0.54);
+  const midDark = base.clone().multiplyScalar(0.78);
+  const light = base.clone().lerp(new THREE.Color(0xffffff), 0.34);
 
   ctx.fillStyle = `#${base.getHexString()}`;
   ctx.fillRect(0, 0, w, h);
@@ -1472,38 +1581,83 @@ export function getPlanetAlbedoTexture(planetType: PlanetType, colorHex: string)
   };
 
   if (planetType === 'gas_giant' || planetType === 'ice_giant') {
-    for (let y = 0; y < h; y += 2) {
-      const bandMix = 0.5 + 0.5 * Math.sin(y * 0.35 + rand() * 0.6);
-      const col = dark.clone().lerp(light, bandMix);
-      ctx.fillStyle = `rgba(${Math.round(col.r * 255)}, ${Math.round(col.g * 255)}, ${Math.round(col.b * 255)}, 0.72)`;
-      ctx.fillRect(0, y, w, 2);
+    const bandCount = planetType === 'gas_giant' ? 42 : 26;
+    for (let y = 0; y < h; y += 1) {
+      const lat = (y / h) * Math.PI * 2;
+      const bandMix =
+        0.5 +
+        0.36 * Math.sin(lat * (bandCount * 0.5) + rand() * 0.08) +
+        0.14 * Math.cos(lat * bandCount * 0.85);
+      const col = dark.clone().lerp(light, THREE.MathUtils.clamp(bandMix, 0, 1));
+      ctx.fillStyle = `rgba(${Math.round(col.r * 255)}, ${Math.round(col.g * 255)}, ${Math.round(col.b * 255)}, 0.78)`;
+      ctx.fillRect(0, y, w, 1);
     }
-    ctx.fillStyle = `rgba(${Math.round(light.r * 255)}, ${Math.round(light.g * 255)}, ${Math.round(light.b * 255)}, 0.65)`;
-    ctx.beginPath();
-    ctx.ellipse(w * 0.62, h * 0.58, 12, 6, 0, 0, Math.PI * 2);
-    ctx.fill();
-  } else if (planetType === 'ocean') {
-    for (let i = 0; i < 18; i += 1) {
-      ctx.fillStyle = `rgba(52, 168, 108, ${0.42 + rand() * 0.35})`;
+    for (let s = 0; s < 14; s += 1) {
+      const sy = h * (0.14 + rand() * 0.72);
+      const sw = 28 + rand() * 110;
+      const sh = 4 + rand() * 10;
+      ctx.fillStyle = `rgba(${Math.round(light.r * 255)}, ${Math.round(light.g * 255)}, ${Math.round(light.b * 255)}, ${0.14 + rand() * 0.22})`;
       ctx.beginPath();
-      ctx.ellipse(rand() * w, 10 + rand() * (h - 20), 6 + rand() * 14, 4 + rand() * 8, rand() * Math.PI, 0, Math.PI * 2);
+      ctx.ellipse(rand() * w, sy, sw, sh, 0, 0, Math.PI * 2);
       ctx.fill();
     }
-    for (let i = 0; i < 16; i += 1) {
-      ctx.fillStyle = 'rgba(255, 255, 255, 0.36)';
-      ctx.fillRect(rand() * w, rand() * h, 14 + rand() * 24, 2);
+    // Signature anticyclonic storm oval
+    const stormColor = planetType === 'gas_giant' ? new THREE.Color('#E89A68') : light;
+    ctx.fillStyle = `rgba(${Math.round(stormColor.r * 255)}, ${Math.round(stormColor.g * 255)}, ${Math.round(stormColor.b * 255)}, 0.62)`;
+    ctx.beginPath();
+    ctx.ellipse(w * 0.62, h * 0.58, 34, 15, 0, 0, Math.PI * 2);
+    ctx.fill();
+  } else if (planetType === 'ocean') {
+    for (let i = 0; i < 48; i += 1) {
+      const cx = rand() * w;
+      const cy = 22 + rand() * (h - 44);
+      const rx = 14 + rand() * 44;
+      const ry = 10 + rand() * 26;
+      const grad = ctx.createRadialGradient(cx, cy, rx * 0.1, cx, cy, rx);
+      grad.addColorStop(0, `rgba(48, 138, 78, ${0.72 + rand() * 0.24})`);
+      grad.addColorStop(0.65, `rgba(88, 162, 102, ${0.46 + rand() * 0.25})`);
+      grad.addColorStop(1, 'rgba(30, 96, 128, 0.0)');
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.ellipse(cx, cy, rx, ry, rand() * Math.PI, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    // Polar caps
+    ctx.fillStyle = 'rgba(226, 240, 250, 0.72)';
+    ctx.fillRect(0, 0, w, 14);
+    ctx.fillRect(0, h - 14, w, 14);
+    for (let i = 0; i < 44; i += 1) {
+      ctx.fillStyle = `rgba(255, 255, 255, ${0.18 + rand() * 0.22})`;
+      ctx.beginPath();
+      ctx.ellipse(rand() * w, rand() * h, 24 + rand() * 58, 4 + rand() * 9, (rand() - 0.5) * 0.2, 0, Math.PI * 2);
+      ctx.fill();
     }
   } else {
-    for (let i = 0; i < 36; i += 1) {
+    for (let i = 0; i < 120; i += 1) {
       const cx = rand() * w;
       const cy = rand() * h;
-      const r = 2 + rand() * 6;
-      ctx.fillStyle =
-        rand() < 0.5
-          ? `rgba(${Math.round(dark.r * 255)}, ${Math.round(dark.g * 255)}, ${Math.round(dark.b * 255)}, 0.5)`
-          : `rgba(${Math.round(light.r * 255)}, ${Math.round(light.g * 255)}, ${Math.round(light.b * 255)}, 0.35)`;
+      const r = 6 + rand() * 28;
+      const tone = rand() < 0.45 ? dark : rand() < 0.8 ? midDark : light;
+      const grad = ctx.createRadialGradient(cx, cy, r * 0.08, cx, cy, r);
+      grad.addColorStop(0, `rgba(${Math.round(tone.r * 255)}, ${Math.round(tone.g * 255)}, ${Math.round(tone.b * 255)}, 0.44)`);
+      grad.addColorStop(1, `rgba(${Math.round(tone.r * 255)}, ${Math.round(tone.g * 255)}, ${Math.round(tone.b * 255)}, 0.0)`);
+      ctx.fillStyle = grad;
       ctx.beginPath();
       ctx.arc(cx, cy, r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    for (let c = 0; c < 65; c += 1) {
+      const cx = rand() * w;
+      const cy = 12 + rand() * (h - 24);
+      const r = 3 + rand() * 11;
+      ctx.strokeStyle = `rgba(${Math.round(light.r * 255)}, ${Math.round(light.g * 255)}, ${Math.round(light.b * 255)}, 0.28)`;
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.arc(cx, cy, r, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.fillStyle = `rgba(${Math.round(dark.r * 255)}, ${Math.round(dark.g * 255)}, ${Math.round(dark.b * 255)}, 0.32)`;
+      ctx.beginPath();
+      ctx.arc(cx, cy, r * 0.72, 0, Math.PI * 2);
       ctx.fill();
     }
   }
@@ -1511,6 +1665,10 @@ export function getPlanetAlbedoTexture(planetType: PlanetType, colorHex: string)
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
   tex.wrapS = THREE.RepeatWrapping;
+  tex.generateMipmaps = true;
+  tex.minFilter = THREE.LinearMipmapLinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  tex.anisotropy = Math.max(1, maxAnisotropy);
   planetTexCache.set(key, tex);
   return tex;
 }
@@ -1542,8 +1700,10 @@ export function createStarSurfaceMaterial(colorHex: string): THREE.ShaderMateria
       uTime: { value: 0 },
       uColor: { value: new THREE.Color(colorHex) },
       uOpacity: { value: 1.0 },
-      uIntensity: { value: 1.75 },
+      uIntensity: { value: 1.65 },
       uTemp: { value: 5780.0 },
+      uIsGiant: { value: 0.0 },
+      uIsWhiteDwarf: { value: 0.0 },
       uWavelengthMask: { value: 1.0 },
       uFalseColorMode: { value: 1.0 },
     },
@@ -1566,6 +1726,8 @@ export function createStarSurfaceMaterial(colorHex: string): THREE.ShaderMateria
       uniform float uOpacity;
       uniform float uIntensity;
       uniform float uTemp;
+      uniform float uIsGiant;
+      uniform float uIsWhiteDwarf;
       uniform float uWavelengthMask;
       uniform float uFalseColorMode;
 
@@ -1574,6 +1736,7 @@ export function createStarSurfaceMaterial(colorHex: string): THREE.ShaderMateria
       varying vec3 vViewDir;
 
       ${HAS_BAND_GLSL}
+      ${BLACKBODY_GLSL}
 
       float hash(vec3 p) {
         p = fract(p * 0.3183099 + 0.1);
@@ -1594,11 +1757,14 @@ export function createStarSurfaceMaterial(colorHex: string): THREE.ShaderMateria
       }
 
       void main() {
-        vec3 p = normalize(vLocalPos) * 4.2 + vec3(uTime * 0.35, uTime * 0.21, -uTime * 0.28);
+        float cellScale = uIsGiant > 0.5 ? 2.5 : uIsWhiteDwarf > 0.5 ? 8.0 : 4.2;
+        float speed = uIsGiant > 0.5 ? 0.18 : 0.35;
+        vec3 p = normalize(vLocalPos) * cellScale + vec3(uTime * speed, uTime * speed * 0.6, -uTime * speed * 0.8);
         float n = noise(p) * 0.65 + noise(p * 2.3) * 0.35;
         float ndotv = max(0.0, dot(normalize(vNormal), normalize(vViewDir)));
-        float limb = pow(ndotv, 0.48);
-        float flare = smoothstep(0.58, 0.92, n) * 0.55;
+        float limbPow = uIsGiant > 0.5 ? 0.72 : uIsWhiteDwarf > 0.5 ? 0.32 : 0.52;
+        float limb = pow(ndotv, limbPow);
+        float flare = smoothstep(uIsGiant > 0.5 ? 0.42 : 0.58, 0.92, n) * (uIsGiant > 0.5 ? 0.85 : 0.55);
 
         bool isBD = uTemp > 10.0 && uTemp < 2300.0;
         bool isCoolM = uTemp >= 2300.0 && uTemp < 3700.0;
@@ -1606,15 +1772,18 @@ export function createStarSurfaceMaterial(colorHex: string): THREE.ShaderMateria
         bool hasOpt = hasBand(uWavelengthMask, 1.0);
         bool hasIR = hasBand(uWavelengthMask, 2.0);
 
+        vec3 spectralBase = uTemp > 10.0 ? mix(uColor, blackbodyColor(uTemp), 0.78) : uColor;
         vec3 accumTint = vec3(0.0);
         float accumW = 0.0;
 
-        // Optical preserves true spectral color; brown dwarfs remain SOLID, OPAQUE dark crimson-rust photospheres
+        // Optical preserves vivid continuous blackbody colors; brown dwarfs stay SOLID & OPAQUE
         if (hasOpt) {
-          float w = isBD ? 0.92 : isCoolM ? 0.95 : 1.0;
+          float w = isBD ? 0.95 : isCoolM ? 0.96 : 1.0;
           vec3 optCol = isBD
-            ? mix(uColor * 0.45, uColor * 1.15, smoothstep(0.2, 0.85, n))
-            : uColor;
+            ? mix(spectralBase * 0.42, spectralBase * 1.15, smoothstep(0.2, 0.85, n))
+            : uIsGiant > 0.5
+            ? mix(spectralBase * 0.55, spectralBase * 1.25, smoothstep(0.25, 0.88, n))
+            : spectralBase;
           accumTint += optCol * w;
           accumW += w;
         }
@@ -1635,7 +1804,7 @@ export function createStarSurfaceMaterial(colorHex: string): THREE.ShaderMateria
           accumW += w;
         }
         if (hasBand(uWavelengthMask, 8.0)) {
-          float w = uTemp > 100000.0 ? 1.45 : 0.24;
+          float w = uTemp > 100000.0 ? 1.45 : uIsWhiteDwarf > 0.5 ? 0.85 : 0.24;
           vec3 xCol = useFalse
             ? mix(vec3(0.25, 0.6, 1.0), vec3(0.95, 0.98, 1.0), flare)
             : vec3(mix(0.55, 1.0, flare));
@@ -1664,17 +1833,68 @@ export function createStarSurfaceMaterial(colorHex: string): THREE.ShaderMateria
         // Solid photospheres (especially brown dwarfs) are NEVER translucent
         float alphaMul = (hasOpt || hasIR || isBD) ? 1.0 : clamp(accumW / pow(bandCount, 0.4), 0.35, 1.0);
 
-        float coreMix = isBD ? (0.04 + flare * 0.18) : (0.38 + flare * 0.42);
-        vec3 hotCore = mix(tint * (isBD ? 0.78 : 0.85), vec3(1.0, 0.99, 0.96), coreMix);
-        float bdInten = isBD && !hasIR ? 0.92 : 1.0;
-        float inten = uIntensity * bdInten * clamp(0.52 + accumW / bandCount, 0.42, 1.4);
+        // Keep white-wash subtle so K/M/red giants stay vivid red-orange & O/B stay vivid blue-white
+        float coreMix = isBD ? (0.02 + flare * 0.10) : uIsWhiteDwarf > 0.5 ? (0.18 + flare * 0.22) : (0.06 + flare * 0.18);
+        vec3 hotCore = mix(tint, vec3(1.0, 0.99, 0.97), coreMix);
+        float bdInten = isBD && !hasIR ? 0.94 : 1.0;
+        float inten = uIntensity * bdInten * clamp(0.48 + accumW / bandCount * 0.78, 0.42, 1.28);
         float limbProfile = isBD ? pow(ndotv, 0.62) : limb;
-        vec3 finalCol = hotCore * ((isBD ? 0.48 : 0.82) + limbProfile * 0.72 + flare * (isBD ? 0.45 : 1.0)) * inten;
+        vec3 finalCol = hotCore * ((isBD ? 0.48 : 0.68) + limbProfile * 0.66 + flare * (isBD ? 0.35 : 0.72)) * inten;
         gl_FragColor = vec4(finalCol, clamp(uOpacity * alphaMul, 0.0, 1.0));
       }
     `,
     transparent: true,
     depthWrite: true,
+  });
+}
+
+/**
+ * Distant Planet Beacon Dots (reflected starlight points for real-ratio tiny planets)
+ */
+export function createPlanetBeaconMaterial(): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    uniforms: {
+      uPixelRatio: { value: 1.0 },
+      uOpacity: { value: 1.0 },
+    },
+    vertexShader: `
+      attribute float aSize;
+      attribute float aAlpha;
+      varying vec3 vColor;
+      varying float vAlpha;
+      uniform float uPixelRatio;
+      void main() {
+        vColor = color;
+        vAlpha = aAlpha;
+        if (aAlpha <= 0.01) {
+          gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+          gl_PointSize = 0.0;
+          return;
+        }
+        vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
+        float dist = max(0.05, -mvPos.z);
+        gl_PointSize = clamp(aSize * uPixelRatio * (1.8 / sqrt(dist)), 2.2 * uPixelRatio, 6.2 * uPixelRatio);
+        gl_Position = projectionMatrix * mvPos;
+      }
+    `,
+    fragmentShader: `
+      varying vec3 vColor;
+      varying float vAlpha;
+      uniform float uOpacity;
+      void main() {
+        vec2 uv = gl_PointCoord - vec2(0.5);
+        float r2 = dot(uv, uv) * 4.0;
+        if (r2 > 1.0) discard;
+        float core = exp(-r2 * 6.5);
+        float halo = exp(-r2 * 2.2) * 0.38;
+        vec3 col = mix(vColor, vec3(1.0), core * 0.25) * 1.45;
+        gl_FragColor = vec4(col, (core + halo) * vAlpha * uOpacity);
+      }
+    `,
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    vertexColors: true,
   });
 }
 
@@ -1934,8 +2154,12 @@ export function createPlanetTerrainMaterial(): THREE.ShaderMaterial {
       uSeed: { value: 1.0 },
       uPlanetType: { value: 0 }, // 0=rocky, 1=ocean, 2=gas_giant, 3=ice_giant, 4=desert
       uBaseColor: { value: new THREE.Color('#94A3B8') },
+      uCamLocalPos: { value: new THREE.Vector3(0, 0, 3) },
       uSunDir: { value: new THREE.Vector3(1, 0.2, 0).normalize() },
       uSunColor: { value: new THREE.Color('#FFF7E6') },
+      uSunDir2: { value: new THREE.Vector3(-1, 0.1, 0).normalize() },
+      uSunColor2: { value: new THREE.Color('#FFD1A0') },
+      uSunWeight2: { value: 0.0 },
       uScatterColor: { value: new THREE.Color('#38BDF8') },
       uHorizonColor: { value: new THREE.Color('#F59E0B') },
       uTotalPressure: { value: 1.0 },
@@ -1999,8 +2223,12 @@ export function createPlanetTerrainMaterial(): THREE.ShaderMaterial {
       uniform float uSeed;
       uniform float uPlanetType;
       uniform vec3 uBaseColor;
+      uniform vec3 uCamLocalPos;
       uniform vec3 uSunDir;
       uniform vec3 uSunColor;
+      uniform vec3 uSunDir2;
+      uniform vec3 uSunColor2;
+      uniform float uSunWeight2;
       uniform vec3 uScatterColor;
       uniform vec3 uHorizonColor;
       uniform float uTotalPressure;
@@ -2026,7 +2254,8 @@ export function createPlanetTerrainMaterial(): THREE.ShaderMaterial {
       void main() {
         vec3 N = normalize(vWorldNormal);
         vec3 L = normalize(uSunDir);
-        vec3 V = normalize(cameraPosition - vWorldPos);
+        vec3 L2 = normalize(uSunDir2);
+        vec3 V = normalize(uCamLocalPos - vWorldPos);
         vec3 unitP = normalize(vUnitPos);
         vec3 worldUnit = normalize(vWorldUnitPos);
 
@@ -2168,7 +2397,7 @@ export function createPlanetTerrainMaterial(): THREE.ShaderMaterial {
           albedo = terrainCol;
         }
 
-        // Physical Lighting + Real-Time Projected Cloud Shadows + Twilight Terminator
+        // Physical Lighting + Real-Time Projected Cloud Shadows + Twilight Terminator + Optional Binary 2nd Sun
         float ndotl = dot(N, L);
         float diffuse = smoothstep(-0.08, 0.92, ndotl);
 
@@ -2201,9 +2430,19 @@ export function createPlanetTerrainMaterial(): THREE.ShaderMaterial {
         vec3 lit = ambient + albedo * uSunColor * diffuse * 1.18 * cloudShadow + uSunColor * spec;
         lit += albedo * uHorizonColor * twilight * 0.34;
 
+        // Secondary binary companion sun contribution
+        if (uSunWeight2 > 0.005) {
+          float ndotl2 = dot(N, L2);
+          float diff2 = smoothstep(-0.08, 0.92, ndotl2);
+          vec3 H2 = normalize(L2 + V);
+          float spec2 = pow(max(0.0, dot(N, H2)), shininess) * specStrength * smoothstep(-0.02, 0.25, ndotl2);
+          float twi2 = exp(-pow((ndotl2 + 0.02) * 5.2, 2.0)) * smoothstep(0.0, 0.25, uTotalPressure);
+          lit += (albedo * uSunColor2 * diff2 * 1.05 + uSunColor2 * spec2 + albedo * uHorizonColor * twi2 * 0.24) * uSunWeight2;
+        }
+
         float ndotv = max(0.0, dot(N, V));
         float atmoScale = smoothstep(0.0, 0.3, uTotalPressure) * clamp(0.45 + 0.35 * log(1.0 + uTotalPressure), 0.35, 1.1);
-        float fresnel = pow(1.0 - ndotv, 2.75) * atmoScale * smoothstep(-0.22, 0.45, ndotl);
+        float fresnel = pow(1.0 - ndotv, 2.75) * atmoScale * smoothstep(-0.22, 0.45, max(ndotl, uSunWeight2 > 0.05 ? dot(N, L2) : -1.0));
         vec3 finalCol = mix(lit, uScatterColor * 1.15, clamp(fresnel * 0.65, 0.0, 0.65)) + emissive;
 
         gl_FragColor = vec4(finalCol, 1.0);
@@ -2224,6 +2463,9 @@ export function createPlanetCloudMaterial(): THREE.ShaderMaterial {
       uTotalPressure: { value: 1.0 },
       uSunDir: { value: new THREE.Vector3(1, 0.2, 0).normalize() },
       uSunColor: { value: new THREE.Color('#FFF7E6') },
+      uSunDir2: { value: new THREE.Vector3(-1, 0.1, 0).normalize() },
+      uSunColor2: { value: new THREE.Color('#FFD1A0') },
+      uSunWeight2: { value: 0.0 },
       uCloudColor: { value: new THREE.Color('#F1F5F9') },
       uHorizonColor: { value: new THREE.Color('#F59E0B') },
       uInsideSurface: { value: 0.0 },
@@ -2248,6 +2490,9 @@ export function createPlanetCloudMaterial(): THREE.ShaderMaterial {
       uniform float uTotalPressure;
       uniform vec3 uSunDir;
       uniform vec3 uSunColor;
+      uniform vec3 uSunDir2;
+      uniform vec3 uSunColor2;
+      uniform float uSunWeight2;
       uniform vec3 uCloudColor;
       uniform vec3 uHorizonColor;
       uniform float uInsideSurface;
@@ -2276,10 +2521,17 @@ export function createPlanetCloudMaterial(): THREE.ShaderMaterial {
         float dayLit = smoothstep(-0.18, 0.45, ndotl);
         float twilight = exp(-pow((ndotl + 0.04) * 5.0, 2.0));
 
-        // On night side during surface sky view, keep cloud alpha low so stars/galaxies shine through clearly
-        float nightAlphaFade = uInsideSurface > 0.5 ? mix(0.16, 1.0, dayLit) : mix(0.32, 1.0, dayLit);
+        float combinedDay = dayLit;
         vec3 col = uCloudColor * uSunColor * (0.04 + 0.98 * dayLit) + uHorizonColor * twilight * 0.42;
+        if (uSunWeight2 > 0.005) {
+          float ndotl2 = dot(N, normalize(uSunDir2));
+          float day2 = smoothstep(-0.18, 0.45, ndotl2);
+          float twi2 = exp(-pow((ndotl2 + 0.04) * 5.0, 2.0));
+          col += (uCloudColor * uSunColor2 * day2 * 0.85 + uHorizonColor * twi2 * 0.28) * uSunWeight2;
+          combinedDay = max(combinedDay, day2 * uSunWeight2);
+        }
 
+        float nightAlphaFade = uInsideSurface > 0.5 ? mix(0.16, 1.0, combinedDay) : mix(0.32, 1.0, combinedDay);
         gl_FragColor = vec4(col, cloudAlpha * nightAlphaFade * (uInsideSurface > 0.5 ? 0.68 : 0.88));
       }
     `,
@@ -2295,9 +2547,12 @@ export function createPlanetCloudMaterial(): THREE.ShaderMaterial {
 export function createPlanetAtmosphereDomeMaterial(isInnerSky: boolean): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
     uniforms: {
-      uPlanetCenter: { value: new THREE.Vector3(0, 0, 0) },
+      uCamLocalPos: { value: new THREE.Vector3(0, 0, 3) },
       uSunDir: { value: new THREE.Vector3(1, 0.2, 0).normalize() },
       uSunColor: { value: new THREE.Color('#FFF7E6') },
+      uSunDir2: { value: new THREE.Vector3(-1, 0.1, 0).normalize() },
+      uSunColor2: { value: new THREE.Color('#FFD1A0') },
+      uSunWeight2: { value: 0.0 },
       uScatterColor: { value: new THREE.Color('#38BDF8') },
       uHorizonColor: { value: new THREE.Color('#F59E0B') },
       uTotalPressure: { value: 1.0 },
@@ -2315,9 +2570,12 @@ export function createPlanetAtmosphereDomeMaterial(isInnerSky: boolean): THREE.S
     `,
     fragmentShader: isInnerSky
       ? `
-        uniform vec3 uPlanetCenter;
+        uniform vec3 uCamLocalPos;
         uniform vec3 uSunDir;
         uniform vec3 uSunColor;
+        uniform vec3 uSunDir2;
+        uniform vec3 uSunColor2;
+        uniform float uSunWeight2;
         uniform vec3 uScatterColor;
         uniform vec3 uHorizonColor;
         uniform float uTotalPressure;
@@ -2330,8 +2588,8 @@ export function createPlanetAtmosphereDomeMaterial(isInnerSky: boolean): THREE.S
           float pVis = smoothstep(0.0, 0.18, uTotalPressure);
           if (pVis <= 0.005) discard;
 
-          vec3 obsUp = normalize(cameraPosition - uPlanetCenter);
-          vec3 rayDir = normalize(vWorldPos - cameraPosition);
+          vec3 obsUp = normalize(uCamLocalPos);
+          vec3 rayDir = normalize(vWorldPos - uCamLocalPos);
           vec3 L = normalize(uSunDir);
 
           float rayUp = clamp(dot(rayDir, obsUp), -0.25, 1.0);
@@ -2350,17 +2608,34 @@ export function createPlanetAtmosphereDomeMaterial(isInnerSky: boolean): THREE.S
           skyCol += uHorizonColor * twilightFactor * (0.45 + 0.65 * horizonBand);
           skyCol += uSunColor * mieHalo * smoothstep(-0.18, 0.15, sunElev) * 0.72;
 
-          // Keep zenith transparent at night and translucent in thin air so galaxies & stars pierce through!
+          float maxDay = dayFactor;
+          float maxTwi = twilightFactor;
+          if (uSunWeight2 > 0.005) {
+            vec3 L2 = normalize(uSunDir2);
+            float se2 = dot(obsUp, L2);
+            float d2 = smoothstep(-0.22, 0.28, se2);
+            float t2 = exp(-pow((se2 + 0.03) * 5.2, 2.0));
+            float cs2 = max(0.0, dot(rayDir, L2));
+            float mie2 = pow(cs2, 12.0) * 0.55 + pow(cs2, 96.0) * 0.75;
+            skyCol += (mix(zenithSky, horizonSky, horizonBand) * d2 * uSunColor2 + uHorizonColor * t2 * (0.35 + 0.55 * horizonBand) + uSunColor2 * mie2 * smoothstep(-0.18, 0.15, se2) * 0.65) * uSunWeight2;
+            maxDay = max(maxDay, d2 * uSunWeight2);
+            maxTwi = max(maxTwi, t2 * uSunWeight2);
+          }
+
           float zenithClear = mix(0.38, 0.82, clamp(uTotalPressure * 0.55 + uHazeDensity * 0.5, 0.0, 1.0));
-          float skyAlpha = mix(zenithClear, 0.95, horizonBand) * (0.04 + 0.96 * max(dayFactor, twilightFactor * 0.72)) * pVis;
+          float skyAlpha = mix(zenithClear, 0.95, horizonBand) * (0.04 + 0.96 * max(maxDay, maxTwi * 0.72)) * pVis;
           if (skyAlpha < 0.01) discard;
 
           gl_FragColor = vec4(skyCol, clamp(skyAlpha, 0.0, 0.94));
         }
       `
       : `
+        uniform vec3 uCamLocalPos;
         uniform vec3 uSunDir;
         uniform vec3 uSunColor;
+        uniform vec3 uSunDir2;
+        uniform vec3 uSunColor2;
+        uniform float uSunWeight2;
         uniform vec3 uScatterColor;
         uniform vec3 uHorizonColor;
         uniform float uTotalPressure;
@@ -2374,7 +2649,7 @@ export function createPlanetAtmosphereDomeMaterial(isInnerSky: boolean): THREE.S
           if (pVis <= 0.005) discard;
 
           vec3 N = normalize(vWorldNormal);
-          vec3 V = normalize(cameraPosition - vWorldPos);
+          vec3 V = normalize(uCamLocalPos - vWorldPos);
           vec3 L = normalize(uSunDir);
 
           float ndotv = max(0.0, dot(N, V));
@@ -2385,7 +2660,16 @@ export function createPlanetAtmosphereDomeMaterial(isInnerSky: boolean): THREE.S
 
           float thickBoost = clamp(0.65 + 0.35 * log(1.0 + uTotalPressure) + uHazeDensity * 0.5, 0.4, 1.35);
           vec3 col = mix(uScatterColor, uHorizonColor, twilight * 0.72) * uSunColor * 1.25;
-          float alpha = limb * (daySide * 0.78 + twilight * 0.45) * pVis * thickBoost;
+          float litWeight = daySide * 0.78 + twilight * 0.45;
+          if (uSunWeight2 > 0.005) {
+            float ndotl2 = dot(N, normalize(uSunDir2));
+            float d2 = smoothstep(-0.28, 0.48, ndotl2);
+            float t2 = exp(-pow((ndotl2 + 0.04) * 5.0, 2.0));
+            col += mix(uScatterColor, uHorizonColor, t2 * 0.72) * uSunColor2 * (d2 * 0.7 + t2 * 0.38) * uSunWeight2;
+            litWeight = max(litWeight, (d2 * 0.65 + t2 * 0.35) * uSunWeight2);
+          }
+
+          float alpha = limb * litWeight * pVis * thickBoost;
           if (alpha < 0.008) discard;
 
           gl_FragColor = vec4(col, clamp(alpha, 0.0, 0.92));

@@ -72,6 +72,8 @@ interface InspectorPanelProps {
   onUpdateGalaxy: (id: string, patch: GalaxyUpdatePatch) => void;
   onTriggerStarFormation: (galaxyId: string) => void;
   onSelectStarFromGalaxy: (starId: string) => void;
+  onAddCompanionStar?: (starId: string) => void;
+  onSeparateBinaryStar?: (starId: string) => void;
   onFocus: (zoomOverride?: number) => void;
   onTriggerSupernova: () => void;
   onDelete: () => void;
@@ -81,6 +83,7 @@ interface InspectorPanelProps {
 const EVOLUTION_STAGES: EvolutionStage[] = [
   'main_sequence',
   'red_giant',
+  'supergiant',
   'supernova',
   'white_dwarf',
   'neutron_star',
@@ -253,6 +256,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   onUpdateGalaxy,
   onTriggerStarFormation,
   onSelectStarFromGalaxy,
+  onAddCompanionStar,
+  onSeparateBinaryStar,
   onFocus,
   onTriggerSupernova,
   onDelete,
@@ -1288,6 +1293,59 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 </option>
               ))}
             </select>
+          </div>
+
+          <div className="pt-1 border-t border-slate-800/70">
+            <div className="flex items-center justify-between mb-1.5">
+              <span className="text-slate-400">쌍성계</span>
+              {inspected.binaryPartnerId ? (
+                <span className="text-[10px] font-mono-tabular text-amber-300">
+                  {inspected.binaryRole === 'primary' ? '주성' : '동반성'}
+                </span>
+              ) : (
+                <span className="text-[10px] text-slate-500">단일 항성</span>
+              )}
+            </div>
+            {inspected.binaryPartnerId ? (
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-[11px] text-slate-300 px-2 py-1 rounded bg-slate-900/70 border border-slate-800">
+                  <span className="truncate">{inspected.binaryPartnerName ?? '동반성'}</span>
+                  {typeof inspected.binarySeparation === 'number' && (
+                    <span className="font-mono-tabular text-[10px] text-slate-400 shrink-0 ml-2">
+                      d={(inspected.binarySeparation * 1000).toFixed(1)}
+                    </span>
+                  )}
+                </div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => onSelectStarFromGalaxy(inspected.binaryPartnerId!)}
+                    className="py-1 rounded-md border border-sky-500/35 bg-sky-500/15 text-sky-200 hover:bg-sky-500/25 text-[11px] transition-colors"
+                  >
+                    동반성 이동
+                  </button>
+                  {onSeparateBinaryStar && (
+                    <button
+                      type="button"
+                      onClick={() => onSeparateBinaryStar(inspected.id)}
+                      className="py-1 rounded-md border border-rose-500/35 bg-rose-500/10 text-rose-200 hover:bg-rose-500/20 text-[11px] transition-colors"
+                    >
+                      쌍성 분리
+                    </button>
+                  )}
+                </div>
+              </div>
+            ) : (
+              onAddCompanionStar && (
+                <button
+                  type="button"
+                  onClick={() => onAddCompanionStar(inspected.id)}
+                  className="w-full py-1.5 rounded-md border border-amber-500/35 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25 text-[11px] transition-colors"
+                >
+                  동반성 추가 (쌍성계 구성)
+                </button>
+              )
+            )}
           </div>
 
           <div>

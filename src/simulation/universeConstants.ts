@@ -32,12 +32,12 @@ export const MAX_TIME_SPEED = 10000;
 export const MIN_CAMERA_DISTANCE = 0.00001;
 export const MAX_CAMERA_DISTANCE = 5400;
 export const SCENE_UNITS_PER_AU = 0.008;
-export const EARTH_RADIUS_SCENE_UNITS = 0.00048;
+export const EARTH_RADIUS_SCENE_UNITS = 0.00009;
 export const PLANET_VISIBILITY_MAX_DIST = 0.56;
 export const MIN_PLANET_SEMI_MAJOR = 0.0016; // 0.20 AU
 export const MAX_PLANET_SEMI_MAJOR = 0.4; // 50.0 AU
-export const MIN_PLANET_RADIUS = 0.00008; // ~0.167 R⊕
-export const MAX_PLANET_RADIUS = 0.009; // ~18.75 R⊕
+export const MIN_PLANET_RADIUS = 0.000018; // ~0.20 R⊕
+export const MAX_PLANET_RADIUS = 0.0022; // ~24.4 R⊕
 export const MIN_ROTATION_PERIOD_HOURS = 1.5;
 export const MAX_ROTATION_PERIOD_HOURS = 100_000;
 export const MIN_PLANET_ANGULAR_SPEED = -32.0;
@@ -66,7 +66,7 @@ export const PLANET_TYPE_PRESETS: Record<PlanetType, PlanetTypeSpec> = {
     id: 'rocky',
     label: '암석형',
     defaultColor: '#94A3B8',
-    defaultRadius: 0.00046,
+    defaultRadius: 0.00009,
     defaultRing: false,
     swatches: ['#94A3B8', '#CBD5E1', '#A8A29E', '#78716C'],
   },
@@ -74,7 +74,7 @@ export const PLANET_TYPE_PRESETS: Record<PlanetType, PlanetTypeSpec> = {
     id: 'ocean',
     label: '해양형',
     defaultColor: '#38BDF8',
-    defaultRadius: 0.00054,
+    defaultRadius: 0.00011,
     defaultRing: false,
     swatches: ['#38BDF8', '#2563EB', '#2DD4BF', '#34D399'],
   },
@@ -82,7 +82,7 @@ export const PLANET_TYPE_PRESETS: Record<PlanetType, PlanetTypeSpec> = {
     id: 'desert',
     label: '사막형',
     defaultColor: '#FB923C',
-    defaultRadius: 0.00048,
+    defaultRadius: 0.000085,
     defaultRing: false,
     swatches: ['#FB923C', '#EA580C', '#F59E0B', '#D97706'],
   },
@@ -90,7 +90,7 @@ export const PLANET_TYPE_PRESETS: Record<PlanetType, PlanetTypeSpec> = {
     id: 'gas_giant',
     label: '가스 거인',
     defaultColor: '#FBBF24',
-    defaultRadius: 0.00105,
+    defaultRadius: 0.00068,
     defaultRing: true,
     swatches: ['#FBBF24', '#FDBA74', '#E2E8F0', '#F87171'],
   },
@@ -98,7 +98,7 @@ export const PLANET_TYPE_PRESETS: Record<PlanetType, PlanetTypeSpec> = {
     id: 'ice_giant',
     label: '얼음 거인',
     defaultColor: '#60A5FA',
-    defaultRadius: 0.00082,
+    defaultRadius: 0.00036,
     defaultRing: true,
     swatches: ['#60A5FA', '#22D3EE', '#818CF8', '#A78BFA'],
   },
@@ -389,6 +389,7 @@ export const STAGE_INDEX: Record<EvolutionStage, number> = {
   white_dwarf: 3,
   neutron_star: 4,
   black_hole: 5,
+  supergiant: 6,
 };
 
 export const INDEX_TO_STAGE: EvolutionStage[] = [
@@ -398,11 +399,13 @@ export const INDEX_TO_STAGE: EvolutionStage[] = [
   'white_dwarf',
   'neutron_star',
   'black_hole',
+  'supergiant',
 ];
 
 export const STAGE_LABELS: Record<EvolutionStage, string> = {
   main_sequence: '주계열성',
   red_giant: '적색거성',
+  supergiant: '초거성',
   supernova: '초신성 폭발',
   white_dwarf: '백색왜성',
   neutron_star: '중성자별',
@@ -422,6 +425,7 @@ export const GALAXY_MORPHOLOGY_LABELS: Record<GalaxyMorphology, string> = {
 
 export const PEN_LABELS: Record<PenToolType, string> = {
   single_star: '단일 항성',
+  binary_star: '쌍성계',
   planetary_system: '행성계',
   black_hole: '블랙홀',
   open_cluster: '산개성단',
@@ -455,34 +459,46 @@ export function temperatureToSpectralClass(kelvin: number): SpectralClass {
   return 'BD';
 }
 
+// Continuous Planckian blackbody color ramp (chroma-preserved for ACES Filmic + bloom)
+const BLACKBODY_STOPS: Array<[number, number, number, number]> = [
+  [700, 108, 22, 28],
+  [1400, 178, 44, 24],
+  [2300, 255, 76, 36],
+  [3000, 255, 106, 48],
+  [3800, 255, 146, 68],
+  [4800, 255, 190, 104],
+  [5800, 255, 228, 162],
+  [6800, 255, 248, 224],
+  [8200, 232, 242, 255],
+  [11000, 182, 212, 255],
+  [17000, 128, 178, 255],
+  [28000, 88, 148, 255],
+  [45000, 62, 122, 255],
+];
+
+export function temperatureToRgbBytes(kelvin: number): [number, number, number] {
+  const t = Math.max(700, Math.min(45000, kelvin));
+  for (let i = 0; i < BLACKBODY_STOPS.length - 1; i += 1) {
+    const a = BLACKBODY_STOPS[i];
+    const b = BLACKBODY_STOPS[i + 1];
+    if (t >= a[0] && t <= b[0]) {
+      const u = (t - a[0]) / (b[0] - a[0]);
+      // Smooth hermite interpolation for zero banding
+      const s = u * u * (3 - 2 * u);
+      return [
+        Math.round(a[1] + (b[1] - a[1]) * s),
+        Math.round(a[2] + (b[2] - a[2]) * s),
+        Math.round(a[3] + (b[3] - a[3]) * s),
+      ];
+    }
+  }
+  const last = BLACKBODY_STOPS[BLACKBODY_STOPS.length - 1];
+  return [last[1], last[2], last[3]];
+}
+
 export function temperatureToColorHex(kelvin: number): string {
-  if (kelvin < 2300) {
-    const u = Math.max(0, Math.min(1, (kelvin - 700) / 1600));
-    const r = Math.round(92 + u * 135);
-    const g = Math.round(28 + u * 54);
-    const b = Math.round(36 + u * 26);
-    return `#${r.toString(16).padStart(2, '0')}${g.toString(16).padStart(2, '0')}${b
-      .toString(16)
-      .padStart(2, '0')}`;
-  }
-
-  const t = Math.max(2300, Math.min(45000, kelvin)) / 100;
-  let r: number;
-  let g: number;
-  let b: number;
-
-  if (t <= 66) {
-    r = 255;
-    g = 99.4708025861 * Math.log(t) - 161.1195681661;
-    b = t <= 19 ? 0 : 138.5177312231 * Math.log(t - 10) - 305.0447927307;
-  } else {
-    r = 329.698727446 * Math.pow(t - 60, -0.1332047592);
-    g = 288.1221695283 * Math.pow(t - 60, -0.0755148492);
-    b = 255;
-  }
-
-  const clamp255 = (v: number) => Math.max(0, Math.min(255, Math.round(v)));
-  const hex = (v: number) => clamp255(v).toString(16).padStart(2, '0');
+  const [r, g, b] = temperatureToRgbBytes(kelvin);
+  const hex = (v: number) => Math.max(0, Math.min(255, v)).toString(16).padStart(2, '0');
   return `#${hex(r)}${hex(g)}${hex(b)}`;
 }
 

@@ -15,6 +15,7 @@ import {
   SCENE_UNITS_PER_AU,
   SPECTRAL_PRESETS,
   temperatureToColorHex,
+  temperatureToRgbBytes as blackbodyTempToRgbBytes,
   temperatureToSpectralClass,
 } from './universeConstants';
 import {
@@ -312,32 +313,7 @@ export function buildDiskBasisVecs(spinAxis: [number, number, number]): {
 }
 
 export function temperatureToRgbBytes(kelvin: number): [number, number, number] {
-  if (kelvin < 2300) {
-    const u = Math.max(0, Math.min(1, (kelvin - 700) / 1600));
-    return [
-      Math.round(92 + u * 135),
-      Math.round(28 + u * 54),
-      Math.round(36 + u * 26),
-    ];
-  }
-  const t = Math.max(2300, Math.min(45000, kelvin)) / 100;
-  let r: number;
-  let g: number;
-  let b: number;
-  if (t <= 66) {
-    r = 255;
-    g = 99.4708025861 * Math.log(t) - 161.1195681661;
-    b = t <= 19 ? 0 : 138.5177312231 * Math.log(t - 10) - 305.0447927307;
-  } else {
-    r = 329.698727446 * Math.pow(t - 60, -0.1332047592);
-    g = 288.1221695283 * Math.pow(t - 60, -0.0755148492);
-    b = 255;
-  }
-  return [
-    Math.max(0, Math.min(255, Math.round(r))),
-    Math.max(0, Math.min(255, Math.round(g))),
-    Math.max(0, Math.min(255, Math.round(b))),
-  ];
+  return blackbodyTempToRgbBytes(kelvin);
 }
 
 function writeTempRgbBytes(kelvin: number, out: GpuStarSampleScratch): void {

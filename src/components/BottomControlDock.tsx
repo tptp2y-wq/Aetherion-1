@@ -69,6 +69,7 @@ const PLANET_QUICK_SPEEDS = [1, 60, 3600, 86400, 31557600, 157680000];
 
 const PEN_TYPES: PenToolType[] = [
   'single_star',
+  'binary_star',
   'planetary_system',
   'black_hole',
   'open_cluster',

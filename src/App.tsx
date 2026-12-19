@@ -398,6 +398,20 @@ export default function App() {
     controllerRef.current?.selectAndFocusById('star', starId);
   }, []);
 
+  const handleAddCompanionStar = useCallback((starId: string) => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    engine.addCompanionToStar(starId);
+    controllerRef.current?.emitTelemetryNow();
+  }, []);
+
+  const handleSeparateBinaryStar = useCallback((starId: string) => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    engine.separateBinaryStar(starId);
+    controllerRef.current?.emitTelemetryNow();
+  }, []);
+
   const handleSelectPlanet = useCallback((planetId: string) => {
     const engine = engineRef.current;
     if (!engine) return;
@@ -575,6 +589,8 @@ export default function App() {
         onUpdateGalaxy={handleUpdateGalaxy}
         onTriggerStarFormation={handleTriggerStarFormation}
         onSelectStarFromGalaxy={handleSelectStarFromGalaxy}
+        onAddCompanionStar={handleAddCompanionStar}
+        onSeparateBinaryStar={handleSeparateBinaryStar}
         onFocus={(zoomOverride) => controllerRef.current?.focusOnInspected(zoomOverride)}
         onTriggerSupernova={() => {
           engineRef.current?.triggerSupernovaOnSelected();

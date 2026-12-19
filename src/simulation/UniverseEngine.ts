@@ -931,7 +931,9 @@ export class UniverseEngine {
       } else if (s.stage === 'neutron_star') {
         s.colorHex = '#67E8F9';
       } else if (s.stage === 'red_giant') {
-        s.colorHex = '#FF5E3A';
+        s.colorHex = temperatureToColorHex(Math.max(2800, Math.min(3600, s.temperature || 3250)));
+      } else if (s.stage === 'supergiant') {
+        s.colorHex = temperatureToColorHex(Math.max(3000, Math.min(28000, s.temperature || 3600)));
       } else if (s.temperature > 0) {
         s.colorHex = temperatureToColorHex(s.temperature);
       }
@@ -977,6 +979,7 @@ export class UniverseEngine {
           }
         }
       }
+      this.stepBinaryStarOrbits(6.0 * dtYears);
 
       if (this.direction === 1 && dtMyr > 1e-12) {
         if (dtMyr > 1e-9) {
@@ -1777,31 +1780,47 @@ export class UniverseEngine {
         s.isNewlyFormed = false;
       }
 
-      if (s.stage === 'main_sequence' && s.age >= s.lifespan * 0.8 && s.lifespan < 400000) {
-        s.stage = 'red_giant';
-        s.temperature = 3300;
-        s.spectralClass = temperatureToSpectralClass(s.temperature);
-        s.colorHex = '#FF5E3A';
-        s.rgbCache = hexToRgbUnit('#FF5E3A');
+      if (s.stage === 'main_sequence' && s.age >= s.lifespan * 0.72 && s.lifespan < 400000) {
+        if (s.mass >= 8.0) {
+          s.stage = 'supergiant';
+          s.temperature = s.mass >= 20 ? 11500 : 3550;
+          s.spectralClass = temperatureToSpectralClass(s.temperature);
+          s.colorHex = temperatureToColorHex(s.temperature);
+        } else {
+          s.stage = 'red_giant';
+          s.temperature = 3250;
+          s.spectralClass = temperatureToSpectralClass(s.temperature);
+          s.colorHex = temperatureToColorHex(s.temperature);
+        }
+        s.rgbCache = hexToRgbUnit(s.colorHex);
       } else if (s.stage === 'red_giant') {
-        const prog = Math.min(1, (s.age - s.lifespan * 0.8) / (s.lifespan * 0.2));
-        s.radius = Math.min(0.012, s.baseRadius * (1 + prog * 1.6));
+        const prog = Math.min(1, Math.max(0, (s.age - s.lifespan * 0.72) / (s.lifespan * 0.28)));
+        s.radius = Math.min(0.011, Math.max(s.baseRadius * 2.1, s.baseRadius * (2.1 + prog * 2.4)));
         if (s.age >= s.lifespan) {
-          if (s.mass >= 7.5) {
-            s.stage = 'supernova';
-            s.supernovaTimer = 0.001;
-            s.colorHex = '#E0F7FF';
-            s.rgbCache = hexToRgbUnit('#E0F7FF');
-            s.temperature = 95000;
-            s.spectralClass = 'O';
+          if (s.mass >= 8.0) {
+            s.stage = 'supergiant';
+            s.temperature = 3500;
+            s.colorHex = temperatureToColorHex(3500);
+            s.rgbCache = hexToRgbUnit(s.colorHex);
           } else {
             s.stage = 'white_dwarf';
-            s.radius = Math.max(0.0004, s.baseRadius * 0.45);
-            s.colorHex = '#E2F1FF';
-            s.rgbCache = hexToRgbUnit('#E2F1FF');
-            s.temperature = 28000;
+            s.radius = Math.max(0.00028, s.baseRadius * 0.36);
+            s.temperature = 26000;
             s.spectralClass = temperatureToSpectralClass(s.temperature);
+            s.colorHex = temperatureToColorHex(s.temperature);
+            s.rgbCache = hexToRgbUnit(s.colorHex);
           }
+        }
+      } else if (s.stage === 'supergiant') {
+        const prog = Math.min(1, Math.max(0, (s.age - s.lifespan * 0.72) / (s.lifespan * 0.28)));
+        s.radius = Math.min(0.018, Math.max(s.baseRadius * 2.8, s.baseRadius * (2.8 + prog * 3.1)));
+        if (s.age >= s.lifespan) {
+          s.stage = 'supernova';
+          s.supernovaTimer = 0.001;
+          s.temperature = 95000;
+          s.spectralClass = 'O';
+          s.colorHex = '#CBE8FF';
+          s.rgbCache = hexToRgbUnit(s.colorHex);
         }
       } else if (s.stage === 'supernova') {
         s.supernovaTimer += dtMyr;
@@ -1810,7 +1829,7 @@ export class UniverseEngine {
           s.baseRadius *
           (1.2 + Math.sin(Math.min(1, s.supernovaTimer / snDuration) * Math.PI) * 2.4);
         if (s.supernovaTimer >= snDuration) {
-          if (s.mass >= 18) {
+          if (s.mass >= 20) {
             s.stage = 'black_hole';
             s.spectralClass = 'BH';
             s.radius = s.isGalaxyCore ? 0.012 : 0.00055;
@@ -1829,6 +1848,10 @@ export class UniverseEngine {
           s.supernovaTimer = 0;
         }
       }
+    }
+
+    if (visualPlanetDt > 0) {
+      this.stepBinaryStarOrbits(visualPlanetDt);
     }
 
     if (expansionRatio !== 1.0) {
@@ -2240,6 +2263,19 @@ export class UniverseEngine {
       return;
     }
 
+    if (penType === 'binary_star') {
+      if (isStrokeContinuation) return;
+      this.ensureStarCapacity(2, pos);
+      this.addBinaryStarSystem({
+        pos,
+        vel,
+        separation: Math.max(0.008, 0.015 * thickness),
+        withPlanets: true,
+      });
+      this.rebuildIndices();
+      return;
+    }
+
     if (penType === 'planetary_system') {
       if (isStrokeContinuation) return;
       this.ensureStarCapacity(1, pos);
@@ -2559,6 +2595,268 @@ export class UniverseEngine {
     }
     this.stars.push(star);
     return star;
+  }
+
+  private stepBinaryStarOrbits(dtAngle: number): void {
+    if (dtAngle === 0) return;
+    for (let i = 0; i < this.stars.length; i += 1) {
+      const primary = this.stars[i];
+      if (primary.binaryRole !== 'primary' || !primary.binaryPartnerId) continue;
+      const pIdx = this.starIndexById.get(primary.binaryPartnerId);
+      if (pIdx === undefined) continue;
+      const secondary = this.stars[pIdx];
+      if (!secondary) continue;
+
+      const m1 = Math.max(0.02, primary.mass);
+      const m2 = Math.max(0.02, secondary.mass);
+      const mTot = m1 + m2;
+      const f1 = m1 / mTot;
+      const f2 = m2 / mTot;
+
+      const sep = Math.max(0.004, primary.binarySeparation ?? 0.015);
+      const ecc = Math.max(0, Math.min(0.45, primary.binaryEccentricity ?? 0.08));
+      const inc = primary.binaryInclination ?? 0.06;
+      const omega = primary.binaryOrbitSpeed ?? computeKeplerAngularSpeed(mTot, sep) * 0.65;
+      const nextAngle = (primary.binaryOrbitAngle ?? 0) + omega * dtAngle;
+      primary.binaryOrbitAngle = nextAngle;
+      secondary.binaryOrbitAngle = nextAngle;
+
+      // Preserve shared barycenter position while rotating both components analytically
+      const bx = primary.x * f1 + secondary.x * f2;
+      const by = primary.y * f1 + secondary.y * f2;
+      const bz = primary.z * f1 + secondary.z * f2;
+      const r = (sep * (1 - ecc * ecc)) / (1 + ecc * Math.cos(nextAngle));
+      const cosA = Math.cos(nextAngle);
+      const sinA = Math.sin(nextAngle);
+      const dirX = cosA;
+      const dirY = sinA * Math.sin(inc);
+      const dirZ = sinA * Math.cos(inc);
+
+      primary.x = bx - dirX * r * f2;
+      primary.y = by - dirY * r * f2;
+      primary.z = bz - dirZ * r * f2;
+      secondary.x = bx + dirX * r * f1;
+      secondary.y = by + dirY * r * f1;
+      secondary.z = bz + dirZ * r * f1;
+
+      const bvx = primary.vx * f1 + secondary.vx * f2;
+      const bvy = primary.vy * f1 + secondary.vy * f2;
+      const bvz = primary.vz * f1 + secondary.vz * f2;
+      secondary.vx = bvx;
+      secondary.vy = bvy;
+      secondary.vz = bvz;
+      primary.vx = bvx;
+      primary.vy = bvy;
+      primary.vz = bvz;
+    }
+  }
+
+  public addBinaryStarSystem(opts: {
+    name?: string;
+    galaxyId?: string | null;
+    groupName?: string | null;
+    stellarComponent?: StellarComponent;
+    pos: [number, number, number];
+    vel: [number, number, number];
+    primaryClass?: SpectralClass;
+    secondaryClass?: SpectralClass;
+    separation?: number;
+    withPlanets?: boolean;
+  }): [StarEntity, StarEntity] {
+    const pairPresets: Array<[SpectralClass, SpectralClass]> = [
+      ['G', 'K'],
+      ['B', 'A'],
+      ['F', 'K'],
+      ['K', 'M'],
+      ['A', 'G'],
+      ['O', 'B'],
+    ];
+    const picked = pairPresets[Math.floor(Math.random() * pairPresets.length)];
+    const c1 = opts.primaryClass ?? picked[0];
+    const c2 = opts.secondaryClass ?? picked[1];
+    const baseName =
+      opts.name ??
+      `${STAR_PREFIXES[Math.floor(Math.random() * STAR_PREFIXES.length)]}-${Math.floor(
+        100 + Math.random() * 899
+      )}`;
+
+    const sep = Math.max(0.008, opts.separation ?? 0.015);
+    const angle = Math.random() * Math.PI * 2;
+    const inc = (Math.random() - 0.5) * 0.28;
+    const ecc = 0.04 + Math.random() * 0.14;
+
+    const p1Mass = SPECTRAL_PRESETS[c1].mass;
+    const p2Mass = SPECTRAL_PRESETS[c2].mass;
+    const mTot = p1Mass + p2Mass;
+    const f1 = p1Mass / mTot;
+    const f2 = p2Mass / mTot;
+    const dirX = Math.cos(angle);
+    const dirY = Math.sin(angle) * Math.sin(inc);
+    const dirZ = Math.sin(angle) * Math.cos(inc);
+
+    const primary = this.addStar({
+      name: `${baseName} A`,
+      galaxyId: opts.galaxyId ?? null,
+      groupName: opts.groupName ?? null,
+      stellarComponent: opts.stellarComponent,
+      pos: [opts.pos[0] - dirX * sep * f2, opts.pos[1] - dirY * sep * f2, opts.pos[2] - dirZ * sep * f2],
+      vel: [...opts.vel] as [number, number, number],
+      spectralClass: c1,
+      withPlanets: opts.withPlanets ?? false,
+    });
+
+    const secondary = this.addStar({
+      name: `${baseName} B`,
+      galaxyId: opts.galaxyId ?? null,
+      groupName: opts.groupName ?? null,
+      stellarComponent: opts.stellarComponent,
+      pos: [opts.pos[0] + dirX * sep * f1, opts.pos[1] + dirY * sep * f1, opts.pos[2] + dirZ * sep * f1],
+      vel: [...opts.vel] as [number, number, number],
+      spectralClass: c2,
+      withPlanets: false,
+    });
+
+    // Push circumbinary or wide S-type planets cleanly outside binary separation
+    if (opts.withPlanets && primary.planets.length > 0) {
+      let minSafeAxis = Math.max(sep * 2.1, primary.radius * 4.0);
+      for (const p of primary.planets) {
+        if (p.semiMajorAxis < minSafeAxis) {
+          p.semiMajorAxis = Number(Math.min(MAX_PLANET_SEMI_MAJOR, minSafeAxis).toFixed(5));
+          p.angularSpeed = computeKeplerAngularSpeed(mTot, p.semiMajorAxis);
+        }
+        minSafeAxis = Math.max(minSafeAxis + 0.0045, p.semiMajorAxis + 0.0045);
+      }
+    }
+
+    const orbSpeed = computeKeplerAngularSpeed(mTot, sep) * 0.65;
+    primary.binaryPartnerId = secondary.id;
+    primary.binaryRole = 'primary';
+    primary.binarySeparation = sep;
+    primary.binaryOrbitAngle = angle;
+    primary.binaryOrbitSpeed = orbSpeed;
+    primary.binaryInclination = inc;
+    primary.binaryEccentricity = ecc;
+
+    secondary.binaryPartnerId = primary.id;
+    secondary.binaryRole = 'secondary';
+    secondary.binarySeparation = sep;
+    secondary.binaryOrbitAngle = angle;
+    secondary.binaryOrbitSpeed = orbSpeed;
+    secondary.binaryInclination = inc;
+    secondary.binaryEccentricity = ecc;
+
+    this.topologyDirty = true;
+    this.renderDirty = true;
+    return [primary, secondary];
+  }
+
+  public addCompanionToStar(starId: string, companionClass?: SpectralClass): StarEntity | null {
+    const idx = this.starIndexById.get(starId);
+    if (idx === undefined) return null;
+    const primary = this.stars[idx];
+    if (!primary || primary.binaryPartnerId) return null;
+
+    this.truncateFutureIfBranched();
+    if (primary.virtualKey) {
+      primary.isPersistentEdit = true;
+      this.persistentVirtualKeys.add(primary.virtualKey);
+      this.activeVirtualStarByKey.delete(primary.virtualKey);
+      this.virtualMaskDirty = true;
+    }
+
+    const cls =
+      companionClass ??
+      (primary.spectralClass === 'G' || primary.spectralClass === 'F'
+        ? 'K'
+        : primary.spectralClass === 'O' || primary.spectralClass === 'B'
+        ? 'A'
+        : 'M');
+    const sep = Math.max(0.012, primary.radius * 8.0);
+    const angle = Math.random() * Math.PI * 2;
+    const inc = 0.08;
+    const ecc = 0.08;
+    const m1 = Math.max(0.02, primary.mass);
+    const m2 = SPECTRAL_PRESETS[cls].mass;
+    const mTot = m1 + m2;
+    const f1 = m1 / mTot;
+
+    const cleanBase = primary.name.replace(/\s+[AB]$/, '');
+    primary.name = `${cleanBase} A`;
+
+    const secondary = this.addStar({
+      name: `${cleanBase} B`,
+      galaxyId: primary.galaxyId,
+      groupName: primary.groupName,
+      stellarComponent: primary.stellarComponent,
+      pos: [
+        primary.x + Math.cos(angle) * sep * f1,
+        primary.y + Math.sin(angle) * sep * Math.sin(inc) * f1,
+        primary.z + Math.sin(angle) * sep * Math.cos(inc) * f1,
+      ],
+      vel: [primary.vx, primary.vy, primary.vz],
+      spectralClass: cls,
+      withPlanets: false,
+    });
+
+    const orbSpeed = computeKeplerAngularSpeed(mTot, sep) * 0.65;
+    primary.binaryPartnerId = secondary.id;
+    primary.binaryRole = 'primary';
+    primary.binarySeparation = sep;
+    primary.binaryOrbitAngle = angle;
+    primary.binaryOrbitSpeed = orbSpeed;
+    primary.binaryInclination = inc;
+    primary.binaryEccentricity = ecc;
+
+    secondary.binaryPartnerId = primary.id;
+    secondary.binaryRole = 'secondary';
+    secondary.binarySeparation = sep;
+    secondary.binaryOrbitAngle = angle;
+    secondary.binaryOrbitSpeed = orbSpeed;
+    secondary.binaryInclination = inc;
+    secondary.binaryEccentricity = ecc;
+
+    this.rebuildIndices();
+    this.planetDirtyStarIds.add(primary.id);
+    this.topologyDirty = true;
+    this.renderDirty = true;
+    return secondary;
+  }
+
+  public separateBinaryStar(starId: string): boolean {
+    const idx = this.starIndexById.get(starId);
+    if (idx === undefined) return false;
+    const a = this.stars[idx];
+    if (!a || !a.binaryPartnerId) return false;
+    const pIdx = this.starIndexById.get(a.binaryPartnerId);
+    const b = pIdx !== undefined ? this.stars[pIdx] : undefined;
+
+    this.truncateFutureIfBranched();
+    a.binaryPartnerId = null;
+    a.binaryRole = null;
+    a.binarySeparation = undefined;
+    a.binaryOrbitAngle = undefined;
+    a.binaryOrbitSpeed = undefined;
+    if (b) {
+      b.binaryPartnerId = null;
+      b.binaryRole = null;
+      b.binarySeparation = undefined;
+      b.binaryOrbitAngle = undefined;
+      b.binaryOrbitSpeed = undefined;
+      const dx = b.x - a.x;
+      const dy = b.y - a.y;
+      const dz = b.z - a.z;
+      const len = Math.hypot(dx, dy, dz) || 1;
+      b.vx += (dx / len) * 0.08;
+      b.vy += (dy / len) * 0.08;
+      b.vz += (dz / len) * 0.08;
+      a.vx -= (dx / len) * 0.08;
+      a.vy -= (dy / len) * 0.08;
+      a.vz -= (dz / len) * 0.08;
+    }
+
+    this.topologyDirty = true;
+    this.renderDirty = true;
+    return true;
   }
 
   public spawnGalaxy(opts: {
@@ -2945,17 +3243,22 @@ export class UniverseEngine {
         s.temperature = 550000;
       } else if (patch.stage === 'supernova') {
         s.supernovaTimer = 0.002;
-        s.colorHex = '#E0F7FF';
+        s.colorHex = '#CBE8FF';
       } else if (patch.stage === 'red_giant') {
-        s.temperature = 3300;
-        s.spectralClass = temperatureToSpectralClass(3300);
-        s.colorHex = '#FF5E3A';
-        s.radius = Math.min(0.012, s.baseRadius * 2.1);
+        s.temperature = 3250;
+        s.spectralClass = temperatureToSpectralClass(3250);
+        s.colorHex = temperatureToColorHex(3250);
+        s.radius = Math.min(0.011, Math.max(0.0024, s.baseRadius * 2.5));
+      } else if (patch.stage === 'supergiant') {
+        s.temperature = s.mass >= 20 ? 11500 : 3550;
+        s.spectralClass = temperatureToSpectralClass(s.temperature);
+        s.colorHex = temperatureToColorHex(s.temperature);
+        s.radius = Math.min(0.018, Math.max(0.0045, s.baseRadius * 3.8));
       } else if (patch.stage === 'white_dwarf') {
-        s.temperature = 28000;
-        s.spectralClass = temperatureToSpectralClass(28000);
-        s.colorHex = '#E2F1FF';
-        s.radius = Math.max(0.0004, s.baseRadius * 0.45);
+        s.temperature = 26000;
+        s.spectralClass = temperatureToSpectralClass(26000);
+        s.colorHex = temperatureToColorHex(26000);
+        s.radius = Math.max(0.00028, s.baseRadius * 0.36);
       } else {
         s.radius = s.baseRadius;
         if (s.temperature <= 0) s.temperature = 5780;
@@ -3598,6 +3901,8 @@ export class UniverseEngine {
       const idx = this.starIndexById.get(this.inspectedId);
       const s = idx !== undefined ? this.stars[idx] : undefined;
       if (!s) return null;
+      const partnerIdx = s.binaryPartnerId ? this.starIndexById.get(s.binaryPartnerId) : undefined;
+      const partner = partnerIdx !== undefined ? this.stars[partnerIdx] : undefined;
       return {
         kind: 'star',
         id: s.id,
@@ -3605,6 +3910,8 @@ export class UniverseEngine {
         groupName: s.groupName,
         subtitle: s.isGalaxyCore
           ? `${s.groupName ?? '은하'} 중심 블랙홀`
+          : partner
+          ? `${SPECTRAL_PRESETS[s.spectralClass].label} · 쌍성계`
           : SPECTRAL_PRESETS[s.spectralClass].label,
         position: [s.x, s.y, s.z],
         velocity: [s.vx, s.vy, s.vz],
@@ -3615,6 +3922,10 @@ export class UniverseEngine {
         age: s.age,
         lifespan: s.lifespan,
         planets: s.planets.map((p) => ({ ...p })),
+        binaryPartnerId: s.binaryPartnerId ?? null,
+        binaryPartnerName: partner?.name ?? null,
+        binaryRole: s.binaryRole ?? null,
+        binarySeparation: s.binarySeparation,
       };
     }
 
@@ -3831,8 +4142,8 @@ export class UniverseEngine {
           ? Number(
               Math.max(
                 MIN_PLANET_RADIUS,
-                Math.min(MAX_PLANET_RADIUS, p.radius * 0.2)
-              ).toFixed(5)
+                Math.min(MAX_PLANET_RADIUS, p.radius * 0.18)
+              ).toFixed(6)
             )
           : Math.max(MIN_PLANET_RADIUS, p.radius);
       return {

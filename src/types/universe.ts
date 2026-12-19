@@ -14,6 +14,7 @@ export type WavelengthBand =
 
 export type PenToolType =
   | 'single_star'
+  | 'binary_star'
   | 'planetary_system'
   | 'black_hole'
   | 'open_cluster'
@@ -37,6 +38,7 @@ export type SpectralClass = 'O' | 'B' | 'A' | 'F' | 'G' | 'K' | 'M' | 'BD' | 'NS
 export type EvolutionStage =
   | 'main_sequence'
   | 'red_giant'
+  | 'supergiant'
   | 'supernova'
   | 'white_dwarf'
   | 'neutron_star'
@@ -158,6 +160,13 @@ export interface StarEntity {
   colorHex: string;
   planets: PlanetOrbit[];
   trail: number[];
+  binaryPartnerId?: string | null;
+  binaryRole?: 'primary' | 'secondary' | null;
+  binarySeparation?: number;
+  binaryOrbitAngle?: number;
+  binaryOrbitSpeed?: number;
+  binaryInclination?: number;
+  binaryEccentricity?: number;
 }
 
 export type GalaxyMergerStage = 'none' | 'encounter' | 'inspiraling' | 'coalescing';
@@ -263,6 +272,10 @@ export interface InspectedObject {
   age?: number;
   lifespan?: number;
   planets?: PlanetOrbit[];
+  binaryPartnerId?: string | null;
+  binaryPartnerName?: string | null;
+  binaryRole?: 'primary' | 'secondary' | null;
+  binarySeparation?: number;
   galaxyType?: GalaxyEntity['galaxyType'];
   morphology?: GalaxyMorphology;
   spiralArms?: number;

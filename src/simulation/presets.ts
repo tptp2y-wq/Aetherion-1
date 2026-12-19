@@ -387,6 +387,51 @@ export function loadUniversePreset(engine: UniverseEngine, presetId: UniversePre
     // Surrounding dense 3,000+ galaxy Cosmic Web filaments + voids
     seedVoronoiZeldovichCosmicWeb(engine, 2650, 360, 15, 200);
 
+    // Seed notable local binary star systems & evolved stellar stages near Andromeda-Prime for immediate discovery
+    engine.addBinaryStarSystem({
+      name: 'Alpha-Tatooine',
+      groupName: 'Local-Group',
+      pos: [-6.4, 0.45, 5.2],
+      vel: [0.35, 0, -0.25],
+      primaryClass: 'G',
+      secondaryClass: 'K',
+      separation: 0.016,
+      withPlanets: true,
+    });
+    engine.addBinaryStarSystem({
+      name: 'Sirius-Pair',
+      groupName: 'Local-Group',
+      pos: [-5.8, -0.3, 4.9],
+      vel: [0.35, 0, -0.25],
+      primaryClass: 'A',
+      secondaryClass: 'B',
+      separation: 0.018,
+      withPlanets: false,
+    });
+    const rg = engine.addStar({
+      name: 'Betelgeuse-Ref',
+      groupName: 'Local-Group',
+      pos: [-6.1, 0.2, 4.7],
+      vel: [0.35, 0, -0.25],
+      spectralClass: 'M',
+      massOverride: 16.5,
+      withPlanets: false,
+    });
+    rg.stage = 'supergiant';
+    rg.temperature = 3500;
+    rg.radius = 0.0085;
+    const wd = engine.addStar({
+      name: 'Procyon-WD',
+      groupName: 'Local-Group',
+      pos: [-6.25, 0.12, 5.05],
+      vel: [0.35, 0, -0.25],
+      spectralClass: 'A',
+      withPlanets: false,
+    });
+    wd.stage = 'white_dwarf';
+    wd.temperature = 26000;
+    wd.radius = 0.00032;
+
     engine.cameraTarget = [4, 2, 2];
     engine.cameraDistance = 94;
     engine.rebuildIndices();
@@ -431,22 +476,57 @@ export function loadUniversePreset(engine: UniverseEngine, presetId: UniversePre
       withPlanets: false,
     });
 
+    engine.addBinaryStarSystem({
+      name: 'Albireo-Binary',
+      groupName: hostClusterName,
+      stellarComponent: 'halo',
+      pos: [3.6, 0.4, -3.2],
+      vel: [2.8, 0.05, 3.1],
+      primaryClass: 'K',
+      secondaryClass: 'B',
+      separation: 0.022,
+      withPlanets: true,
+    });
+
     for (let i = 0; i < 240; i += 1) {
       const theta = (i / 240) * Math.PI * 2 + Math.random() * 0.5;
       const r = 3.2 + Math.random() * 15.5;
       const y = (Math.random() - 0.5) * 4.2;
       const spd = Math.sqrt((1.65 * 92) / r);
       const cls = pickRandomSpectralClass('young');
-      engine.addStar({
-        name: `${hostClusterName} #${String(i + 1).padStart(3, '0')}`,
-        groupName: hostClusterName,
-        stellarComponent: 'halo',
-        isNewlyFormed: cls === 'O' || cls === 'B',
-        pos: [Math.cos(theta) * r, y, Math.sin(theta) * r],
-        vel: [-Math.sin(theta) * spd, (Math.random() - 0.5) * 0.35, Math.cos(theta) * spd],
-        spectralClass: cls,
-        withPlanets: i % 16 === 0,
-      });
+      if (i % 18 === 3) {
+        engine.addBinaryStarSystem({
+          groupName: hostClusterName,
+          stellarComponent: 'halo',
+          pos: [Math.cos(theta) * r, y, Math.sin(theta) * r],
+          vel: [-Math.sin(theta) * spd, (Math.random() - 0.5) * 0.35, Math.cos(theta) * spd],
+          withPlanets: i % 36 === 3,
+        });
+      } else {
+        const st = engine.addStar({
+          name: `${hostClusterName} #${String(i + 1).padStart(3, '0')}`,
+          groupName: hostClusterName,
+          stellarComponent: 'halo',
+          isNewlyFormed: cls === 'O' || cls === 'B',
+          pos: [Math.cos(theta) * r, y, Math.sin(theta) * r],
+          vel: [-Math.sin(theta) * spd, (Math.random() - 0.5) * 0.35, Math.cos(theta) * spd],
+          spectralClass: cls,
+          withPlanets: i % 16 === 0,
+        });
+        if (i % 29 === 5) {
+          st.stage = 'red_giant';
+          st.temperature = 3250;
+          st.radius = 0.0042;
+        } else if (i % 41 === 7) {
+          st.stage = 'supergiant';
+          st.temperature = i % 2 === 0 ? 3550 : 14500;
+          st.radius = 0.0078;
+        } else if (i % 33 === 11) {
+          st.stage = 'white_dwarf';
+          st.temperature = 26000;
+          st.radius = 0.00032;
+        }
+      }
     }
 
     seedVoronoiZeldovichCosmicWeb(engine, 2600, 350, 14, 185);

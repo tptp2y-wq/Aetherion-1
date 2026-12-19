@@ -65,6 +65,7 @@ import {
   createMobileImpostorMaterial,
   createNebulaBackdropMaterial,
   createPlanetAtmosphereDomeMaterial,
+  createPlanetBeaconMaterial,
   createPlanetCloudMaterial,
   createPlanetTerrainMaterial,
   createSharedGravLensUniformArray,
@@ -95,6 +96,7 @@ interface StarDetailBundle {
   lensingMaterial?: THREE.ShaderMaterial;
   supernovaMesh?: THREE.Mesh;
   supernovaMaterial?: THREE.ShaderMaterial;
+  binaryOrbitLoop?: THREE.LineLoop;
   stage: StarEntity['stage'];
 }
 
@@ -102,6 +104,7 @@ const GAL_TEX_SIZE = 64; // 64 * 64 = 4096 galaxies
 const MAX_DUST_CLOUDS = 22000;
 const MAX_MOBILE_IMPOSTORS = 4096;
 const MAX_HALO_GALAXIES = 3600;
+const MAX_PLANET_BEACONS = 1024;
 const RING_SEGMENTS = 16;
 const RINGS_PER_GALAXY = 4;
 
@@ -318,7 +321,15 @@ export class UniverseSceneController {
   private selectionRing!: THREE.Mesh;
   private planetSelectionRing!: THREE.Mesh;
 
-  // Hero Planet Close-Orbit & Surface Sky View Rig
+  // Distant Planet Beacon Dots (bright reflected starlight dots when zoomed out)
+  private planetBeaconPoints!: THREE.Points;
+  private planetBeaconGeo!: THREE.BufferGeometry;
+  private planetBeaconMat!: THREE.ShaderMaterial;
+
+  // Origin-centered Foreground Hero Planet Pass (eliminates float32 jitter & extreme depth ratio)
+  private heroScene = new THREE.Scene();
+  private heroCamera!: THREE.PerspectiveCamera;
+  private heroSunLight!: THREE.DirectionalLight;
   private heroPlanetGroup = new THREE.Group();
   private heroSphereGeo!: THREE.SphereGeometry;
   private heroCloudGeo!: THREE.SphereGeometry;
@@ -495,13 +506,14 @@ export class UniverseSceneController {
     this.buildDarkMatterRings();
     this.buildBrushReticle();
     this.buildSelectionRing();
-    this.buildHeroPlanetRig();
+    this.buildPlanetBeaconLayer();
+    this.buildHeroPlanetRig(width / height);
 
     this.scene.add(
       this.backgroundGroup,
       this.starDetailGroup,
       this.mobileLensGroup,
-      this.heroPlanetGroup
+      this.planetBeaconPoints
     );
 
     if (!this.isSoftwareGl) {
@@ -510,10 +522,37 @@ export class UniverseSceneController {
   }
 
   private initPostProcessing(width: number, height: number): void {
-    this.composer = new EffectComposer(this.renderer);
+    const dpr = this.renderer.getPixelRatio();
+    const rtW = Math.max(1, Math.floor(width * dpr));
+    const rtH = Math.max(1, Math.floor(height * dpr));
+    const depthTex = new THREE.DepthTexture(rtW, rtH);
+    depthTex.format = THREE.DepthFormat;
+    depthTex.type = THREE.UnsignedIntType;
+
+    const renderTarget = new THREE.WebGLRenderTarget(rtW, rtH, {
+      type: THREE.HalfFloatType,
+      minFilter: THREE.LinearFilter,
+      magFilter: THREE.LinearFilter,
+      depthBuffer: true,
+      stencilBuffer: false,
+      depthTexture: depthTex,
+    });
+
+    this.composer = new EffectComposer(this.renderer, renderTarget);
     this.composer.addPass(new RenderPass(this.scene, this.camera));
 
     this.lensingPass = new ShaderPass(createGravitationalLensingPassShader());
+    const origLensingRender = this.lensingPass.render.bind(this.lensingPass);
+    this.lensingPass.render = (renderer, writeBuffer, readBuffer, deltaTime, maskActive) => {
+      const passDepthTex = readBuffer.depthTexture ?? null;
+      if (this.lensingPass) {
+        this.lensingPass.uniforms.tDepth.value = passDepthTex;
+        this.lensingPass.uniforms.uHasDepth.value = passDepthTex ? 1.0 : 0.0;
+        this.lensingPass.uniforms.uCameraNear.value = this.camera.near;
+        this.lensingPass.uniforms.uCameraFar.value = this.camera.far;
+      }
+      origLensingRender(renderer, writeBuffer, readBuffer, deltaTime, maskActive);
+    };
     this.composer.addPass(this.lensingPass);
 
     this.bloomPass = new UnrealBloomPass(
@@ -529,6 +568,31 @@ export class UniverseSceneController {
 
     this.composer.addPass(new OutputPass());
     this.renderer.compile(this.scene, this.camera);
+  }
+
+  private buildPlanetBeaconLayer(): void {
+    this.planetBeaconGeo = new THREE.BufferGeometry();
+    this.planetBeaconGeo.setAttribute(
+      'position',
+      new THREE.BufferAttribute(new Float32Array(MAX_PLANET_BEACONS * 3), 3)
+    );
+    this.planetBeaconGeo.setAttribute(
+      'color',
+      new THREE.BufferAttribute(new Float32Array(MAX_PLANET_BEACONS * 3), 3)
+    );
+    this.planetBeaconGeo.setAttribute(
+      'aSize',
+      new THREE.BufferAttribute(new Float32Array(MAX_PLANET_BEACONS), 1)
+    );
+    this.planetBeaconGeo.setAttribute(
+      'aAlpha',
+      new THREE.BufferAttribute(new Float32Array(MAX_PLANET_BEACONS), 1)
+    );
+    this.planetBeaconGeo.setDrawRange(0, 0);
+    this.planetBeaconMat = createPlanetBeaconMaterial();
+    this.planetBeaconMat.uniforms.uPixelRatio.value = this.renderer.getPixelRatio();
+    this.planetBeaconPoints = new THREE.Points(this.planetBeaconGeo, this.planetBeaconMat);
+    this.planetBeaconPoints.frustumCulled = false;
   }
 
   private buildDeepBackground(): void {
@@ -846,7 +910,13 @@ export class UniverseSceneController {
     this.scene.add(this.planetSelectionRing);
   }
 
-  private buildHeroPlanetRig(): void {
+  private buildHeroPlanetRig(aspect = 1.77): void {
+    this.heroCamera = new THREE.PerspectiveCamera(52, aspect, 0.05, 200);
+    const heroHemi = new THREE.HemisphereLight(0x93c5fd, 0x0f172a, 0.42);
+    this.heroSunLight = new THREE.DirectionalLight(0xfff7e6, 2.2);
+    this.heroSunLight.position.set(10, 4, 8);
+    this.heroScene.add(heroHemi, this.heroSunLight);
+
     this.heroSphereGeo = new THREE.SphereGeometry(1, 128, 96);
     this.heroCloudGeo = new THREE.SphereGeometry(1, 64, 48);
     this.heroRingGeo = new THREE.RingGeometry(1.38, 2.42, 72);
@@ -892,6 +962,7 @@ export class UniverseSceneController {
       this.heroRingMesh
     );
     this.heroPlanetGroup.visible = false;
+    this.heroScene.add(this.heroPlanetGroup);
   }
 
   private bindEvents(): void {
@@ -1747,14 +1818,23 @@ export class UniverseSceneController {
 
     this.camera.aspect = width / height;
     this.camera.updateProjectionMatrix();
-    this.renderer.setPixelRatio(
-      this.isSoftwareGl || this.isMobileActive ? 1 : Math.min(window.devicePixelRatio, 2)
-    );
+    if (this.heroCamera) {
+      this.heroCamera.aspect = width / height;
+      this.heroCamera.updateProjectionMatrix();
+    }
+    const dpr = this.isSoftwareGl || this.isMobileActive ? 1 : Math.min(window.devicePixelRatio, 2);
+    this.renderer.setPixelRatio(dpr);
     this.renderer.setSize(width, height);
-    if (this.composer) this.composer.setSize(width, height);
+    if (this.composer) {
+      this.composer.setSize(width, height);
+      this.composer.setPixelRatio(dpr);
+    }
     if (this.bloomPass) this.bloomPass.resolution.set(width, height);
     if (this.lensingPass) {
       this.lensingPass.uniforms.uAspect.value = width / height;
+    }
+    if (this.planetBeaconMat) {
+      this.planetBeaconMat.uniforms.uPixelRatio.value = dpr;
     }
     this.applyGraphicsStateToPipeline();
   };
@@ -1904,6 +1984,14 @@ export class UniverseSceneController {
         this.composer.render();
       } else {
         this.renderer.render(this.scene, this.camera);
+      }
+
+      if (this.heroPlanetGroup.visible) {
+        const prevAutoClear = this.renderer.autoClear;
+        this.renderer.autoClear = false;
+        this.renderer.clearDepth();
+        this.renderer.render(this.heroScene, this.heroCamera);
+        this.renderer.autoClear = prevAutoClear;
       }
 
       if (now - this.lastTelemetryEmitMs > 60) {
@@ -2488,18 +2576,10 @@ export class UniverseSceneController {
   }
 
   private syncSceneFromEngine(camDist: number, elapsedSec: number): void {
-    // Adaptive camera near plane so surface terrain, 0.025 AU planets, and deep cosmos never clip
-    const tracked = this.engine.planetViewMode !== 'none' ? this.getTrackedPlanet() : null;
-    const trackedRadius = tracked ? tracked.planet.radius : 0.005;
+    // Keep cosmic camera near plane strictly safe (>= 0.04 in hero planet modes) since Hero Planet Pass handles R=1.0 foreground!
     let targetNear: number;
-    if (this.engine.planetViewMode === 'planet_surface') {
-      targetNear = Math.max(0.0000003, trackedRadius * 0.0032);
-    } else if (this.engine.planetViewMode === 'planet_orbit') {
-      targetNear = THREE.MathUtils.clamp(
-        Math.min(camDist * 0.012, Math.max(0.0000015, (camDist - trackedRadius) * 0.16)),
-        0.0000015,
-        1.0
-      );
+    if (this.engine.planetViewMode === 'planet_surface' || this.engine.planetViewMode === 'planet_orbit') {
+      targetNear = 0.04;
     } else {
       targetNear = THREE.MathUtils.clamp(camDist * 0.012, 0.0004, 1.0);
     }
@@ -3070,9 +3150,13 @@ export class UniverseSceneController {
     } else if (this.lensingPass) {
       this.mobileLensGroup.visible = false;
       const lensUniforms = this.lensingPass.uniforms.uLenses.value as THREE.Vector4[];
+      const lensDepthUniforms = this.lensingPass.uniforms.uLensDepths.value as THREE.Vector4[];
       for (let i = 0; i < candidates.length; i += 1) {
         const c = candidates[i];
         lensUniforms[i].set(c.u, c.v, c.rE, c.bCrit);
+        _vec3B.set(c.wx, c.wy, c.wz).applyMatrix4(this.camera.matrixWorldInverse);
+        const linearDist = Math.max(0.01, -_vec3B.z);
+        lensDepthUniforms[i].set(linearDist, c.rS, 0, 0);
       }
       this.lensingPass.uniforms.uLensCount.value = candidates.length;
     }
@@ -3187,20 +3271,59 @@ export class UniverseSceneController {
       _sunDir.set(star.x, star.y, star.z).sub(_planetPos).normalize();
     }
 
+    // Optional secondary binary sun illumination
+    const partnerStar = star.binaryPartnerId
+      ? this.engine.stars.find((st) => st.id === star.binaryPartnerId)
+      : undefined;
+    const hasSun2 = Boolean(partnerStar && partnerStar.stage !== 'black_hole');
+    let sunWeight2 = 0;
+    if (partnerStar && hasSun2) {
+      _vec3C.set(partnerStar.x, partnerStar.y, partnerStar.z).sub(_planetPos);
+      const d2 = Math.max(0.0005, _vec3C.length());
+      _vec3C.divideScalar(d2);
+      const d1 = Math.max(0.0005, Math.hypot(star.x - _planetPos.x, star.y - _planetPos.y, star.z - _planetPos.z));
+      const l1 = Math.max(1e-6, computeStellarLuminositySun(star));
+      const l2 = Math.max(1e-6, computeStellarLuminositySun(partnerStar));
+      sunWeight2 = THREE.MathUtils.clamp((l2 / (d2 * d2)) / Math.max(1e-9, l1 / (d1 * d1)), 0.05, 1.35);
+    } else {
+      _vec3C.set(-_sunDir.x, _sunDir.y, -_sunDir.z);
+    }
+
+    // Compute origin-centered local camera position in JS float64 (zero world-space precision collapse!)
+    const safeRadius = Math.max(1e-7, planet.radius);
+    const localCamX = (this.camera.position.x - _planetPos.x) / safeRadius;
+    const localCamY = (this.camera.position.y - _planetPos.y) / safeRadius;
+    const localCamZ = (this.camera.position.z - _planetPos.z) / safeRadius;
+
+    this.heroCamera.fov = this.camera.fov;
+    this.heroCamera.aspect = this.camera.aspect;
+    this.heroCamera.near = inSurface ? 0.002 : 0.05;
+    this.heroCamera.far = 200;
+    this.heroCamera.position.set(localCamX, localCamY, localCamZ);
+    this.heroCamera.quaternion.copy(this.camera.quaternion);
+    this.heroCamera.updateProjectionMatrix();
+
+    this.heroSunLight.position.copy(_sunDir).multiplyScalar(12);
+    this.heroSunLight.color.set(star.colorHex);
+
     const cloudRotY = spin * 1.08 + elapsedSec * 0.008;
 
     this.heroPlanetGroup.visible = true;
-    this.heroPlanetGroup.position.copy(_planetPos);
+    this.heroPlanetGroup.position.set(0, 0, 0);
 
-    this.heroTerrainMesh.scale.setScalar(planet.radius);
+    this.heroTerrainMesh.scale.setScalar(1.0);
     this.heroTerrainMesh.rotation.y = spin;
     const tUni = this.heroTerrainMat.uniforms;
     tUni.uTime.value = elapsedSec;
     tUni.uSeed.value = seedVal;
     tUni.uPlanetType.value = PLANET_TYPE_CODE[planet.planetType ?? 'rocky'];
     tUni.uBaseColor.value.set(planet.color);
+    tUni.uCamLocalPos.value.set(localCamX, localCamY, localCamZ);
     tUni.uSunDir.value.copy(_sunDir);
     tUni.uSunColor.value.set(star.colorHex);
+    tUni.uSunDir2.value.copy(_vec3C);
+    if (partnerStar) tUni.uSunColor2.value.set(partnerStar.colorHex);
+    tUni.uSunWeight2.value = sunWeight2;
     tUni.uScatterColor.value.setRGB(
       atmo.skyScatterRgb[0],
       atmo.skyScatterRgb[1],
@@ -3223,7 +3346,7 @@ export class UniverseSceneController {
     tUni.uCloudShadowEnabled.value = inSurface ? 0.65 : 1.0;
 
     this.heroCloudMesh.visible = atmo.cloudDensity > 0.015 && atmo.totalPressureBar > 0.002;
-    this.heroCloudMesh.scale.setScalar(planet.radius * (inSurface ? 1.032 : 1.012));
+    this.heroCloudMesh.scale.setScalar(inSurface ? 1.032 : 1.012);
     this.heroCloudMesh.rotation.y = cloudRotY;
     const cUni = this.heroCloudMat.uniforms;
     cUni.uTime.value = elapsedSec;
@@ -3232,6 +3355,9 @@ export class UniverseSceneController {
     cUni.uTotalPressure.value = atmo.totalPressureBar;
     cUni.uSunDir.value.copy(_sunDir);
     cUni.uSunColor.value.set(star.colorHex);
+    cUni.uSunDir2.value.copy(_vec3C);
+    if (partnerStar) cUni.uSunColor2.value.set(partnerStar.colorHex);
+    cUni.uSunWeight2.value = sunWeight2;
     cUni.uCloudColor.value.setRGB(
       0.72 + atmo.skyHorizonRgb[0] * 0.28,
       0.74 + atmo.skyHorizonRgb[1] * 0.26,
@@ -3245,10 +3371,14 @@ export class UniverseSceneController {
     cUni.uInsideSurface.value = inSurface ? 1.0 : 0.0;
 
     this.heroAtmoLimbMesh.visible = !inSurface && atmo.totalPressureBar > 0.002;
-    this.heroAtmoLimbMesh.scale.setScalar(planet.radius * 1.052);
+    this.heroAtmoLimbMesh.scale.setScalar(1.052);
     const lUni = this.heroAtmoLimbMat.uniforms;
+    lUni.uCamLocalPos.value.set(localCamX, localCamY, localCamZ);
     lUni.uSunDir.value.copy(_sunDir);
     lUni.uSunColor.value.set(star.colorHex);
+    lUni.uSunDir2.value.copy(_vec3C);
+    if (partnerStar) lUni.uSunColor2.value.set(partnerStar.colorHex);
+    lUni.uSunWeight2.value = sunWeight2;
     lUni.uScatterColor.value.setRGB(
       atmo.skyScatterRgb[0],
       atmo.skyScatterRgb[1],
@@ -3263,11 +3393,14 @@ export class UniverseSceneController {
     lUni.uHazeDensity.value = atmo.hazeDensity;
 
     this.heroSkyDomeMesh.visible = inSurface && atmo.totalPressureBar > 0.002;
-    this.heroSkyDomeMesh.scale.setScalar(planet.radius * 1.18);
+    this.heroSkyDomeMesh.scale.setScalar(1.18);
     const sUni = this.heroSkyDomeMat.uniforms;
-    sUni.uPlanetCenter.value.copy(_planetPos);
+    sUni.uCamLocalPos.value.set(localCamX, localCamY, localCamZ);
     sUni.uSunDir.value.copy(_sunDir);
     sUni.uSunColor.value.set(star.colorHex);
+    sUni.uSunDir2.value.copy(_vec3C);
+    if (partnerStar) sUni.uSunColor2.value.set(partnerStar.colorHex);
+    sUni.uSunWeight2.value = sunWeight2;
     sUni.uScatterColor.value.setRGB(
       atmo.skyScatterRgb[0],
       atmo.skyScatterRgb[1],
@@ -3283,7 +3416,7 @@ export class UniverseSceneController {
 
     this.heroRingMesh.visible = Boolean(planet.hasRing);
     if (planet.hasRing) {
-      this.heroRingMesh.scale.setScalar(planet.radius);
+      this.heroRingMesh.scale.setScalar(1.0);
     }
   }
 
@@ -3310,8 +3443,11 @@ export class UniverseSceneController {
       for (let i = 0; i < this.engine.stars.length; i += 1) {
         const s = this.engine.stars[i];
         const isTrackedHost = s.id === this.trackedPlanetStarId;
-        // In planet_surface mode, ONLY the host star renders as a 3D disk; all neighboring stars remain pinpoint dots
-        if (inSurface && !isTrackedHost) continue;
+        const isTrackedPartner = Boolean(
+          trackedSurfaceCtx?.star.binaryPartnerId && s.id === trackedSurfaceCtx.star.binaryPartnerId
+        );
+        // In planet_surface mode, ONLY the host star (and its binary companion sun) render as 3D disks
+        if (inSurface && !isTrackedHost && !isTrackedPartner) continue;
 
         const dx = s.x - tx;
         const dy = s.y - ty;
@@ -3322,6 +3458,7 @@ export class UniverseSceneController {
         const inspectedMaxCam = Math.max(2.6, maxOrbitAxis * 5.0);
         const inRange =
           isTrackedHost ||
+          isTrackedPartner ||
           (s.stage === 'supernova'
             ? camDist < 16
             : s.isGalaxyCore
@@ -3331,7 +3468,7 @@ export class UniverseSceneController {
             : camDist < 2.4 && dSq < detailRadiusSq);
 
         if (inRange) {
-          candidates.push({ s, dSq: isTrackedHost ? 0 : dSq });
+          candidates.push({ s, dSq: isTrackedHost || isTrackedPartner ? 0 : dSq });
         }
       }
 
@@ -3379,10 +3516,20 @@ export class UniverseSceneController {
 
         const hasHighEnergy = (this.wavelengthMask & (8 | 32)) !== 0;
 
-        // Physically scale ONLY the host star's apparent disk from planet_surface by angular diameter vs distance
+        // Physically scale host star (and its binary partner) apparent disk from planet_surface by angular diameter vs distance
         let displayRadius = s.radius;
-        if (inSurface && isTrackedHost && trackedSurfaceCtx) {
-          const dScene = Math.max(0.0005, trackedSurfaceCtx.planet.semiMajorAxis);
+        const isSurfaceSun =
+          inSurface &&
+          trackedSurfaceCtx &&
+          (isTrackedHost ||
+            (trackedSurfaceCtx.star.binaryPartnerId &&
+              s.id === trackedSurfaceCtx.star.binaryPartnerId));
+        if (isSurfaceSun && trackedSurfaceCtx) {
+          this.computePlanetWorldPos(trackedSurfaceCtx.star, trackedSurfaceCtx.planet, _planetPos);
+          const dScene = Math.max(
+            0.0005,
+            Math.hypot(s.x - _planetPos.x, s.y - _planetPos.y, s.z - _planetPos.z)
+          );
           const distAu = Math.max(0.02, dScene / SCENE_UNITS_PER_AU);
           const lumSun = computeStellarLuminositySun(s);
           const rSolar =
@@ -3439,6 +3586,13 @@ export class UniverseSceneController {
             mat.uniforms.uIntensity.value = s.stage === 'supernova' ? 3.5 : 2.35;
             mat.uniforms.uTemp.value = s.temperature;
             mat.uniforms.uWavelengthMask.value = this.wavelengthMask;
+            if (mat.uniforms.uIsGiant) {
+              mat.uniforms.uIsGiant.value =
+                s.stage === 'red_giant' || s.stage === 'supergiant' ? 1.0 : 0.0;
+            }
+            if (mat.uniforms.uIsWhiteDwarf) {
+              mat.uniforms.uIsWhiteDwarf.value = s.stage === 'white_dwarf' ? 1.0 : 0.0;
+            }
             if (mat.uniforms.uFalseColorMode) {
               mat.uniforms.uFalseColorMode.value = falseColorVal;
             }
@@ -3527,6 +3681,9 @@ export class UniverseSceneController {
           }
         }
 
+        if (bundle.binaryOrbitLoop) {
+          bundle.binaryOrbitLoop.visible = !inSurface;
+        }
         if (s.trail.length >= 6) {
           const trailPos = bundle.trailLine.geometry.getAttribute('position') as THREE.BufferAttribute;
           const arr = trailPos.array as Float32Array;
@@ -3544,6 +3701,7 @@ export class UniverseSceneController {
       }
     }
 
+    this.syncPlanetBeacons(camDist);
     this.syncHeroPlanet(elapsedSec);
 
     if (!planetHighlightPlaced) {
@@ -3556,6 +3714,74 @@ export class UniverseSceneController {
         this.detailBundles.delete(id);
       }
     }
+  }
+
+  private syncPlanetBeacons(camDist: number): void {
+    const posAttr = this.planetBeaconGeo.getAttribute('position') as THREE.BufferAttribute;
+    const colAttr = this.planetBeaconGeo.getAttribute('color') as THREE.BufferAttribute;
+    const sizeAttr = this.planetBeaconGeo.getAttribute('aSize') as THREE.BufferAttribute;
+    const alphaAttr = this.planetBeaconGeo.getAttribute('aAlpha') as THREE.BufferAttribute;
+    const posArr = posAttr.array as Float32Array;
+    const colArr = colAttr.array as Float32Array;
+    const sizeArr = sizeAttr.array as Float32Array;
+    const alphaArr = alphaAttr.array as Float32Array;
+
+    const cx = this.camera.position.x;
+    const cy = this.camera.position.y;
+    const cz = this.camera.position.z;
+    const maxStarDist = Math.max(4.5, camDist * 2.5);
+    const maxStarDistSq = maxStarDist * maxStarDist;
+    const pColor = new THREE.Color();
+    const sColor = new THREE.Color();
+
+    let count = 0;
+    for (let i = 0; i < this.engine.stars.length && count < MAX_PLANET_BEACONS; i += 1) {
+      const s = this.engine.stars[i];
+      if (s.planets.length === 0) continue;
+      const isTrackedHost = s.id === this.trackedPlanetStarId;
+      const isInspected = s.id === this.engine.inspectedId;
+      const dx = s.x - cx;
+      const dy = s.y - cy;
+      const dz = s.z - cz;
+      if (!isTrackedHost && !isInspected && dx * dx + dy * dy + dz * dz > maxStarDistSq) continue;
+
+      sColor.set(s.colorHex);
+      for (let pIdx = 0; pIdx < s.planets.length && count < MAX_PLANET_BEACONS; pIdx += 1) {
+        const p = s.planets[pIdx];
+        if (isTrackedHost && p.id === this.trackedPlanetId && this.engine.planetViewMode !== 'none') {
+          continue;
+        }
+        const px = s.x + Math.cos(p.angle) * p.semiMajorAxis;
+        const py = s.y + Math.sin(p.angle) * p.semiMajorAxis * Math.sin(p.inclination);
+        const pz = s.z + Math.sin(p.angle) * p.semiMajorAxis;
+        const pDist = Math.max(0.0001, Math.hypot(px - cx, py - cy, pz - cz));
+        const angRad = p.radius / pDist;
+        // Fade beacon smoothly out once 3D sphere spans enough screen pixels
+        const beaconAlpha = 1.0 - THREE.MathUtils.smoothstep(angRad, 0.005, 0.018);
+        if (beaconAlpha <= 0.02) continue;
+
+        pColor.set(p.color).lerp(sColor, 0.28);
+        const o = count * 3;
+        posArr[o] = px;
+        posArr[o + 1] = py;
+        posArr[o + 2] = pz;
+        colArr[o] = pColor.r;
+        colArr[o + 1] = pColor.g;
+        colArr[o + 2] = pColor.b;
+        sizeArr[count] = 1.5 + Math.log10(1 + p.radius / 0.00004) * 1.4;
+        alphaArr[count] = beaconAlpha;
+        count += 1;
+      }
+    }
+
+    if (count > 0) {
+      posAttr.needsUpdate = true;
+      colAttr.needsUpdate = true;
+      sizeAttr.needsUpdate = true;
+      alphaAttr.needsUpdate = true;
+    }
+    this.planetBeaconGeo.setDrawRange(0, count);
+    this.planetBeaconPoints.visible = count > 0;
   }
 
   private createDetailBundle(s: StarEntity): StarDetailBundle {
@@ -3606,9 +3832,10 @@ export class UniverseSceneController {
     const planetIds: string[] = [];
     const planetOrbitLoops: THREE.LineLoop[] = [];
 
+    const maxAniso = this.renderer.capabilities.getMaxAnisotropy();
     for (const p of s.planets) {
       const pType = p.planetType ?? 'rocky';
-      const albedo = getPlanetAlbedoTexture(pType, p.color);
+      const albedo = getPlanetAlbedoTexture(pType, p.color, maxAniso);
       const pMat = new THREE.MeshStandardMaterial({
         map: albedo,
         color: 0xffffff,
@@ -3673,6 +3900,25 @@ export class UniverseSceneController {
     trailLine.frustumCulled = false;
     group.add(trailLine);
 
+    let binaryOrbitLoop: THREE.LineLoop | undefined;
+    if (s.binaryPartnerId && s.binarySeparation && s.binarySeparation > 0) {
+      const bPts: THREE.Vector3[] = [];
+      const bRad = s.binarySeparation * 0.5;
+      const bInc = s.binaryInclination ?? 0;
+      for (let k = 0; k <= 48; k += 1) {
+        const a = (k / 48) * Math.PI * 2;
+        bPts.push(new THREE.Vector3(Math.cos(a) * bRad, Math.sin(a) * bRad * Math.sin(bInc), Math.sin(a) * bRad));
+      }
+      const bGeo = new THREE.BufferGeometry().setFromPoints(bPts);
+      const bMat = new THREE.LineBasicMaterial({
+        color: 0xf59e0b,
+        transparent: true,
+        opacity: 0.24,
+      });
+      binaryOrbitLoop = new THREE.LineLoop(bGeo, bMat);
+      group.add(binaryOrbitLoop);
+    }
+
     return {
       group,
       coreMesh,
@@ -3688,6 +3934,7 @@ export class UniverseSceneController {
       accretionMaterial,
       lensingMesh,
       lensingMaterial,
+      binaryOrbitLoop,
       stage: s.stage,
     };
   }
@@ -3701,6 +3948,10 @@ export class UniverseSceneController {
     bundle.accretionMaterial?.dispose();
     bundle.lensingMaterial?.dispose();
     bundle.supernovaMaterial?.dispose();
+    if (bundle.binaryOrbitLoop) {
+      bundle.binaryOrbitLoop.geometry.dispose();
+      (bundle.binaryOrbitLoop.material as THREE.Material).dispose();
+    }
     bundle.planetsGroup.traverse((obj) => {
       if ((obj as THREE.Mesh).isMesh || (obj as THREE.Line).isLine) {
         const m = obj as THREE.Mesh;
@@ -3756,6 +4007,8 @@ export class UniverseSceneController {
     this.heroAtmoLimbMat.dispose();
     this.heroSkyDomeMat.dispose();
     this.heroRingMat.dispose();
+    this.planetBeaconGeo.dispose();
+    this.planetBeaconMat.dispose();
 
     this.nebulaMesh.geometry.dispose();
     this.nebulaMat.dispose();
