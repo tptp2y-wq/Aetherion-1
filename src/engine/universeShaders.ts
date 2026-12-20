@@ -2682,3 +2682,161 @@ export function createPlanetAtmosphereDomeMaterial(isInnerSky: boolean): THREE.S
   });
 }
 
+/**
+ * Dual-Pole Composition-Driven Aurora Oval Curtain Material (planet_orbit ONLY).
+ * Expects cylinder/skirt UVs where u = seamless longitude [0..1], v = altitude [0..1].
+ * Blends primary (lower bright edge) and secondary (upper diffuse glow) gas emission colors.
+ */
+export function createPlanetAuroraMaterial(): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    uniforms: {
+      uTime: { value: 0.0 },
+      uIntensity: { value: 0.8 },
+      uPrimaryColor: { value: new THREE.Color('#28f55c') },
+      uSecondaryColor: { value: new THREE.Color('#f0343d') },
+      uSunDir: { value: new THREE.Vector3(1, 0.2, 0).normalize() },
+      uWindIndex: { value: 1.0 },
+      uIsSouth: { value: 0.0 },
+    },
+    vertexShader: `
+      uniform float uTime;
+      uniform float uWindIndex;
+      varying vec2 vUv;
+      varying vec3 vWorldNormal;
+      varying vec3 vWorldPos;
+
+      void main() {
+        vUv = uv;
+        float theta = uv.x * 6.2831853;
+        float drift = uTime * (0.45 + 0.25 * clamp(log(1.0 + uWindIndex), 0.0, 2.2));
+        float wave =
+          sin(theta * 5.0 + drift * 1.1) * 0.012 +
+          cos(theta * 9.0 - drift * 1.7 + uv.y * 2.5) * 0.008;
+        // Subtle billowing curtain fold toward higher altitudes
+        vec3 displaced = position;
+        float radialScale = 1.0 + wave * (0.35 + uv.y * 1.65);
+        displaced.x *= radialScale;
+        displaced.z *= radialScale;
+
+        vec4 worldPos = modelMatrix * vec4(displaced, 1.0);
+        vWorldPos = worldPos.xyz;
+        vWorldNormal = normalize(mat3(modelMatrix) * normal);
+        gl_Position = projectionMatrix * viewMatrix * worldPos;
+      }
+    `,
+    fragmentShader: `
+      uniform float uTime;
+      uniform float uIntensity;
+      uniform vec3 uPrimaryColor;
+      uniform vec3 uSecondaryColor;
+      uniform vec3 uSunDir;
+      uniform float uWindIndex;
+      uniform float uIsSouth;
+
+      varying vec2 vUv;
+      varying vec3 vWorldNormal;
+      varying vec3 vWorldPos;
+
+      void main() {
+        if (uIntensity <= 0.01) discard;
+
+        float theta = vUv.x * 6.2831853;
+        float h = vUv.y;
+        float speed = 0.55 + 0.35 * clamp(log(1.0 + uWindIndex), 0.0, 2.2);
+        float t = uTime * speed + uIsSouth * 3.17;
+
+        // Vertical plasma striations (seamless periodic in theta)
+        float ray1 = 0.5 + 0.5 * sin(theta * 18.0 + sin(theta * 5.0 + t * 0.7) * 1.8 - t * 1.3);
+        float ray2 = 0.5 + 0.5 * sin(theta * 34.0 - cos(theta * 7.0 - t * 0.9) * 1.4 + t * 1.8);
+        float ray3 = 0.5 + 0.5 * sin(theta * 60.0 + t * 2.4);
+        float rays = pow(ray1, 1.6) * 0.52 + pow(ray2, 2.0) * 0.34 + pow(ray3, 2.6) * 0.14;
+
+        // Large-scale auroral arc patchiness / substorm folds
+        float patchMask = 0.38 + 0.62 * smoothstep(
+          -0.25,
+          0.85,
+          sin(theta * 3.0 + t * 0.35) * 0.55 + cos(theta * 6.0 - t * 0.52) * 0.45
+        );
+
+        // Bright sharp lower emission edge + long diffuse upper glow fading smoothly out
+        float baseEdge = smoothstep(0.0, 0.14, h);
+        float bodyFade = exp(-h * 3.1);
+        float curtainProfile = baseEdge * bodyFade * (0.45 + 0.95 * rays);
+
+        // Nightside substorm & cusp enhancement so aurora shines vividly across the dark limb
+        vec3 pDir = normalize(vWorldPos);
+        float nightSide = smoothstep(0.45, -0.55, dot(pDir, normalize(uSunDir)));
+        float cuspBoost = 0.62 + 0.58 * nightSide;
+
+        // Soft edge fade when viewed edge-on prevents harsh polygon seams
+        vec3 viewDir = normalize(cameraPosition - vWorldPos);
+        float grazing = 0.42 + 0.58 * smoothstep(0.0, 0.6, abs(dot(normalize(vWorldNormal), viewDir)));
+
+        // Vertical dual-tone gas emission blend (primary lower -> secondary upper)
+        float colMix = smoothstep(0.10, 0.72, h + (1.0 - rays) * 0.12);
+        vec3 emission = mix(uPrimaryColor, uSecondaryColor, colMix);
+        // Slightly warmer bright lower ionization filament
+        emission += uPrimaryColor * exp(-h * 11.0) * 0.55;
+
+        float alpha = curtainProfile * patchMask * cuspBoost * grazing * uIntensity * 1.18;
+        if (alpha < 0.004) discard;
+
+        gl_FragColor = vec4(emission * (0.85 + alpha * 0.95), clamp(alpha, 0.0, 0.92));
+      }
+    `,
+    transparent: true,
+    depthWrite: false,
+    depthTest: true,
+    side: THREE.DoubleSide,
+    blending: THREE.AdditiveBlending,
+  });
+}
+
+/**
+ * Animated Magnetosphere Dipole Field Lines, Bow Shock, and Magnetotail Streamers.
+ * Uses vertex colors + per-vertex flow parameter `aFlow` for subtle plasma drift pulses.
+ */
+export function createMagnetosphereLineMaterial(): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    uniforms: {
+      uTime: { value: 0.0 },
+      uOpacity: { value: 0.65 },
+      uFlowSpeed: { value: 0.38 },
+    },
+    vertexShader: `
+      attribute float aFlow;
+      attribute float aAlpha;
+      varying vec3 vColor;
+      varying float vFlow;
+      varying float vAlpha;
+
+      void main() {
+        vColor = color;
+        vFlow = aFlow;
+        vAlpha = aAlpha;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: `
+      uniform float uTime;
+      uniform float uOpacity;
+      uniform float uFlowSpeed;
+      varying vec3 vColor;
+      varying float vFlow;
+      varying float vAlpha;
+
+      void main() {
+        float pulse = 0.5 + 0.5 * sin(vFlow * 16.0 - uTime * uFlowSpeed * 6.2831853);
+        float glow = 0.72 + 0.42 * pow(pulse, 3.0);
+        float alpha = clamp(vAlpha * uOpacity * glow, 0.0, 0.95);
+        if (alpha < 0.006) discard;
+        gl_FragColor = vec4(vColor * glow, alpha);
+      }
+    `,
+    transparent: true,
+    depthWrite: false,
+    depthTest: true,
+    blending: THREE.AdditiveBlending,
+    vertexColors: true,
+  });
+}

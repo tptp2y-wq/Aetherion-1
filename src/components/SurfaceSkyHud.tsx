@@ -1,6 +1,7 @@
 import React from 'react';
-import { Compass, Globe, LogOut, Orbit, Pause, Play, Sun } from 'lucide-react';
+import { Compass, Globe, LogOut, Magnet, Orbit, Pause, Play, Sparkles, Sun, Wind } from 'lucide-react';
 import { solvePlanetAtmosphere } from '../simulation/planetAtmosphere';
+import { solvePlanetMagnetosphere } from '../simulation/planetMagnetosphere';
 import { formatPlanetTimeSpeed } from '../simulation/universeConstants';
 import { PlanetOrbit, StarEntity, TelemetrySnapshot } from '../types/universe';
 
@@ -18,6 +19,9 @@ interface SurfaceSkyHudProps {
     azimuthDeg?: number,
     elevationDeg?: number
   ) => void;
+  onToggleMagneticFieldLines: (enabled: boolean) => void;
+  onToggleMagnetotail: (enabled: boolean) => void;
+  onToggleAurora: (enabled: boolean) => void;
 }
 
 export const SurfaceSkyHud: React.FC<SurfaceSkyHudProps> = ({
@@ -30,12 +34,16 @@ export const SurfaceSkyHud: React.FC<SurfaceSkyHudProps> = ({
   onExit,
   onToggleOrbitalAutoTour,
   onUpdateOrbitalIllumination,
+  onToggleMagneticFieldLines,
+  onToggleMagnetotail,
+  onToggleAurora,
 }) => {
   const mode = telemetry.planetViewMode;
   if (mode === 'none') return null;
 
   const isSurface = mode === 'planet_surface';
   const atmo = solvePlanetAtmosphere(planet, hostStar);
+  const mag = !isSurface ? solvePlanetMagnetosphere(planet, hostStar, atmo) : null;
   const tempC = atmo.surfaceTempK - 273.15;
   const az = ((Math.round(telemetry.surfaceAzimuthDeg) % 360) + 360) % 360;
   const el = Math.round(telemetry.surfaceElevationDeg);
@@ -229,6 +237,80 @@ export const SurfaceSkyHud: React.FC<SurfaceSkyHudProps> = ({
                   }
                   className="cosmos-slider amber w-full"
                 />
+              </div>
+            </div>
+          )}
+          {mag && (
+            <div className="pt-1.5 border-t border-slate-800/70 space-y-1.5">
+              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => onToggleMagneticFieldLines(!telemetry.showMagneticFieldLines)}
+                    className={`flex items-center gap-1 px-2 py-1 rounded border text-[10px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                      telemetry.showMagneticFieldLines
+                        ? 'bg-sky-500/20 border-sky-500/45 text-sky-200'
+                        : 'bg-slate-900 border-slate-700 text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    <Magnet className="w-3 h-3" />
+                    <span>자기력선</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => onToggleMagnetotail(!telemetry.showMagnetotail)}
+                    className={`flex items-center gap-1 px-2 py-1 rounded border text-[10px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                      telemetry.showMagnetotail
+                        ? 'bg-indigo-500/20 border-indigo-400/45 text-indigo-200'
+                        : 'bg-slate-900 border-slate-700 text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    <Wind className="w-3 h-3" />
+                    <span>자기꼬리</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => onToggleAurora(!telemetry.showAurora)}
+                    className={`flex items-center gap-1 px-2 py-1 rounded border text-[10px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                      telemetry.showAurora
+                        ? 'bg-emerald-500/20 border-emerald-400/45 text-emerald-200'
+                        : 'bg-slate-900 border-slate-700 text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    <Sparkles className="w-3 h-3" />
+                    <span>오로라</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[10px] font-mono-tabular text-slate-400">
+                <span className="text-sky-300">
+                  자기장 {mag.strengthGauss < 0.1 ? mag.strengthGauss.toFixed(3) : mag.strengthGauss.toFixed(2)} G
+                </span>
+                <span className="text-slate-600">·</span>
+                <span>기울기 {Math.round(mag.tiltDeg)}°</span>
+                {mag.hasField && (
+                  <>
+                    <span className="text-slate-600">·</span>
+                    <span>자기권계면 {mag.standoffRp.toFixed(1)} Rₚ</span>
+                  </>
+                )}
+                <span className="text-slate-600">·</span>
+                {mag.hasField && mag.hasAtmosphere && mag.dominantGases.length > 0 ? (
+                  <span className="flex items-center gap-1 text-slate-300">
+                    <span
+                      className="inline-block w-2 h-2 rounded-full shrink-0"
+                      style={{
+                        background: `linear-gradient(180deg, ${mag.dominantGases[0].secondaryHex}, ${mag.dominantGases[0].primaryHex})`,
+                      }}
+                    />
+                    {mag.dominantGases.slice(0, 2).map((g) => g.formula).join('/')} 오로라
+                  </span>
+                ) : (
+                  <span className="text-amber-300/90 font-sans">{mag.statusLabel}</span>
+                )}
               </div>
             </div>
           )}

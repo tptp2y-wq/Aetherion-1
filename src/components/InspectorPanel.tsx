@@ -7,6 +7,7 @@ import {
   Flame,
   Globe,
   LogOut,
+  Magnet,
   Orbit,
   Plus,
   Search,
@@ -25,6 +26,7 @@ import {
   searchPlanetGases,
   solvePlanetAtmosphere,
 } from '../simulation/planetAtmosphere';
+import { solvePlanetMagnetosphere } from '../simulation/planetMagnetosphere';
 import {
   DEFAULT_APPROACH_DISTANCE_SCALE,
   EARTH_RADIUS_SCENE_UNITS,
@@ -323,6 +325,18 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
         mass: inspected.mass,
         stage: inspected.stage,
       })
+    : null;
+
+  const magTelemetry = activePlanet
+    ? solvePlanetMagnetosphere(
+        activePlanet,
+        {
+          temperature: inspected.temperature,
+          mass: inspected.mass,
+          stage: inspected.stage,
+        },
+        atmoTelemetry ?? undefined
+      )
     : null;
 
   const updateGasPartialPressure = (gasId: string, pressureBar: number) => {
@@ -899,6 +913,199 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                                 );
                               })}
                             </div>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Magnetic Field & Aurora Composition Control Block */}
+                  {magTelemetry && (
+                    <div className="p-2.5 rounded-lg bg-slate-950/90 border border-slate-800/90 space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-200">
+                          <Magnet className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                          자기장 및 오로라
+                        </span>
+                        <div className="flex items-center gap-0.5 bg-slate-900 border border-slate-800 rounded p-0.5">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onUpdatePlanet(inspected.id, activePlanet.id, {
+                                magneticFieldAuto: true,
+                                magneticFieldStrengthGauss: undefined,
+                                magneticTiltDeg: undefined,
+                              })
+                            }
+                            className={`px-1.5 py-0.5 rounded text-[10px] transition-colors cursor-pointer ${
+                              magTelemetry.isAuto
+                                ? 'bg-sky-500/25 text-sky-200 font-semibold'
+                                : 'text-slate-400 hover:text-slate-200'
+                            }`}
+                          >
+                            자동 추정
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onUpdatePlanet(inspected.id, activePlanet.id, {
+                                magneticFieldAuto: false,
+                                magneticFieldStrengthGauss: magTelemetry.strengthGauss,
+                                magneticTiltDeg: magTelemetry.tiltDeg,
+                              })
+                            }
+                            className={`px-1.5 py-0.5 rounded text-[10px] transition-colors cursor-pointer ${
+                              !magTelemetry.isAuto
+                                ? 'bg-amber-500/25 text-amber-200 font-semibold'
+                                : 'text-slate-400 hover:text-slate-200'
+                            }`}
+                          >
+                            수동 설정
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-[10px] font-mono-tabular text-slate-400">
+                        <span>
+                          태양풍{' '}
+                          {magTelemetry.windPressureIndex < 1
+                            ? magTelemetry.windPressureIndex.toFixed(2)
+                            : magTelemetry.windPressureIndex.toFixed(1)}
+                          ×
+                        </span>
+                        {magTelemetry.hasField ? (
+                          <>
+                            <span>자기권계면 {magTelemetry.standoffRp.toFixed(1)} Rₚ</span>
+                            <span>오로라 위도 {Math.round(magTelemetry.ovalLatDeg)}°</span>
+                          </>
+                        ) : (
+                          <span className="text-amber-300 font-sans">자기권 없음</span>
+                        )}
+                      </div>
+
+                      {/* Strength (Gauss) log slider + numeric input */}
+                      <div>
+                        <div className="flex items-center justify-between gap-2 mb-0.5">
+                          <span className="text-[11px] text-slate-400">쌍극자 세기</span>
+                          <CompactNumberInput
+                            value={magTelemetry.strengthGauss}
+                            decimals={magTelemetry.strengthGauss < 0.2 ? 3 : 2}
+                            min={0}
+                            max={25}
+                            step={0.05}
+                            unit="G"
+                            ariaLabel="행성 자기장 세기 (Gauss)"
+                            onCommit={(gVal) =>
+                              onUpdatePlanet(inspected.id, activePlanet.id, {
+                                magneticFieldAuto: false,
+                                magneticFieldStrengthGauss: Math.max(0, Math.min(25, gVal)),
+                                magneticTiltDeg: magTelemetry.tiltDeg,
+                              })
+                            }
+                          />
+                        </div>
+                        <input
+                          type="range"
+                          min={0}
+                          max={1}
+                          step={0.005}
+                          value={
+                            magTelemetry.strengthGauss <= 0.001
+                              ? 0
+                              : Math.max(
+                                  0,
+                                  Math.min(
+                                    1,
+                                    Math.log(1 + magTelemetry.strengthGauss * 20) /
+                                      Math.log(1 + 25 * 20)
+                                  )
+                                )
+                          }
+                          onChange={(e) => {
+                            const t = parseFloat(e.target.value);
+                            const gVal =
+                              t <= 0.005
+                                ? 0
+                                : Number(((Math.pow(1 + 25 * 20, t) - 1) / 20).toFixed(3));
+                            onUpdatePlanet(inspected.id, activePlanet.id, {
+                              magneticFieldAuto: false,
+                              magneticFieldStrengthGauss: gVal,
+                              magneticTiltDeg: magTelemetry.tiltDeg,
+                            });
+                          }}
+                          className="cosmos-slider w-full"
+                        />
+                      </div>
+
+                      {/* Magnetic Dipole Tilt (deg) slider + numeric input */}
+                      <div>
+                        <div className="flex items-center justify-between gap-2 mb-0.5">
+                          <span className="text-[11px] text-slate-400">자북 기울기</span>
+                          <CompactNumberInput
+                            value={magTelemetry.tiltDeg}
+                            decimals={1}
+                            min={0}
+                            max={90}
+                            step={1}
+                            unit="°"
+                            ariaLabel="행성 자기장 기울기 (도)"
+                            onCommit={(degVal) =>
+                              onUpdatePlanet(inspected.id, activePlanet.id, {
+                                magneticFieldAuto: false,
+                                magneticFieldStrengthGauss: magTelemetry.strengthGauss,
+                                magneticTiltDeg: Math.max(0, Math.min(90, degVal)),
+                              })
+                            }
+                          />
+                        </div>
+                        <input
+                          type="range"
+                          min={0}
+                          max={90}
+                          step={0.5}
+                          value={magTelemetry.tiltDeg}
+                          onChange={(e) =>
+                            onUpdatePlanet(inspected.id, activePlanet.id, {
+                              magneticFieldAuto: false,
+                              magneticFieldStrengthGauss: magTelemetry.strengthGauss,
+                              magneticTiltDeg: parseFloat(e.target.value),
+                            })
+                          }
+                          className="cosmos-slider amber w-full"
+                        />
+                      </div>
+
+                      {/* Dominant Emission Gas Swatches & Status */}
+                      <div className="pt-1 border-t border-slate-800/80 space-y-1">
+                        <div className="flex items-center justify-between gap-2 text-[10px]">
+                          <span className="text-slate-400">발광 상태</span>
+                          <span
+                            className={`font-medium truncate ${
+                              magTelemetry.hasField && magTelemetry.hasAtmosphere
+                                ? 'text-emerald-300'
+                                : 'text-amber-300'
+                            }`}
+                          >
+                            {magTelemetry.statusLabel}
+                          </span>
+                        </div>
+
+                        {magTelemetry.dominantGases.length > 0 && magTelemetry.hasAtmosphere && (
+                          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[10px] font-mono-tabular text-slate-300">
+                            {magTelemetry.dominantGases.map((g) => (
+                              <span key={g.id} className="flex items-center gap-1">
+                                <span
+                                  className="inline-block w-2.5 h-2.5 rounded-sm border border-white/15 shrink-0"
+                                  style={{
+                                    background: `linear-gradient(180deg, ${g.secondaryHex}, ${g.primaryHex})`,
+                                  }}
+                                />
+                                <span>{g.formula}</span>
+                                <span className="text-slate-500">
+                                  {Math.round(g.share * 100)}%
+                                </span>
+                              </span>
+                            ))}
                           </div>
                         )}
                       </div>

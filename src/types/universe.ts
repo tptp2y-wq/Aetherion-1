@@ -111,6 +111,35 @@ export interface PlanetAtmosphereTelemetry {
   biomeLabel: string;
 }
 
+export interface AuroraGasEmissionSummary {
+  id: string;
+  formula: string;
+  nameKo: string;
+  share: number;
+  primaryHex: string;
+  secondaryHex: string;
+}
+
+export interface PlanetMagnetosphereTelemetry {
+  isAuto: boolean;
+  strengthGauss: number;
+  autoStrengthGauss: number;
+  tiltDeg: number;
+  autoTiltDeg: number;
+  hasField: boolean;
+  hasAtmosphere: boolean;
+  windPressureIndex: number;
+  standoffRp: number;
+  visualStandoffRp: number;
+  visualTailLengthRp: number;
+  ovalLatDeg: number;
+  auroraIntensity: number;
+  primaryRgb: [number, number, number];
+  secondaryRgb: [number, number, number];
+  dominantGases: AuroraGasEmissionSummary[];
+  statusLabel: string;
+}
+
 export interface PlanetOrbit {
   id: string;
   name?: string;
@@ -127,6 +156,9 @@ export interface PlanetOrbit {
   axialSpinAngle?: number;
   axialRotationPeriodHours?: number;
   tidallyLocked?: boolean;
+  magneticFieldAuto?: boolean;
+  magneticFieldStrengthGauss?: number;
+  magneticTiltDeg?: number;
 }
 
 export interface StarEntity {
@@ -341,6 +373,9 @@ export interface TelemetrySnapshot {
   orbitalIlluminationAuto: boolean;
   orbitalIlluminationAzimuthDeg: number;
   orbitalIlluminationElevationDeg: number;
+  showMagneticFieldLines: boolean;
+  showMagnetotail: boolean;
+  showAurora: boolean;
   isMobileActive: boolean;
   timeline: TimelineState;
   inspected: InspectedObject | null;

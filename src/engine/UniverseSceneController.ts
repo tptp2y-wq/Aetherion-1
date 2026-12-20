@@ -27,6 +27,7 @@ import {
   computeStellarLuminositySun,
   solvePlanetAtmosphere,
 } from '../simulation/planetAtmosphere';
+import { solvePlanetMagnetosphere } from '../simulation/planetMagnetosphere';
 import {
   computeSpiralLogCoord,
   createGpuStarSampleScratch,
@@ -62,9 +63,11 @@ import {
   createGpuGalaxyStarsMaterial,
   createGravitationalLensingPassShader,
   createLensingRingMaterial,
+  createMagnetosphereLineMaterial,
   createMobileImpostorMaterial,
   createNebulaBackdropMaterial,
   createPlanetAtmosphereDomeMaterial,
+  createPlanetAuroraMaterial,
   createPlanetBeaconMaterial,
   createPlanetCloudMaterial,
   createPlanetTerrainMaterial,
@@ -344,6 +347,43 @@ export class UniverseSceneController {
   private heroSkyDomeMesh!: THREE.Mesh;
   private heroRingMat!: THREE.MeshStandardMaterial;
   private heroRingMesh!: THREE.Mesh;
+
+  // Planetary Magnetosphere & Polar Aurora (planet_orbit ONLY)
+  private heroMagRoot = new THREE.Group();
+  private heroAuroraGroup = new THREE.Group();
+  private heroAuroraNorthGeo!: THREE.BufferGeometry;
+  private heroAuroraSouthGeo!: THREE.BufferGeometry;
+  private heroAuroraNorthMat!: THREE.ShaderMaterial;
+  private heroAuroraSouthMat!: THREE.ShaderMaterial;
+  private heroAuroraNorthMesh!: THREE.Mesh;
+  private heroAuroraSouthMesh!: THREE.Mesh;
+  private heroFieldLinesGeo!: THREE.BufferGeometry;
+  private heroFieldLinesMat!: THREE.ShaderMaterial;
+  private heroFieldLines!: THREE.LineSegments;
+  private heroMagnetotailGeo!: THREE.BufferGeometry;
+  private heroMagnetotailMat!: THREE.ShaderMaterial;
+  private heroMagnetotailLines!: THREE.LineSegments;
+  private magLastAuroraLat = -999;
+  private magLastStandoff = -999;
+  private magLastTail = -999;
+  private magLastSunX = 999;
+  private magLastSunY = 999;
+  private magLastSunZ = 999;
+  private magLastDipoleX = 999;
+  private magLastDipoleY = 999;
+  private magLastDipoleZ = 999;
+  private magQuatScratch = new THREE.Quaternion();
+  private magDipoleVec = new THREE.Vector3(0, 1, 0);
+  private magFieldVertCount = 0;
+  private magTailVertCount = 0;
+  private magFieldPosBuf!: Float32Array;
+  private magFieldColBuf!: Float32Array;
+  private magFieldFlowBuf!: Float32Array;
+  private magFieldAlphaBuf!: Float32Array;
+  private magTailPosBuf!: Float32Array;
+  private magTailColBuf!: Float32Array;
+  private magTailFlowBuf!: Float32Array;
+  private magTailAlphaBuf!: Float32Array;
 
   private trackedPlanetStarId: string | null = null;
   private trackedPlanetId: string | null = null;
@@ -961,6 +1001,99 @@ export class UniverseSceneController {
       this.heroSkyDomeMesh,
       this.heroRingMesh
     );
+
+    // Initialize Magnetosphere & Dual-Pole Aurora Oval Rig (planet_orbit ONLY)
+    this.heroAuroraNorthMat = createPlanetAuroraMaterial();
+    this.heroAuroraSouthMat = createPlanetAuroraMaterial();
+    this.heroAuroraSouthMat.uniforms.uIsSouth.value = 1.0;
+
+    this.heroAuroraNorthGeo = this.createAuroraOvalGeometry(68, false);
+    this.heroAuroraSouthGeo = this.createAuroraOvalGeometry(68, true);
+    this.magLastAuroraLat = 68;
+
+    this.heroAuroraNorthMesh = new THREE.Mesh(this.heroAuroraNorthGeo, this.heroAuroraNorthMat);
+    this.heroAuroraNorthMesh.renderOrder = 6;
+    this.heroAuroraNorthMesh.frustumCulled = false;
+
+    this.heroAuroraSouthMesh = new THREE.Mesh(this.heroAuroraSouthGeo, this.heroAuroraSouthMat);
+    this.heroAuroraSouthMesh.renderOrder = 6;
+    this.heroAuroraSouthMesh.frustumCulled = false;
+
+    this.heroAuroraGroup.add(this.heroAuroraNorthMesh, this.heroAuroraSouthMesh);
+    this.heroAuroraGroup.visible = false;
+    this.heroMagRoot.add(this.heroAuroraGroup);
+
+    // Pre-allocate LineSegments buffers: closed dipole shells (16 azimuths * 3 shells * 36 segs * 2 verts = 3456)
+    const maxFieldVerts = 4096;
+    this.magFieldPosBuf = new Float32Array(maxFieldVerts * 3);
+    this.magFieldColBuf = new Float32Array(maxFieldVerts * 3);
+    this.magFieldFlowBuf = new Float32Array(maxFieldVerts);
+    this.magFieldAlphaBuf = new Float32Array(maxFieldVerts);
+    this.heroFieldLinesGeo = new THREE.BufferGeometry();
+    this.heroFieldLinesGeo.setAttribute(
+      'position',
+      new THREE.BufferAttribute(this.magFieldPosBuf, 3)
+    );
+    this.heroFieldLinesGeo.setAttribute(
+      'color',
+      new THREE.BufferAttribute(this.magFieldColBuf, 3)
+    );
+    this.heroFieldLinesGeo.setAttribute(
+      'aFlow',
+      new THREE.BufferAttribute(this.magFieldFlowBuf, 1)
+    );
+    this.heroFieldLinesGeo.setAttribute(
+      'aAlpha',
+      new THREE.BufferAttribute(this.magFieldAlphaBuf, 1)
+    );
+    this.heroFieldLinesGeo.setDrawRange(0, 0);
+    this.heroFieldLinesMat = createMagnetosphereLineMaterial();
+    this.heroFieldLinesMat.uniforms.uOpacity.value = 0.58;
+    this.heroFieldLines = new THREE.LineSegments(this.heroFieldLinesGeo, this.heroFieldLinesMat);
+    this.heroFieldLines.renderOrder = 7;
+    this.heroFieldLines.frustumCulled = false;
+    this.heroFieldLines.visible = false;
+    this.heroMagRoot.add(this.heroFieldLines);
+
+    // Pre-allocate Magnetotail & Bow-Shock buffers
+    const maxTailVerts = 4096;
+    this.magTailPosBuf = new Float32Array(maxTailVerts * 3);
+    this.magTailColBuf = new Float32Array(maxTailVerts * 3);
+    this.magTailFlowBuf = new Float32Array(maxTailVerts);
+    this.magTailAlphaBuf = new Float32Array(maxTailVerts);
+    this.heroMagnetotailGeo = new THREE.BufferGeometry();
+    this.heroMagnetotailGeo.setAttribute(
+      'position',
+      new THREE.BufferAttribute(this.magTailPosBuf, 3)
+    );
+    this.heroMagnetotailGeo.setAttribute(
+      'color',
+      new THREE.BufferAttribute(this.magTailColBuf, 3)
+    );
+    this.heroMagnetotailGeo.setAttribute(
+      'aFlow',
+      new THREE.BufferAttribute(this.magTailFlowBuf, 1)
+    );
+    this.heroMagnetotailGeo.setAttribute(
+      'aAlpha',
+      new THREE.BufferAttribute(this.magTailAlphaBuf, 1)
+    );
+    this.heroMagnetotailGeo.setDrawRange(0, 0);
+    this.heroMagnetotailMat = createMagnetosphereLineMaterial();
+    this.heroMagnetotailMat.uniforms.uOpacity.value = 0.54;
+    this.heroMagnetotailMat.uniforms.uFlowSpeed.value = 0.55;
+    this.heroMagnetotailLines = new THREE.LineSegments(
+      this.heroMagnetotailGeo,
+      this.heroMagnetotailMat
+    );
+    this.heroMagnetotailLines.renderOrder = 7;
+    this.heroMagnetotailLines.frustumCulled = false;
+    this.heroMagnetotailLines.visible = false;
+    this.heroMagRoot.add(this.heroMagnetotailLines);
+
+    this.heroMagRoot.visible = false;
+    this.heroPlanetGroup.add(this.heroMagRoot);
+
     this.heroPlanetGroup.visible = false;
     this.heroScene.add(this.heroPlanetGroup);
   }
@@ -1599,6 +1732,21 @@ export class UniverseSceneController {
     if (elevationDeg !== undefined && Number.isFinite(elevationDeg)) {
       this.engine.orbitalIlluminationElevationDeg = Math.max(-65, Math.min(65, elevationDeg));
     }
+    this.emitTelemetryNow();
+  }
+
+  public setShowMagneticFieldLines(show: boolean): void {
+    this.engine.showMagneticFieldLines = show;
+    this.emitTelemetryNow();
+  }
+
+  public setShowMagnetotail(show: boolean): void {
+    this.engine.showMagnetotail = show;
+    this.emitTelemetryNow();
+  }
+
+  public setShowAurora(show: boolean): void {
+    this.engine.showAurora = show;
     this.emitTelemetryNow();
   }
 
@@ -3418,6 +3566,479 @@ export class UniverseSceneController {
     if (planet.hasRing) {
       this.heroRingMesh.scale.setScalar(1.0);
     }
+
+    // Update Magnetosphere & Composition-Driven Polar Aurora (STRICTLY planet_orbit ONLY)
+    const showOrbitMag = !inSurface && this.engine.planetViewMode === 'planet_orbit';
+    if (!showOrbitMag) {
+      this.heroMagRoot.visible = false;
+      this.heroAuroraGroup.visible = false;
+      this.heroFieldLines.visible = false;
+      this.heroMagnetotailLines.visible = false;
+      return;
+    }
+
+    const mag = solvePlanetMagnetosphere(planet, star, atmo);
+    this.heroMagRoot.visible = mag.hasField;
+    if (!mag.hasField) {
+      this.heroAuroraGroup.visible = false;
+      this.heroFieldLines.visible = false;
+      this.heroMagnetotailLines.visible = false;
+      return;
+    }
+
+    // Compute dipole axis in hero space (tilted from rotational +Y by magneticTiltDeg and rotating with spin)
+    const tiltRad = THREE.MathUtils.degToRad(mag.tiltDeg);
+    const spinMag = spin * 0.96 + 0.35;
+    this.magDipoleVec
+      .set(Math.sin(tiltRad) * Math.cos(spinMag), Math.cos(tiltRad), Math.sin(tiltRad) * Math.sin(spinMag))
+      .normalize();
+
+    const upY = _basisN.set(0, 1, 0);
+    this.magQuatScratch.setFromUnitVectors(upY, this.magDipoleVec);
+    this.heroAuroraGroup.quaternion.copy(this.magQuatScratch);
+
+    // Polar Aurora Ovals
+    const auroraVis =
+      this.engine.showAurora && mag.hasAtmosphere && mag.auroraIntensity > 0.01;
+    this.heroAuroraGroup.visible = auroraVis;
+    if (auroraVis) {
+      if (Math.abs(mag.ovalLatDeg - this.magLastAuroraLat) > 0.55) {
+        this.heroAuroraNorthGeo.dispose();
+        this.heroAuroraSouthGeo.dispose();
+        this.heroAuroraNorthGeo = this.createAuroraOvalGeometry(mag.ovalLatDeg, false);
+        this.heroAuroraSouthGeo = this.createAuroraOvalGeometry(mag.ovalLatDeg, true);
+        this.heroAuroraNorthMesh.geometry = this.heroAuroraNorthGeo;
+        this.heroAuroraSouthMesh.geometry = this.heroAuroraSouthGeo;
+        this.magLastAuroraLat = mag.ovalLatDeg;
+      }
+
+      const nU = this.heroAuroraNorthMat.uniforms;
+      const sU = this.heroAuroraSouthMat.uniforms;
+      nU.uTime.value = elapsedSec;
+      sU.uTime.value = elapsedSec;
+      nU.uIntensity.value = mag.auroraIntensity;
+      sU.uIntensity.value = mag.auroraIntensity;
+      nU.uWindIndex.value = mag.windPressureIndex;
+      sU.uWindIndex.value = mag.windPressureIndex;
+      nU.uSunDir.value.copy(_sunDir);
+      sU.uSunDir.value.copy(_sunDir);
+      nU.uPrimaryColor.value.setRGB(mag.primaryRgb[0], mag.primaryRgb[1], mag.primaryRgb[2]);
+      sU.uPrimaryColor.value.setRGB(mag.primaryRgb[0], mag.primaryRgb[1], mag.primaryRgb[2]);
+      nU.uSecondaryColor.value.setRGB(mag.secondaryRgb[0], mag.secondaryRgb[1], mag.secondaryRgb[2]);
+      sU.uSecondaryColor.value.setRGB(mag.secondaryRgb[0], mag.secondaryRgb[1], mag.secondaryRgb[2]);
+    }
+
+    // Rebuild closed dipole field lines & magnetotail/bow-shock buffers only when parameters shift
+    const showLines = this.engine.showMagneticFieldLines;
+    const showTail = this.engine.showMagnetotail;
+    this.heroFieldLines.visible = showLines;
+    this.heroMagnetotailLines.visible = showTail;
+
+    if (showLines || showTail) {
+      const sunMoved =
+        Math.abs(_sunDir.x - this.magLastSunX) +
+        Math.abs(_sunDir.y - this.magLastSunY) +
+        Math.abs(_sunDir.z - this.magLastSunZ);
+      const dipoleMoved =
+        Math.abs(this.magDipoleVec.x - this.magLastDipoleX) +
+        Math.abs(this.magDipoleVec.y - this.magLastDipoleY) +
+        Math.abs(this.magDipoleVec.z - this.magLastDipoleZ);
+      const sizeMoved =
+        Math.abs(mag.visualStandoffRp - this.magLastStandoff) +
+        Math.abs(mag.visualTailLengthRp - this.magLastTail);
+
+      if (sunMoved > 0.015 || dipoleMoved > 0.015 || sizeMoved > 0.03) {
+        this.rebuildMagnetosphereBuffers(
+          this.magDipoleVec,
+          _sunDir,
+          mag.visualStandoffRp,
+          mag.visualTailLengthRp,
+          mag.primaryRgb
+        );
+        this.magLastSunX = _sunDir.x;
+        this.magLastSunY = _sunDir.y;
+        this.magLastSunZ = _sunDir.z;
+        this.magLastDipoleX = this.magDipoleVec.x;
+        this.magLastDipoleY = this.magDipoleVec.y;
+        this.magLastDipoleZ = this.magDipoleVec.z;
+        this.magLastStandoff = mag.visualStandoffRp;
+        this.magLastTail = mag.visualTailLengthRp;
+      }
+
+      const flowSpeed = 0.28 + 0.22 * Math.min(3, Math.log1p(mag.windPressureIndex));
+      this.heroFieldLinesMat.uniforms.uTime.value = elapsedSec;
+      this.heroFieldLinesMat.uniforms.uFlowSpeed.value = flowSpeed * 0.72;
+      this.heroMagnetotailMat.uniforms.uTime.value = elapsedSec;
+      this.heroMagnetotailMat.uniforms.uFlowSpeed.value = flowSpeed * 1.25;
+    }
+  }
+
+  private createAuroraOvalGeometry(ovalLatDeg: number, isSouth: boolean): THREE.BufferGeometry {
+    const lonSegs = 96;
+    const heightSegs = 10;
+    const vertCount = (lonSegs + 1) * (heightSegs + 1);
+    const positions = new Float32Array(vertCount * 3);
+    const uvs = new Float32Array(vertCount * 2);
+    const indices: number[] = [];
+
+    const latBaseRad = THREE.MathUtils.degToRad(Math.max(46, Math.min(80, ovalLatDeg)));
+    const signY = isSouth ? -1 : 1;
+    const rBase = 1.028;
+    const rTop = 1.132;
+
+    let vi = 0;
+    for (let j = 0; j <= heightSegs; j += 1) {
+      const h = j / heightSegs; // 0 = bright lower edge, 1 = upper diffuse fade
+      const r = rBase + (rTop - rBase) * Math.pow(h, 0.9);
+      // Slight gentle poleward/equatorward ribbon curve
+      const lat = latBaseRad - h * 0.045;
+      const cosLat = Math.cos(lat);
+      const sinLat = Math.sin(lat);
+
+      for (let i = 0; i <= lonSegs; i += 1) {
+        const u = i / lonSegs;
+        const theta = u * Math.PI * 2;
+        const wobble = Math.sin(theta * 3 + (isSouth ? 1.9 : 0.4)) * 0.015;
+        const cosL = Math.max(0.08, cosLat + wobble);
+        const sinL = Math.sqrt(Math.max(0.0, 1 - cosL * cosL));
+
+        positions[vi * 3] = Math.cos(theta) * cosL * r;
+        positions[vi * 3 + 1] = signY * sinL * r;
+        positions[vi * 3 + 2] = Math.sin(theta) * cosL * r;
+
+        uvs[vi * 2] = u;
+        uvs[vi * 2 + 1] = h;
+        vi += 1;
+      }
+    }
+
+    const rowStride = lonSegs + 1;
+    for (let j = 0; j < heightSegs; j += 1) {
+      for (let i = 0; i < lonSegs; i += 1) {
+        const a = j * rowStride + i;
+        const b = a + 1;
+        const c = (j + 1) * rowStride + i;
+        const d = c + 1;
+        indices.push(a, c, b, b, c, d);
+      }
+    }
+
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+    geo.setIndex(indices);
+    geo.computeVertexNormals();
+    return geo;
+  }
+
+  private rebuildMagnetosphereBuffers(
+    dipoleAxis: THREE.Vector3,
+    sunDir: THREE.Vector3,
+    visualStandoffRp: number,
+    visualTailLengthRp: number,
+    auroraPrimaryRgb: [number, number, number]
+  ): void {
+    // Orthogonal basis around magnetic dipole axis
+    if (Math.abs(dipoleAxis.x) < 0.85) {
+      _basisU.set(1, 0, 0).cross(dipoleAxis).normalize();
+    } else {
+      _basisU.set(0, 0, 1).cross(dipoleAxis).normalize();
+    }
+    _basisV.crossVectors(dipoleAxis, _basisU).normalize();
+
+    const sunX = sunDir.x;
+    const sunY = sunDir.y;
+    const sunZ = sunDir.z;
+
+    // 1. Closed Dipole Shells with Dayside Solar-Wind Compression
+    let fCursor = 0;
+    const fMax = this.magFieldFlowBuf.length - 2;
+    const shells = [1.85, Math.max(2.3, visualStandoffRp * 0.78), Math.max(2.8, visualStandoffRp * 1.05)];
+    const azCount = 12;
+    const segs = 28;
+
+    const pushFieldSeg = (
+      x0: number,
+      y0: number,
+      z0: number,
+      x1: number,
+      y1: number,
+      z1: number,
+      r: number,
+      g: number,
+      b: number,
+      flow0: number,
+      flow1: number,
+      a0: number,
+      a1: number
+    ) => {
+      if (fCursor >= fMax) return;
+      const i0 = fCursor * 3;
+      this.magFieldPosBuf[i0] = x0;
+      this.magFieldPosBuf[i0 + 1] = y0;
+      this.magFieldPosBuf[i0 + 2] = z0;
+      this.magFieldColBuf[i0] = r;
+      this.magFieldColBuf[i0 + 1] = g;
+      this.magFieldColBuf[i0 + 2] = b;
+      this.magFieldFlowBuf[fCursor] = flow0;
+      this.magFieldAlphaBuf[fCursor] = a0;
+
+      const i1 = (fCursor + 1) * 3;
+      this.magFieldPosBuf[i1] = x1;
+      this.magFieldPosBuf[i1 + 1] = y1;
+      this.magFieldPosBuf[i1 + 2] = z1;
+      this.magFieldColBuf[i1] = r;
+      this.magFieldColBuf[i1 + 1] = g;
+      this.magFieldColBuf[i1 + 2] = b;
+      this.magFieldFlowBuf[fCursor + 1] = flow1;
+      this.magFieldAlphaBuf[fCursor + 1] = a1;
+      fCursor += 2;
+    };
+
+    const compressPoint = (px: number, py: number, pz: number, shellIdx: number): [number, number, number] => {
+      const dist = Math.hypot(px, py, pz);
+      if (dist <= 1.02) return [px, py, pz];
+      const dotSun = (px * sunX + py * sunY + pz * sunZ) / dist;
+      const extRatio = THREE.MathUtils.clamp((dist - 1.0) / Math.max(0.5, visualStandoffRp), 0, 1.8);
+      if (dotSun > 0) {
+        // Compress dayside toward magnetopause standoff distance
+        const squeeze = 1.0 - Math.min(0.48, dotSun * dotSun * extRatio * (0.28 + shellIdx * 0.12));
+        return [px * squeeze, py * squeeze, pz * squeeze];
+      }
+      // Gently stretch nightside lobe backward along anti-solar direction
+      const stretch = -dotSun * extRatio * (0.34 + shellIdx * 0.36) * (visualTailLengthRp / 6.5);
+      return [
+        px - sunX * stretch * 0.72,
+        py - sunY * stretch * 0.72,
+        pz - sunZ * stretch * 0.72,
+      ];
+    };
+
+    for (let sIdx = 0; sIdx < shells.length; sIdx += 1) {
+      const L = shells[sIdx];
+      const latMax = Math.acos(Math.sqrt(Math.min(0.99, 1.0 / L)));
+      const shellAlphaBase = sIdx === 0 ? 0.54 : sIdx === 1 ? 0.42 : 0.28;
+      // Blend sky-blue dipole lines gently with faint aurora primary tint near inner footprints
+      const colR = THREE.MathUtils.lerp(0.22, auroraPrimaryRgb[0], 0.14);
+      const colG = THREE.MathUtils.lerp(0.74, auroraPrimaryRgb[1], 0.14);
+      const colB = THREE.MathUtils.lerp(0.98, auroraPrimaryRgb[2], 0.12);
+
+      for (let aIdx = 0; aIdx < azCount; aIdx += 1) {
+        const phi = (aIdx / azCount) * Math.PI * 2;
+        const cPhi = Math.cos(phi);
+        const sPhi = Math.sin(phi);
+        let prevX = 0;
+        let prevY = 0;
+        let prevZ = 0;
+        let prevT = 0;
+
+        for (let k = 0; k <= segs; k += 1) {
+          const t = k / segs;
+          const lat = THREE.MathUtils.lerp(-latMax, latMax, t);
+          const cosL = Math.cos(lat);
+          const sinL = Math.sin(lat);
+          const rDip = Math.max(1.01, L * cosL * cosL);
+          const eq = rDip * cosL;
+          const polar = rDip * sinL;
+          const rx =
+            dipoleAxis.x * polar + (_basisU.x * cPhi + _basisV.x * sPhi) * eq;
+          const ry =
+            dipoleAxis.y * polar + (_basisU.y * cPhi + _basisV.y * sPhi) * eq;
+          const rz =
+            dipoleAxis.z * polar + (_basisU.z * cPhi + _basisV.z * sPhi) * eq;
+          const [cx, cy, cz] = compressPoint(rx, ry, rz, sIdx);
+
+          if (k > 0) {
+            const footFade = Math.sin(Math.min(Math.PI, Math.max(0, t * Math.PI)));
+            const a0 = shellAlphaBase * (0.28 + 0.72 * Math.pow(footFade, 0.45));
+            const a1 = a0;
+            pushFieldSeg(prevX, prevY, prevZ, cx, cy, cz, colR, colG, colB, prevT, t, a0, a1);
+          }
+          prevX = cx;
+          prevY = cy;
+          prevZ = cz;
+          prevT = t;
+        }
+      }
+    }
+
+    this.magFieldVertCount = fCursor;
+    (this.heroFieldLinesGeo.attributes.position as THREE.BufferAttribute).needsUpdate = true;
+    (this.heroFieldLinesGeo.attributes.color as THREE.BufferAttribute).needsUpdate = true;
+    (this.heroFieldLinesGeo.attributes.aFlow as THREE.BufferAttribute).needsUpdate = true;
+    (this.heroFieldLinesGeo.attributes.aAlpha as THREE.BufferAttribute).needsUpdate = true;
+    this.heroFieldLinesGeo.setDrawRange(0, this.magFieldVertCount);
+
+    // 2. Bow Shock Arcs & Anti-Solar Magnetotail Streamers
+    // Anti-sunward axis = -sunDir
+    const tailAx = -sunX;
+    const tailAy = -sunY;
+    const tailAz = -sunZ;
+    if (Math.abs(tailAx) < 0.85) {
+      _basisU.set(1, 0, 0).cross(_vec3A.set(tailAx, tailAy, tailAz)).normalize();
+    } else {
+      _basisU.set(0, 1, 0).cross(_vec3A.set(tailAx, tailAy, tailAz)).normalize();
+    }
+    _basisV.crossVectors(_vec3A, _basisU).normalize();
+
+    let tCursor = 0;
+    const tMax = this.magTailFlowBuf.length - 2;
+    const pushTailSeg = (
+      x0: number,
+      y0: number,
+      z0: number,
+      x1: number,
+      y1: number,
+      z1: number,
+      r: number,
+      g: number,
+      b: number,
+      flow0: number,
+      flow1: number,
+      a0: number,
+      a1: number
+    ) => {
+      if (tCursor >= tMax) return;
+      const i0 = tCursor * 3;
+      this.magTailPosBuf[i0] = x0;
+      this.magTailPosBuf[i0 + 1] = y0;
+      this.magTailPosBuf[i0 + 2] = z0;
+      this.magTailColBuf[i0] = r;
+      this.magTailColBuf[i0 + 1] = g;
+      this.magTailColBuf[i0 + 2] = b;
+      this.magTailFlowBuf[tCursor] = flow0;
+      this.magTailAlphaBuf[tCursor] = a0;
+
+      const i1 = (tCursor + 1) * 3;
+      this.magTailPosBuf[i1] = x1;
+      this.magTailPosBuf[i1 + 1] = y1;
+      this.magTailPosBuf[i1 + 2] = z1;
+      this.magTailColBuf[i1] = r;
+      this.magTailColBuf[i1 + 1] = g;
+      this.magTailColBuf[i1 + 2] = b;
+      this.magTailFlowBuf[tCursor + 1] = flow1;
+      this.magTailAlphaBuf[tCursor + 1] = a1;
+      tCursor += 2;
+    };
+
+    const bowStand = visualStandoffRp * 1.18;
+    const tailLen = visualTailLengthRp;
+    const ribCount = 12;
+    const tailSegs = 26;
+
+    // Swept magnetopause / bow-shock paraboloid ribs streaming anti-sunward
+    for (let rIdx = 0; rIdx < ribCount; rIdx += 1) {
+      const phi = (rIdx / ribCount) * Math.PI * 2;
+      const radX = _basisU.x * Math.cos(phi) + _basisV.x * Math.sin(phi);
+      const radY = _basisU.y * Math.cos(phi) + _basisV.y * Math.sin(phi);
+      const radZ = _basisU.z * Math.cos(phi) + _basisV.z * Math.sin(phi);
+
+      let prevX = 0;
+      let prevY = 0;
+      let prevZ = 0;
+      let prevT = 0;
+      for (let k = 0; k <= tailSegs; k += 1) {
+        const t = k / tailSegs;
+        // Parabolic curve: starts at dayside nose (-bowStand along tailAxis) and sweeps past planet into tail
+        const axial = -bowStand + t * (bowStand + tailLen);
+        const flare = Math.sqrt(Math.max(0, t)) * bowStand * 1.65;
+        const cx = tailAx * axial + radX * flare;
+        const cy = tailAy * axial + radY * flare;
+        const cz = tailAz * axial + radZ * flare;
+
+        if (k > 0) {
+          const fadeIn = Math.min(1, t / 0.14);
+          const fadeOut = Math.pow(1 - t, 0.72);
+          const alpha = 0.44 * fadeIn * fadeOut;
+          // Shift smoothly from sky-cyan bow shock nose -> blue-indigo magnetotail
+          const cr = THREE.MathUtils.lerp(0.26, 0.4, t);
+          const cg = THREE.MathUtils.lerp(0.8, 0.42, t);
+          const cb = THREE.MathUtils.lerp(1.0, 0.96, t);
+          pushTailSeg(prevX, prevY, prevZ, cx, cy, cz, cr, cg, cb, prevT, t, alpha, alpha * 0.92);
+        }
+        prevX = cx;
+        prevY = cy;
+        prevZ = cz;
+        prevT = t;
+      }
+    }
+
+    // Bow-shock cross-sectional rings (front nose & mid-flank)
+    const ringTs = [0.06, 0.18, 0.36];
+    const ringSegs = 28;
+    for (const rt of ringTs) {
+      const axial = -bowStand + rt * (bowStand + tailLen);
+      const flare = Math.sqrt(Math.max(0, rt)) * bowStand * 1.65;
+      const ringAlpha = rt < 0.12 ? 0.34 : 0.22;
+      const cr = THREE.MathUtils.lerp(0.32, 0.42, rt);
+      const cg = THREE.MathUtils.lerp(0.84, 0.46, rt);
+      const cb = 1.0;
+
+      for (let k = 0; k < ringSegs; k += 1) {
+        const a0 = (k / ringSegs) * Math.PI * 2;
+        const a1 = ((k + 1) / ringSegs) * Math.PI * 2;
+        const x0 = tailAx * axial + (_basisU.x * Math.cos(a0) + _basisV.x * Math.sin(a0)) * flare;
+        const y0 = tailAy * axial + (_basisU.y * Math.cos(a0) + _basisV.y * Math.sin(a0)) * flare;
+        const z0 = tailAz * axial + (_basisU.z * Math.cos(a0) + _basisV.z * Math.sin(a0)) * flare;
+        const x1 = tailAx * axial + (_basisU.x * Math.cos(a1) + _basisV.x * Math.sin(a1)) * flare;
+        const y1 = tailAy * axial + (_basisU.y * Math.cos(a1) + _basisV.y * Math.sin(a1)) * flare;
+        const z1 = tailAz * axial + (_basisU.z * Math.cos(a1) + _basisV.z * Math.sin(a1)) * flare;
+        pushTailSeg(x0, y0, z0, x1, y1, z1, cr, cg, cb, rt, rt, ringAlpha, ringAlpha);
+      }
+    }
+
+    // Open polar cusp lines streaming backward from N & S magnetic poles
+    const cuspCount = 6;
+    for (const poleSign of [-1, 1]) {
+      for (let cIdx = 0; cIdx < cuspCount; cIdx += 1) {
+        const phi = (cIdx / cuspCount) * Math.PI * 2;
+        const px0 =
+          dipoleAxis.x * (poleSign * 0.96) +
+          (_basisU.x * Math.cos(phi) + _basisV.x * Math.sin(phi)) * 0.28;
+        const py0 =
+          dipoleAxis.y * (poleSign * 0.96) +
+          (_basisU.y * Math.cos(phi) + _basisV.y * Math.sin(phi)) * 0.28;
+        const pz0 =
+          dipoleAxis.z * (poleSign * 0.96) +
+          (_basisU.z * Math.cos(phi) + _basisV.z * Math.sin(phi)) * 0.28;
+
+        let prevX = px0;
+        let prevY = py0;
+        let prevZ = pz0;
+        for (let k = 1; k <= 18; k += 1) {
+          const t = k / 18;
+          const driftTail = Math.pow(t, 1.35) * tailLen * 0.92;
+          const liftPole = (1 - Math.pow(t, 0.72)) * poleSign * 1.45 * t;
+          const cx =
+            px0 +
+            dipoleAxis.x * (liftPole + poleSign * t * 0.6) +
+            tailAx * driftTail;
+          const cy =
+            py0 +
+            dipoleAxis.y * (liftPole + poleSign * t * 0.6) +
+            tailAy * driftTail;
+          const cz =
+            pz0 +
+            dipoleAxis.z * (liftPole + poleSign * t * 0.6) +
+            tailAz * driftTail;
+          const alpha = 0.36 * (1 - t * 0.85);
+          const cr = THREE.MathUtils.lerp(auroraPrimaryRgb[0], 0.44, t);
+          const cg = THREE.MathUtils.lerp(auroraPrimaryRgb[1], 0.46, t);
+          const cb = THREE.MathUtils.lerp(auroraPrimaryRgb[2], 0.98, t);
+          pushTailSeg(prevX, prevY, prevZ, cx, cy, cz, cr, cg, cb, t - 1 / 18, t, alpha, alpha * 0.9);
+          prevX = cx;
+          prevY = cy;
+          prevZ = cz;
+        }
+      }
+    }
+
+    this.magTailVertCount = tCursor;
+    (this.heroMagnetotailGeo.attributes.position as THREE.BufferAttribute).needsUpdate = true;
+    (this.heroMagnetotailGeo.attributes.color as THREE.BufferAttribute).needsUpdate = true;
+    (this.heroMagnetotailGeo.attributes.aFlow as THREE.BufferAttribute).needsUpdate = true;
+    (this.heroMagnetotailGeo.attributes.aAlpha as THREE.BufferAttribute).needsUpdate = true;
+    this.heroMagnetotailGeo.setDrawRange(0, this.magTailVertCount);
   }
 
   private syncCloseRangeStarDetails(camDist: number, elapsedSec: number): void {
@@ -4007,6 +4628,14 @@ export class UniverseSceneController {
     this.heroAtmoLimbMat.dispose();
     this.heroSkyDomeMat.dispose();
     this.heroRingMat.dispose();
+    this.heroAuroraNorthGeo.dispose();
+    this.heroAuroraSouthGeo.dispose();
+    this.heroAuroraNorthMat.dispose();
+    this.heroAuroraSouthMat.dispose();
+    this.heroFieldLinesGeo.dispose();
+    this.heroFieldLinesMat.dispose();
+    this.heroMagnetotailGeo.dispose();
+    this.heroMagnetotailMat.dispose();
     this.planetBeaconGeo.dispose();
     this.planetBeaconMat.dispose();
 

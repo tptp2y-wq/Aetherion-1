@@ -87,6 +87,9 @@ export default function App() {
     orbitalIlluminationAuto: true,
     orbitalIlluminationAzimuthDeg: 35,
     orbitalIlluminationElevationDeg: 18,
+    showMagneticFieldLines: true,
+    showMagnetotail: true,
+    showAurora: true,
     timeline: {
       currentTime: 0,
       maxTime: 0.00001,
@@ -467,6 +470,18 @@ export default function App() {
     []
   );
 
+  const handleToggleMagneticFieldLines = useCallback((enabled: boolean) => {
+    controllerRef.current?.setShowMagneticFieldLines(enabled);
+  }, []);
+
+  const handleToggleMagnetotail = useCallback((enabled: boolean) => {
+    controllerRef.current?.setShowMagnetotail(enabled);
+  }, []);
+
+  const handleToggleAurora = useCallback((enabled: boolean) => {
+    controllerRef.current?.setShowAurora(enabled);
+  }, []);
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
@@ -566,6 +581,9 @@ export default function App() {
           onExit={handleExitPlanetView}
           onToggleOrbitalAutoTour={handleToggleOrbitalAutoTour}
           onUpdateOrbitalIllumination={handleUpdateOrbitalIllumination}
+          onToggleMagneticFieldLines={handleToggleMagneticFieldLines}
+          onToggleMagnetotail={handleToggleMagnetotail}
+          onToggleAurora={handleToggleAurora}
         />
       )}
 

@@ -304,6 +304,9 @@ export class UniverseEngine {
   public orbitalIlluminationAuto = true;
   public orbitalIlluminationAzimuthDeg = 35;
   public orbitalIlluminationElevationDeg = 18;
+  public showMagneticFieldLines = true;
+  public showMagnetotail = true;
+  public showAurora = true;
   public isMobileActive = false;
   public cameraDistance = 105;
   public cameraTarget: [number, number, number] = [0, 0, 0];
@@ -3861,6 +3864,18 @@ export class UniverseEngine {
     if (patch.axialSpinAngle !== undefined && Number.isFinite(patch.axialSpinAngle)) {
       p.axialSpinAngle = patch.axialSpinAngle;
     }
+    if (patch.magneticFieldAuto !== undefined) {
+      p.magneticFieldAuto = patch.magneticFieldAuto;
+    }
+    if (
+      patch.magneticFieldStrengthGauss !== undefined &&
+      Number.isFinite(patch.magneticFieldStrengthGauss)
+    ) {
+      p.magneticFieldStrengthGauss = Math.max(0, Math.min(25, patch.magneticFieldStrengthGauss));
+    }
+    if (patch.magneticTiltDeg !== undefined && Number.isFinite(patch.magneticTiltDeg)) {
+      p.magneticTiltDeg = Math.max(0, Math.min(90, patch.magneticTiltDeg));
+    }
 
     if (geometryDirty) {
       this.planetDirtyStarIds.add(s.id);
@@ -4008,6 +4023,9 @@ export class UniverseEngine {
       orbitalIlluminationAuto: this.orbitalIlluminationAuto,
       orbitalIlluminationAzimuthDeg: this.orbitalIlluminationAzimuthDeg,
       orbitalIlluminationElevationDeg: this.orbitalIlluminationElevationDeg,
+      showMagneticFieldLines: this.showMagneticFieldLines,
+      showMagnetotail: this.showMagnetotail,
+      showAurora: this.showAurora,
       isMobileActive: this.isMobileActive,
       timeline: {
         currentTime: this.currentTime,
@@ -4155,6 +4173,9 @@ export class UniverseEngine {
         axialSpinAngle: p.axialSpinAngle ?? 0,
         axialRotationPeriodHours: p.axialRotationPeriodHours ?? getDefaultRotationPeriodHours(pType),
         tidallyLocked: p.tidallyLocked ?? false,
+        magneticFieldAuto: p.magneticFieldAuto ?? true,
+        magneticFieldStrengthGauss: p.magneticFieldStrengthGauss,
+        magneticTiltDeg: p.magneticTiltDeg,
       };
     };
 
