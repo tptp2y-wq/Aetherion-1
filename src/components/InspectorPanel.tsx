@@ -28,6 +28,24 @@ import {
 } from '../simulation/planetAtmosphere';
 import { solvePlanetMagnetosphere } from '../simulation/planetMagnetosphere';
 import {
+  getDefaultMineralsForPlanet,
+  resolvePlanetBaseColorHex,
+  solvePlanetMinerals,
+  SURFACE_MINERAL_CATALOG,
+  SURFACE_MINERAL_PRESETS,
+} from '../simulation/planetMinerals';
+import {
+  PLANET_RING_LABELS,
+  PLANET_RING_ORDER,
+  resolveEffectiveRingPreset,
+} from '../simulation/planetRings';
+import {
+  BINARY_ARCHETYPES,
+  BINARY_SEPARATION_LABELS,
+  BINARY_SEPARATION_VALUES,
+  BINARY_STAGE_OPTIONS,
+} from '../simulation/binaryPresets';
+import {
   DEFAULT_APPROACH_DISTANCE_SCALE,
   EARTH_RADIUS_SCENE_UNITS,
   GALAXY_MORPHOLOGY_LABELS,
@@ -46,12 +64,14 @@ import {
   STAGE_LABELS,
 } from '../simulation/universeConstants';
 import {
+  BinarySeparationTier,
   EvolutionStage,
   GalaxyUpdatePatch,
   InspectedObject,
   PlanetOrbit,
   PlanetType,
   PlanetViewMode,
+  SpectralClass,
   StarUpdatePatch,
 } from '../types/universe';
 
@@ -74,7 +94,19 @@ interface InspectorPanelProps {
   onUpdateGalaxy: (id: string, patch: GalaxyUpdatePatch) => void;
   onTriggerStarFormation: (galaxyId: string) => void;
   onSelectStarFromGalaxy: (starId: string) => void;
-  onAddCompanionStar?: (starId: string) => void;
+  onAddCompanionStar?: (
+    starId: string,
+    opts?: {
+      companionClass?: SpectralClass;
+      companionStage?: EvolutionStage;
+      separation?: number;
+      eccentricity?: number;
+    }
+  ) => void;
+  onUpdateBinarySystem?: (
+    starId: string,
+    patch: { separation?: number; eccentricity?: number; inclination?: number }
+  ) => void;
   onSeparateBinaryStar?: (starId: string) => void;
   onFocus: (zoomOverride?: number) => void;
   onTriggerSupernova: () => void;
@@ -259,6 +291,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   onTriggerStarFormation,
   onSelectStarFromGalaxy,
   onAddCompanionStar,
+  onUpdateBinarySystem,
   onSeparateBinaryStar,
   onFocus,
   onTriggerSupernova,
@@ -269,6 +302,12 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   const [planetNameDraft, setPlanetNameDraft] = useState('');
   const [advancedAtmoOpen, setAdvancedAtmoOpen] = useState(false);
   const [gasSearchQuery, setGasSearchQuery] = useState('');
+  const [mineralAddId, setMineralAddId] = useState('olivine');
+  const [companionClassDraft, setCompanionClassDraft] = useState<SpectralClass>('K');
+  const [companionStageDraft, setCompanionStageDraft] =
+    useState<EvolutionStage>('main_sequence');
+  const [companionSepTier, setCompanionSepTier] = useState<BinarySeparationTier>('normal');
+  const [companionEccDraft, setCompanionEccDraft] = useState(0.08);
 
   useEffect(() => {
     if (inspected) {
@@ -288,10 +327,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
 
   if (!inspected) return null;
 
-  const canHavePlanets =
-    inspected.kind === 'star' &&
-    inspected.stage !== 'black_hole' &&
-    inspected.stage !== 'neutron_star';
+  const canHavePlanets = inspected.kind === 'star';
 
   const showPlanetsTab = canHavePlanets && activeTab === 'planets';
 
@@ -615,11 +651,15 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                             type="button"
                             onClick={() => {
                               const spec = PLANET_TYPE_PRESETS[pt];
+                              const isSolid = pt === 'rocky' || pt === 'ocean' || pt === 'desert';
                               onUpdatePlanet(inspected.id, activePlanet.id, {
                                 planetType: pt,
                                 color: spec.defaultColor,
                                 radius: spec.defaultRadius,
                                 hasRing: spec.defaultRing,
+                                ringPreset: 'auto',
+                                surfaceMinerals: getDefaultMineralsForPlanet(pt),
+                                surfaceColorAuto: isSolid,
                                 atmosphereGases: getDefaultAtmosphereForPlanet(pt),
                                 axialRotationPeriodHours: getDefaultRotationPeriodHours(pt),
                               });
@@ -1353,55 +1393,272 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     />
                   </div>
 
-                  <div className="flex items-center justify-between gap-2 pt-1">
-                    <div className="flex items-center gap-1.5">
-                      <span className="text-[11px] text-slate-400">색상</span>
-                      {PLANET_TYPE_PRESETS[
-                        activePlanet.planetType ?? 'rocky'
-                      ].swatches.map((hex) => (
-                        <button
-                          key={hex}
-                          type="button"
-                          onClick={() =>
-                            onUpdatePlanet(inspected.id, activePlanet.id, { color: hex })
+                  {/* Surface Mineral Composition & Base Albedo */}
+                  {(() => {
+                    const pType = activePlanet.planetType ?? 'rocky';
+                    const isSolid =
+                      pType === 'rocky' || pType === 'ocean' || pType === 'desert';
+                    if (!isSolid) {
+                      return (
+                        <div className="px-2.5 py-2 rounded-lg bg-slate-950/75 border border-slate-800/80 text-[10px] text-slate-400">
+                          가스·얼음 거대 행성은 지표면 광물 대신 대기 구름층 색상이 기본 표면색을 결정합니다.
+                        </div>
+                      );
+                    }
+                    const mineralInfo = solvePlanetMinerals(activePlanet);
+                    const rawMinerals: Record<string, number> =
+                      activePlanet.surfaceMinerals ?? getDefaultMineralsForPlanet(pType);
+                    const availableToAdd = SURFACE_MINERAL_CATALOG.filter(
+                      (m) => !(m.id in rawMinerals) || rawMinerals[m.id] <= 0.01
+                    );
+                    const effectiveBaseHex = resolvePlanetBaseColorHex(activePlanet);
+
+                    return (
+                      <div className="p-2.5 rounded-lg bg-slate-950/90 border border-slate-800/90 space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-1.5">
+                            <span
+                              className="w-3 h-3 rounded-sm border border-slate-600 shrink-0"
+                              style={{ backgroundColor: effectiveBaseHex }}
+                            />
+                            <span className="text-[11px] font-semibold text-slate-200">
+                              지표면 광물 조성
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onUpdatePlanet(inspected.id, activePlanet.id, {
+                                surfaceColorAuto: !mineralInfo.isAutoColor,
+                              })
+                            }
+                            className={`px-2 py-0.5 rounded text-[10px] font-medium border transition-colors cursor-pointer ${
+                              mineralInfo.isAutoColor
+                                ? 'bg-sky-500/20 text-sky-300 border-sky-500/45'
+                                : 'bg-slate-900 text-slate-400 border-slate-700'
+                            }`}
+                          >
+                            {mineralInfo.isAutoColor ? '광물 자동색' : '수동 색'}
+                          </button>
+                        </div>
+
+                        <div className="flex items-center justify-between text-[10px] text-slate-400">
+                          <span className="truncate">{mineralInfo.dominantSummary}</span>
+                          <span className="font-mono-tabular text-slate-300 shrink-0 ml-2">
+                            {effectiveBaseHex.toUpperCase()}
+                          </span>
+                        </div>
+
+                        {/* Surface Crust Presets */}
+                        <div className="grid grid-cols-4 gap-1">
+                          {SURFACE_MINERAL_PRESETS.map((preset) => (
+                            <button
+                              key={preset.id}
+                              type="button"
+                              onClick={() =>
+                                onUpdatePlanet(inspected.id, activePlanet.id, {
+                                  surfaceMinerals: { ...preset.minerals },
+                                  surfaceColorAuto: true,
+                                })
+                              }
+                              className="py-1 px-1 rounded text-[10px] border border-slate-800 bg-slate-900/80 text-slate-300 hover:border-sky-500/45 hover:text-white transition-colors truncate cursor-pointer"
+                            >
+                              {preset.label}
+                            </button>
+                          ))}
+                        </div>
+
+                        {/* Active Mineral Sliders */}
+                        <div className="space-y-1.5 pt-0.5">
+                          {mineralInfo.shares.map((share) => (
+                            <div key={share.id} className="flex items-center gap-1.5">
+                              <span
+                                className="w-2.5 h-2.5 rounded-sm border border-slate-700 shrink-0"
+                                style={{ backgroundColor: share.hex }}
+                              />
+                              <span className="w-16 text-[10px] text-slate-300 truncate">
+                                {share.nameKo}
+                              </span>
+                              <input
+                                type="range"
+                                min={0}
+                                max={100}
+                                step={1}
+                                value={Math.round(share.weight)}
+                                onChange={(e) => {
+                                  const next = { ...rawMinerals };
+                                  const v = parseFloat(e.target.value);
+                                  if (v <= 0) {
+                                    delete next[share.id];
+                                  } else {
+                                    next[share.id] = v;
+                                  }
+                                  onUpdatePlanet(inspected.id, activePlanet.id, {
+                                    surfaceMinerals: next,
+                                    surfaceColorAuto: true,
+                                  });
+                                }}
+                                aria-label={`${share.nameKo} 비율`}
+                                className="cosmos-slider flex-1"
+                              />
+                              <span className="w-8 text-right font-mono-tabular text-[10px] text-sky-300 shrink-0">
+                                {share.percent}%
+                              </span>
+                              {mineralInfo.shares.length > 1 && (
+                                <button
+                                  type="button"
+                                  aria-label={`${share.nameKo} 제거`}
+                                  onClick={() => {
+                                    const next = { ...rawMinerals };
+                                    delete next[share.id];
+                                    onUpdatePlanet(inspected.id, activePlanet.id, {
+                                      surfaceMinerals: next,
+                                      surfaceColorAuto: true,
+                                    });
+                                  }}
+                                  className="text-slate-500 hover:text-rose-300 cursor-pointer"
+                                >
+                                  <X className="w-3 h-3" />
+                                </button>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+
+                        {/* Add Mineral Row */}
+                        {availableToAdd.length > 0 && (
+                          <div className="flex items-center gap-1.5 pt-1 border-t border-slate-800/70">
+                            <select
+                              value={
+                                availableToAdd.some((m) => m.id === mineralAddId)
+                                  ? mineralAddId
+                                  : availableToAdd[0].id
+                              }
+                              onChange={(e) => setMineralAddId(e.target.value)}
+                              className="flex-1 px-2 py-1 rounded bg-slate-900 border border-slate-800 text-[10px] text-slate-200 focus:outline-none focus:border-sky-500"
+                            >
+                              {availableToAdd.map((m) => (
+                                <option key={m.id} value={m.id}>
+                                  {m.nameKo} ({m.formula})
+                                </option>
+                              ))}
+                            </select>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const pickId = availableToAdd.some((m) => m.id === mineralAddId)
+                                  ? mineralAddId
+                                  : availableToAdd[0].id;
+                                onUpdatePlanet(inspected.id, activePlanet.id, {
+                                  surfaceMinerals: {
+                                    ...rawMinerals,
+                                    [pickId]: 20,
+                                  },
+                                  surfaceColorAuto: true,
+                                });
+                              }}
+                              className="px-2 py-1 rounded border border-sky-500/35 bg-sky-500/15 text-sky-200 hover:bg-sky-500/25 text-[10px] cursor-pointer shrink-0"
+                            >
+                              광물 추가
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
+
+                  {/* Color Swatches & Ring Toggle */}
+                  <div className="space-y-2 pt-1 border-t border-slate-800/70">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-[11px] text-slate-400">색상</span>
+                        {PLANET_TYPE_PRESETS[
+                          activePlanet.planetType ?? 'rocky'
+                        ].swatches.map((hex) => (
+                          <button
+                            key={hex}
+                            type="button"
+                            onClick={() =>
+                              onUpdatePlanet(inspected.id, activePlanet.id, {
+                                color: hex,
+                                surfaceColorAuto: false,
+                              })
+                            }
+                            aria-label={`색상 ${hex}`}
+                            className={`w-5 h-5 rounded-full border cursor-pointer ${
+                              !activePlanet.surfaceColorAuto &&
+                              activePlanet.color.toLowerCase() === hex.toLowerCase()
+                                ? 'border-white scale-110'
+                                : 'border-slate-700'
+                            }`}
+                            style={{ backgroundColor: hex }}
+                          />
+                        ))}
+                        <input
+                          type="color"
+                          value={resolvePlanetBaseColorHex(activePlanet)}
+                          onChange={(e) =>
+                            onUpdatePlanet(inspected.id, activePlanet.id, {
+                              color: e.target.value,
+                              surfaceColorAuto: false,
+                            })
                           }
-                          aria-label={`색상 ${hex}`}
-                          className={`w-5 h-5 rounded-full border cursor-pointer ${
-                            activePlanet.color.toLowerCase() === hex.toLowerCase()
-                              ? 'border-white scale-110'
-                              : 'border-slate-700'
-                          }`}
-                          style={{ backgroundColor: hex }}
+                          aria-label="사용자 지정 행성 색상"
+                          className="w-6 h-5 bg-transparent border-0 cursor-pointer p-0"
                         />
-                      ))}
-                      <input
-                        type="color"
-                        value={activePlanet.color}
-                        onChange={(e) =>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() =>
                           onUpdatePlanet(inspected.id, activePlanet.id, {
-                            color: e.target.value,
+                            hasRing: !activePlanet.hasRing,
                           })
                         }
-                        aria-label="사용자 지정 행성 색상"
-                        className="w-6 h-5 bg-transparent border-0 cursor-pointer p-0"
-                      />
+                        className={`px-2.5 py-1 rounded text-[11px] font-medium border transition-colors cursor-pointer ${
+                          activePlanet.hasRing
+                            ? 'bg-sky-500/20 text-sky-300 border-sky-500/45'
+                            : 'bg-slate-950 text-slate-400 border-slate-800'
+                        }`}
+                      >
+                        고리 {activePlanet.hasRing ? 'ON' : 'OFF'}
+                      </button>
                     </div>
 
-                    <button
-                      type="button"
-                      onClick={() =>
-                        onUpdatePlanet(inspected.id, activePlanet.id, {
-                          hasRing: !activePlanet.hasRing,
-                        })
-                      }
-                      className={`px-2.5 py-1 rounded text-[11px] font-medium border transition-colors cursor-pointer ${
-                        activePlanet.hasRing
-                          ? 'bg-sky-500/20 text-sky-300 border-sky-500/45'
-                          : 'bg-slate-950 text-slate-400 border-slate-800'
-                      }`}
-                    >
-                      고리 {activePlanet.hasRing ? 'ON' : 'OFF'}
-                    </button>
+                    {activePlanet.hasRing && (
+                      <div className="p-2 rounded-lg bg-slate-950/90 border border-slate-800/90 space-y-1.5">
+                        <div className="flex items-center justify-between text-[10px]">
+                          <span className="text-slate-400">고리 유형 프리셋</span>
+                          <span className="text-sky-300">
+                            {PLANET_RING_LABELS[resolveEffectiveRingPreset(activePlanet)]}
+                            {(activePlanet.ringPreset ?? 'auto') === 'auto' ? ' (자동)' : ''}
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-3 gap-1">
+                          {PLANET_RING_ORDER.map((rKey) => {
+                            const active = (activePlanet.ringPreset ?? 'auto') === rKey;
+                            return (
+                              <button
+                                key={rKey}
+                                type="button"
+                                onClick={() =>
+                                  onUpdatePlanet(inspected.id, activePlanet.id, {
+                                    ringPreset: rKey,
+                                  })
+                                }
+                                className={`py-1 rounded text-[10px] border transition-colors cursor-pointer ${
+                                  active
+                                    ? 'bg-sky-500/20 text-sky-200 border-sky-500/50 font-semibold'
+                                    : 'bg-slate-900 text-slate-400 border-slate-800 hover:text-slate-200'
+                                }`}
+                              >
+                                {PLANET_RING_LABELS[rKey]}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
                   </div>
                 </div>
               )}
@@ -1514,20 +1771,102 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               )}
             </div>
             {inspected.binaryPartnerId ? (
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between text-[11px] text-slate-300 px-2 py-1 rounded bg-slate-900/70 border border-slate-800">
-                  <span className="truncate">{inspected.binaryPartnerName ?? '동반성'}</span>
+              <div className="space-y-2">
+                <div className="flex items-center justify-between text-[11px] text-slate-300 px-2 py-1.5 rounded bg-slate-900/70 border border-slate-800">
+                  <div className="min-w-0">
+                    <div className="truncate">{inspected.binaryPartnerName ?? '동반성'}</div>
+                    <div className="text-[10px] text-slate-400">
+                      {inspected.binaryPartnerClass ?? '?'}형
+                      {inspected.binaryPartnerStage
+                        ? ` · ${STAGE_LABELS[inspected.binaryPartnerStage]}`
+                        : ''}
+                    </div>
+                  </div>
                   {typeof inspected.binarySeparation === 'number' && (
                     <span className="font-mono-tabular text-[10px] text-slate-400 shrink-0 ml-2">
                       d={(inspected.binarySeparation * 1000).toFixed(1)}
                     </span>
                   )}
                 </div>
+
+                {onUpdateBinarySystem && (
+                  <div className="p-2 rounded bg-slate-950/80 border border-slate-800/90 space-y-2">
+                    <div>
+                      <div className="flex items-center justify-between text-[10px] mb-1">
+                        <span className="text-slate-400">궤도 간격</span>
+                        <span className="font-mono-tabular text-sky-300">
+                          {((inspected.binarySeparation ?? 0.018) * 1000).toFixed(1)}
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-3 gap-1 mb-1.5">
+                        {(['close', 'normal', 'wide'] as BinarySeparationTier[]).map((tier) => {
+                          const targetVal = BINARY_SEPARATION_VALUES[tier];
+                          const isClose =
+                            Math.abs((inspected.binarySeparation ?? 0.018) - targetVal) < 0.004;
+                          return (
+                            <button
+                              key={tier}
+                              type="button"
+                              onClick={() =>
+                                onUpdateBinarySystem(inspected.id, { separation: targetVal })
+                              }
+                              className={`py-0.5 rounded text-[10px] border cursor-pointer ${
+                                isClose
+                                  ? 'bg-amber-500/20 text-amber-200 border-amber-500/45'
+                                  : 'bg-slate-900 text-slate-400 border-slate-800 hover:text-slate-200'
+                              }`}
+                            >
+                              {BINARY_SEPARATION_LABELS[tier]}
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <input
+                        type="range"
+                        min={0.006}
+                        max={0.09}
+                        step={0.001}
+                        value={Math.max(0.006, Math.min(0.09, inspected.binarySeparation ?? 0.018))}
+                        onChange={(e) =>
+                          onUpdateBinarySystem(inspected.id, {
+                            separation: parseFloat(e.target.value),
+                          })
+                        }
+                        aria-label="쌍성 궤도 간격"
+                        className="cosmos-slider w-full"
+                      />
+                    </div>
+
+                    <div>
+                      <div className="flex items-center justify-between text-[10px] mb-1">
+                        <span className="text-slate-400">이심률 (e)</span>
+                        <span className="font-mono-tabular text-amber-300">
+                          {(inspected.binaryEccentricity ?? 0.08).toFixed(2)}
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0}
+                        max={0.8}
+                        step={0.01}
+                        value={Math.max(0, Math.min(0.8, inspected.binaryEccentricity ?? 0.08))}
+                        onChange={(e) =>
+                          onUpdateBinarySystem(inspected.id, {
+                            eccentricity: parseFloat(e.target.value),
+                          })
+                        }
+                        aria-label="쌍성 이심률"
+                        className="cosmos-slider amber w-full"
+                      />
+                    </div>
+                  </div>
+                )}
+
                 <div className="grid grid-cols-2 gap-1.5">
                   <button
                     type="button"
                     onClick={() => onSelectStarFromGalaxy(inspected.binaryPartnerId!)}
-                    className="py-1 rounded-md border border-sky-500/35 bg-sky-500/15 text-sky-200 hover:bg-sky-500/25 text-[11px] transition-colors"
+                    className="py-1 rounded-md border border-sky-500/35 bg-sky-500/15 text-sky-200 hover:bg-sky-500/25 text-[11px] transition-colors cursor-pointer"
                   >
                     동반성 이동
                   </button>
@@ -1535,7 +1874,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     <button
                       type="button"
                       onClick={() => onSeparateBinaryStar(inspected.id)}
-                      className="py-1 rounded-md border border-rose-500/35 bg-rose-500/10 text-rose-200 hover:bg-rose-500/20 text-[11px] transition-colors"
+                      className="py-1 rounded-md border border-rose-500/35 bg-rose-500/10 text-rose-200 hover:bg-rose-500/20 text-[11px] transition-colors cursor-pointer"
                     >
                       쌍성 분리
                     </button>
@@ -1544,13 +1883,103 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               </div>
             ) : (
               onAddCompanionStar && (
-                <button
-                  type="button"
-                  onClick={() => onAddCompanionStar(inspected.id)}
-                  className="w-full py-1.5 rounded-md border border-amber-500/35 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25 text-[11px] transition-colors"
-                >
-                  동반성 추가 (쌍성계 구성)
-                </button>
+                <div className="p-2 rounded bg-slate-950/80 border border-slate-800/90 space-y-2">
+                  <div className="grid grid-cols-2 gap-1">
+                    {BINARY_ARCHETYPES.slice(0, 4).map((arch) => (
+                      <button
+                        key={arch.id}
+                        type="button"
+                        onClick={() => {
+                          setCompanionClassDraft(arch.companionClass);
+                          setCompanionStageDraft(arch.companionStage);
+                          setCompanionSepTier(arch.separationTier);
+                          setCompanionEccDraft(arch.eccentricity);
+                        }}
+                        className="py-1 px-1.5 rounded text-[10px] border border-slate-800 bg-slate-900/80 text-slate-300 hover:border-amber-500/45 hover:text-amber-200 truncate cursor-pointer"
+                      >
+                        {arch.label}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <div>
+                      <span className="text-[10px] text-slate-400 block mb-0.5">동반성 분광형</span>
+                      <select
+                        value={companionClassDraft}
+                        onChange={(e) => setCompanionClassDraft(e.target.value as SpectralClass)}
+                        className="w-full px-1.5 py-1 rounded bg-slate-900 border border-slate-800 text-[10px] text-slate-100"
+                      >
+                        {SPECTRAL_ORDER.map((sc) => (
+                          <option key={sc} value={sc}>
+                            {sc}형
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <span className="text-[10px] text-slate-400 block mb-0.5">진화 단계</span>
+                      <select
+                        value={companionStageDraft}
+                        onChange={(e) => setCompanionStageDraft(e.target.value as EvolutionStage)}
+                        className="w-full px-1.5 py-1 rounded bg-slate-900 border border-slate-800 text-[10px] text-slate-100"
+                      >
+                        {BINARY_STAGE_OPTIONS.map((st) => (
+                          <option key={st} value={st}>
+                            {STAGE_LABELS[st]}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-3 gap-1">
+                    {(['close', 'normal', 'wide'] as BinarySeparationTier[]).map((tier) => (
+                      <button
+                        key={tier}
+                        type="button"
+                        onClick={() => setCompanionSepTier(tier)}
+                        className={`py-0.5 rounded text-[10px] border cursor-pointer ${
+                          companionSepTier === tier
+                            ? 'bg-amber-500/20 text-amber-200 border-amber-500/45'
+                            : 'bg-slate-900 text-slate-400 border-slate-800 hover:text-slate-200'
+                        }`}
+                      >
+                        {BINARY_SEPARATION_LABELS[tier]}
+                      </button>
+                    ))}
+                  </div>
+                  <div>
+                    <div className="flex items-center justify-between text-[10px] mb-0.5">
+                      <span className="text-slate-400">이심률 (e)</span>
+                      <span className="font-mono-tabular text-amber-300">
+                        {companionEccDraft.toFixed(2)}
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={0.8}
+                      step={0.01}
+                      value={companionEccDraft}
+                      onChange={(e) => setCompanionEccDraft(parseFloat(e.target.value))}
+                      aria-label="동반성 이심률"
+                      className="cosmos-slider amber w-full"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onAddCompanionStar(inspected.id, {
+                        companionClass: companionClassDraft,
+                        companionStage: companionStageDraft,
+                        separation: BINARY_SEPARATION_VALUES[companionSepTier],
+                        eccentricity: companionEccDraft,
+                      })
+                    }
+                    className="w-full py-1.5 rounded-md border border-amber-500/35 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25 text-[11px] transition-colors cursor-pointer"
+                  >
+                    동반성 추가 (쌍성계 구성)
+                  </button>
+                </div>
               )
             )}
           </div>

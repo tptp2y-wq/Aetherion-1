@@ -2,6 +2,7 @@ import {
   CompactSerializedUniverseState,
   CosmologyConfig,
   CosmicScale,
+  EvolutionStage,
   GalaxyEntity,
   GalaxyMorphology,
   GalaxyUpdatePatch,
@@ -63,6 +64,10 @@ import {
   getDefaultAtmosphereForPlanet,
   getDefaultRotationPeriodHours,
 } from './planetAtmosphere';
+import {
+  getDefaultMineralsForPlanet,
+  resolvePlanetBaseColorHex,
+} from './planetMinerals';
 import {
   BULGE_RING_EDGES,
   computeSpiralLogCoord,
@@ -2269,10 +2274,17 @@ export class UniverseEngine {
     if (penType === 'binary_star') {
       if (isStrokeContinuation) return;
       this.ensureStarCapacity(2, pos);
+      const bc = config.binaryConfig;
+      const baseSep = bc ? bc.separation : Math.max(0.008, 0.015 * thickness);
       this.addBinaryStarSystem({
         pos,
         vel,
-        separation: Math.max(0.008, 0.015 * thickness),
+        primaryClass: bc?.primaryClass,
+        primaryStage: bc?.primaryStage,
+        secondaryClass: bc?.companionClass,
+        secondaryStage: bc?.companionStage,
+        separation: Math.max(0.006, baseSep),
+        eccentricity: bc?.eccentricity,
         withPlanets: true,
       });
       this.rebuildIndices();
@@ -2662,8 +2674,12 @@ export class UniverseEngine {
     pos: [number, number, number];
     vel: [number, number, number];
     primaryClass?: SpectralClass;
+    primaryStage?: EvolutionStage;
     secondaryClass?: SpectralClass;
+    secondaryStage?: EvolutionStage;
     separation?: number;
+    eccentricity?: number;
+    inclination?: number;
     withPlanets?: boolean;
   }): [StarEntity, StarEntity] {
     const pairPresets: Array<[SpectralClass, SpectralClass]> = [
@@ -2683,16 +2699,19 @@ export class UniverseEngine {
         100 + Math.random() * 899
       )}`;
 
-    const sep = Math.max(0.008, opts.separation ?? 0.015);
+    const sep = Math.max(0.006, opts.separation ?? 0.015);
     const angle = Math.random() * Math.PI * 2;
-    const inc = (Math.random() - 0.5) * 0.28;
-    const ecc = 0.04 + Math.random() * 0.14;
+    const inc = opts.inclination ?? (Math.random() - 0.5) * 0.28;
+    const ecc =
+      opts.eccentricity !== undefined
+        ? Math.max(0, Math.min(0.85, opts.eccentricity))
+        : 0.04 + Math.random() * 0.14;
 
     const p1Mass = SPECTRAL_PRESETS[c1].mass;
     const p2Mass = SPECTRAL_PRESETS[c2].mass;
-    const mTot = p1Mass + p2Mass;
-    const f1 = p1Mass / mTot;
-    const f2 = p2Mass / mTot;
+    const mTot0 = p1Mass + p2Mass;
+    const f1 = p1Mass / mTot0;
+    const f2 = p2Mass / mTot0;
     const dirX = Math.cos(angle);
     const dirY = Math.sin(angle) * Math.sin(inc);
     const dirZ = Math.sin(angle) * Math.cos(inc);
@@ -2718,6 +2737,16 @@ export class UniverseEngine {
       spectralClass: c2,
       withPlanets: false,
     });
+
+    this.rebuildIndices();
+    if (opts.primaryStage && opts.primaryStage !== 'main_sequence') {
+      this.updateStar(primary.id, { stage: opts.primaryStage });
+    }
+    if (opts.secondaryStage && opts.secondaryStage !== 'main_sequence') {
+      this.updateStar(secondary.id, { stage: opts.secondaryStage });
+    }
+
+    const mTot = Math.max(0.04, primary.mass + secondary.mass);
 
     // Push circumbinary or wide S-type planets cleanly outside binary separation
     if (opts.withPlanets && primary.planets.length > 0) {
@@ -2753,7 +2782,18 @@ export class UniverseEngine {
     return [primary, secondary];
   }
 
-  public addCompanionToStar(starId: string, companionClass?: SpectralClass): StarEntity | null {
+  public addCompanionToStar(
+    starId: string,
+    companionClassOrOpts?:
+      | SpectralClass
+      | {
+          companionClass?: SpectralClass;
+          companionStage?: EvolutionStage;
+          separation?: number;
+          eccentricity?: number;
+          inclination?: number;
+        }
+  ): StarEntity | null {
     const idx = this.starIndexById.get(starId);
     if (idx === undefined) return null;
     const primary = this.stars[idx];
@@ -2767,17 +2807,25 @@ export class UniverseEngine {
       this.virtualMaskDirty = true;
     }
 
+    const opts =
+      typeof companionClassOrOpts === 'string'
+        ? { companionClass: companionClassOrOpts }
+        : companionClassOrOpts ?? {};
+
     const cls =
-      companionClass ??
+      opts.companionClass ??
       (primary.spectralClass === 'G' || primary.spectralClass === 'F'
         ? 'K'
         : primary.spectralClass === 'O' || primary.spectralClass === 'B'
         ? 'A'
         : 'M');
-    const sep = Math.max(0.012, primary.radius * 8.0);
+    const sep = Math.max(0.006, opts.separation ?? Math.max(0.012, primary.radius * 8.0));
     const angle = Math.random() * Math.PI * 2;
-    const inc = 0.08;
-    const ecc = 0.08;
+    const inc = opts.inclination ?? 0.08;
+    const ecc =
+      opts.eccentricity !== undefined
+        ? Math.max(0, Math.min(0.85, opts.eccentricity))
+        : 0.08;
     const m1 = Math.max(0.02, primary.mass);
     const m2 = SPECTRAL_PRESETS[cls].mass;
     const mTot = m1 + m2;
@@ -2801,7 +2849,13 @@ export class UniverseEngine {
       withPlanets: false,
     });
 
-    const orbSpeed = computeKeplerAngularSpeed(mTot, sep) * 0.65;
+    this.rebuildIndices();
+    if (opts.companionStage && opts.companionStage !== 'main_sequence') {
+      this.updateStar(secondary.id, { stage: opts.companionStage });
+    }
+
+    const finalMassTot = Math.max(0.04, primary.mass + secondary.mass);
+    const orbSpeed = computeKeplerAngularSpeed(finalMassTot, sep) * 0.65;
     primary.binaryPartnerId = secondary.id;
     primary.binaryRole = 'primary';
     primary.binarySeparation = sep;
@@ -2818,11 +2872,74 @@ export class UniverseEngine {
     secondary.binaryInclination = inc;
     secondary.binaryEccentricity = ecc;
 
-    this.rebuildIndices();
     this.planetDirtyStarIds.add(primary.id);
     this.topologyDirty = true;
     this.renderDirty = true;
     return secondary;
+  }
+
+  public updateBinarySystem(
+    starId: string,
+    patch: { separation?: number; eccentricity?: number; inclination?: number }
+  ): boolean {
+    const idx = this.starIndexById.get(starId);
+    if (idx === undefined) return false;
+    const a = this.stars[idx];
+    if (!a || !a.binaryPartnerId) return false;
+    const pIdx = this.starIndexById.get(a.binaryPartnerId);
+    const b = pIdx !== undefined ? this.stars[pIdx] : undefined;
+    if (!b) return false;
+
+    this.truncateFutureIfBranched();
+    const nextSep =
+      patch.separation !== undefined && Number.isFinite(patch.separation)
+        ? Math.max(0.006, Math.min(0.12, patch.separation))
+        : a.binarySeparation ?? 0.018;
+    const nextEcc =
+      patch.eccentricity !== undefined && Number.isFinite(patch.eccentricity)
+        ? Math.max(0, Math.min(0.85, patch.eccentricity))
+        : a.binaryEccentricity ?? 0.08;
+    const nextInc =
+      patch.inclination !== undefined && Number.isFinite(patch.inclination)
+        ? Math.max(-1.2, Math.min(1.2, patch.inclination))
+        : a.binaryInclination ?? 0.08;
+
+    const mTot = Math.max(0.04, a.mass + b.mass);
+    const nextSpeed = computeKeplerAngularSpeed(mTot, nextSep) * 0.65;
+    const angle = a.binaryOrbitAngle ?? 0;
+
+    // Keep barycenter fixed while resizing separation cleanly
+    const fa = b.mass / mTot;
+    const fb = a.mass / mTot;
+    const bx = a.x * (a.mass / mTot) + b.x * (b.mass / mTot);
+    const by = a.y * (a.mass / mTot) + b.y * (b.mass / mTot);
+    const bz = a.z * (a.mass / mTot) + b.z * (b.mass / mTot);
+    const r = nextSep * (1 - nextEcc * Math.cos(angle));
+    const dx = Math.cos(angle) * r;
+    const dy = Math.sin(angle) * r * Math.sin(nextInc);
+    const dz = Math.sin(angle) * r * Math.cos(nextInc);
+
+    const primary = a.binaryRole === 'secondary' ? b : a;
+    const secondary = a.binaryRole === 'secondary' ? a : b;
+    primary.x = bx - dx * fa;
+    primary.y = by - dy * fa;
+    primary.z = bz - dz * fa;
+    secondary.x = bx + dx * fb;
+    secondary.y = by + dy * fb;
+    secondary.z = bz + dz * fb;
+
+    for (const s of [a, b]) {
+      s.binarySeparation = nextSep;
+      s.binaryEccentricity = nextEcc;
+      s.binaryInclination = nextInc;
+      s.binaryOrbitSpeed = nextSpeed;
+    }
+
+    this.planetDirtyStarIds.add(a.id);
+    this.planetDirtyStarIds.add(b.id);
+    this.topologyDirty = true;
+    this.renderDirty = true;
+    return true;
   }
 
   public separateBinaryStar(starId: string): boolean {
@@ -3726,7 +3843,7 @@ export class UniverseEngine {
     const idx = this.starIndexById.get(starId);
     if (idx === undefined) return null;
     const s = this.stars[idx];
-    if (!s || s.stage === 'black_hole' || s.stage === 'neutron_star') return null;
+    if (!s) return null;
 
     this.truncateFutureIfBranched();
     if (s.virtualKey) {
@@ -3748,7 +3865,11 @@ export class UniverseEngine {
       MIN_PLANET_RADIUS,
       Math.min(MAX_PLANET_RADIUS, custom?.radius ?? spec.defaultRadius)
     );
-    const planet: PlanetOrbit = {
+    const defaultMinerals = custom?.surfaceMinerals
+      ? { ...custom.surfaceMinerals }
+      : getDefaultMineralsForPlanet(planetType);
+    const surfaceColorAuto = custom?.surfaceColorAuto ?? (custom?.color ? false : true);
+    const basePlanet: PlanetOrbit = {
       id: nextId('pl'),
       name: custom?.name ?? `${s.name} ${letters[s.planets.length % letters.length]}`,
       planetType,
@@ -3758,6 +3879,9 @@ export class UniverseEngine {
       radius: clampedRadius,
       color: custom?.color ?? spec.defaultColor,
       hasRing: custom?.hasRing ?? spec.defaultRing,
+      ringPreset: custom?.ringPreset ?? 'auto',
+      surfaceMinerals: defaultMinerals,
+      surfaceColorAuto,
       inclination: custom?.inclination ?? (Math.random() - 0.5) * 0.12,
       atmosphereGases: custom?.atmosphereGases
         ? { ...custom.atmosphereGases }
@@ -3768,13 +3892,16 @@ export class UniverseEngine {
         custom?.axialRotationPeriodHours ?? getDefaultRotationPeriodHours(planetType),
       tidallyLocked: custom?.tidallyLocked ?? false,
     };
+    if (basePlanet.surfaceColorAuto) {
+      basePlanet.color = resolvePlanetBaseColorHex(basePlanet);
+    }
 
-    s.planets.push(planet);
-    this.selectedPlanetId = planet.id;
+    s.planets.push(basePlanet);
+    this.selectedPlanetId = basePlanet.id;
     this.planetDirtyStarIds.add(s.id);
     this.topologyDirty = true;
     this.renderDirty = true;
-    return planet;
+    return basePlanet;
   }
 
   public updatePlanet(
@@ -3826,6 +3953,30 @@ export class UniverseEngine {
     if (patch.hasRing !== undefined) {
       if (p.hasRing !== patch.hasRing) geometryDirty = true;
       p.hasRing = patch.hasRing;
+    }
+    if (patch.ringPreset !== undefined) {
+      if (p.ringPreset !== patch.ringPreset) geometryDirty = true;
+      p.ringPreset = patch.ringPreset;
+    }
+    if (patch.surfaceMinerals !== undefined) {
+      const cleaned: Record<string, number> = {};
+      for (const [k, v] of Object.entries(patch.surfaceMinerals)) {
+        if (Number.isFinite(v) && v > 0) {
+          cleaned[k] = Math.max(0, Math.min(200, v));
+        }
+      }
+      p.surfaceMinerals = cleaned;
+      if (p.surfaceColorAuto !== false) {
+        p.color = resolvePlanetBaseColorHex(p);
+      }
+      geometryDirty = true;
+    }
+    if (patch.surfaceColorAuto !== undefined) {
+      p.surfaceColorAuto = patch.surfaceColorAuto;
+      if (patch.surfaceColorAuto) {
+        p.color = resolvePlanetBaseColorHex(p);
+      }
+      geometryDirty = true;
     }
     if (patch.inclination !== undefined && Number.isFinite(patch.inclination)) {
       p.inclination = Math.max(-1.0, Math.min(1.0, patch.inclination));
@@ -3939,8 +4090,12 @@ export class UniverseEngine {
         planets: s.planets.map((p) => ({ ...p })),
         binaryPartnerId: s.binaryPartnerId ?? null,
         binaryPartnerName: partner?.name ?? null,
+        binaryPartnerClass: partner?.spectralClass,
+        binaryPartnerStage: partner?.stage,
         binaryRole: s.binaryRole ?? null,
         binarySeparation: s.binarySeparation,
+        binaryEccentricity: s.binaryEccentricity,
+        binaryInclination: s.binaryInclination,
       };
     }
 
@@ -4176,6 +4331,9 @@ export class UniverseEngine {
         magneticFieldAuto: p.magneticFieldAuto ?? true,
         magneticFieldStrengthGauss: p.magneticFieldStrengthGauss,
         magneticTiltDeg: p.magneticTiltDeg,
+        ringPreset: p.ringPreset ?? 'auto',
+        surfaceMinerals: p.surfaceMinerals ?? getDefaultMineralsForPlanet(pType),
+        surfaceColorAuto: p.surfaceColorAuto ?? false,
       };
     };
 

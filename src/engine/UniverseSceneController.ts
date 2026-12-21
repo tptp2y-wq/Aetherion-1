@@ -70,7 +70,9 @@ import {
   createPlanetAuroraMaterial,
   createPlanetBeaconMaterial,
   createPlanetCloudMaterial,
+  createPlanetRingMaterial,
   createPlanetTerrainMaterial,
+  createPolarRingGeometry,
   createSharedGravLensUniformArray,
   createSpiralDustMaterial,
   createStarSurfaceMaterial,
@@ -81,6 +83,8 @@ import {
   MAX_POST_LENSES,
   MAX_VERTEX_LENSES,
 } from './universeShaders';
+import { resolvePlanetBaseColorHex } from '../simulation/planetMinerals';
+import { getPlanetRingSpec } from '../simulation/planetRings';
 
 interface StarDetailBundle {
   group: THREE.Group;
@@ -337,6 +341,7 @@ export class UniverseSceneController {
   private heroSphereGeo!: THREE.SphereGeometry;
   private heroCloudGeo!: THREE.SphereGeometry;
   private heroRingGeo!: THREE.RingGeometry;
+  private heroRingPresetKey = 'saturn';
   private heroTerrainMat!: THREE.ShaderMaterial;
   private heroTerrainMesh!: THREE.Mesh;
   private heroCloudMat!: THREE.ShaderMaterial;
@@ -345,7 +350,7 @@ export class UniverseSceneController {
   private heroAtmoLimbMesh!: THREE.Mesh;
   private heroSkyDomeMat!: THREE.ShaderMaterial;
   private heroSkyDomeMesh!: THREE.Mesh;
-  private heroRingMat!: THREE.MeshStandardMaterial;
+  private heroRingMat!: THREE.ShaderMaterial;
   private heroRingMesh!: THREE.Mesh;
 
   // Planetary Magnetosphere & Polar Aurora (planet_orbit ONLY)
@@ -533,7 +538,7 @@ export class UniverseSceneController {
     this.glowTexture = createGlowSpriteTexture();
     this.starGeometry = new THREE.SphereGeometry(1, 24, 24);
     this.planetGeometry = new THREE.SphereGeometry(1, 20, 20);
-    this.ringGeometry = new THREE.RingGeometry(1.42, 2.38, 40);
+    this.ringGeometry = new THREE.RingGeometry(0.5, 1.0, 64);
     this.accretionGeometry = new THREE.RingGeometry(1.05, 3.6, 48, 4);
     this.lensingGeometry = new THREE.PlaneGeometry(4.4, 4.4);
     this.supernovaGeometry = new THREE.SphereGeometry(1, 24, 24);
@@ -959,7 +964,8 @@ export class UniverseSceneController {
 
     this.heroSphereGeo = new THREE.SphereGeometry(1, 128, 96);
     this.heroCloudGeo = new THREE.SphereGeometry(1, 64, 48);
-    this.heroRingGeo = new THREE.RingGeometry(1.38, 2.42, 72);
+    this.heroRingGeo = createPolarRingGeometry(1.24, 2.38, 128);
+    this.heroRingPresetKey = 'saturn';
 
     this.heroTerrainMat = createPlanetTerrainMaterial();
     this.heroTerrainMesh = new THREE.Mesh(this.heroSphereGeo, this.heroTerrainMat);
@@ -980,18 +986,10 @@ export class UniverseSceneController {
     this.heroSkyDomeMesh.renderOrder = 5;
     this.heroSkyDomeMesh.frustumCulled = false;
 
-    this.heroRingMat = new THREE.MeshStandardMaterial({
-      map: getPlanetRingTexture(),
-      color: 0xf1f5f9,
-      roughness: 0.58,
-      metalness: 0.08,
-      side: THREE.DoubleSide,
-      transparent: true,
-      opacity: 0.86,
-      depthWrite: false,
-    });
+    this.heroRingMat = createPlanetRingMaterial();
     this.heroRingMesh = new THREE.Mesh(this.heroRingGeo, this.heroRingMat);
-    this.heroRingMesh.rotation.x = Math.PI * 0.44;
+    this.heroRingMesh.rotation.set(Math.PI * 0.42, 0, 0.14);
+    this.heroRingMesh.renderOrder = 4;
     this.heroRingMesh.frustumCulled = false;
 
     this.heroPlanetGroup.add(
@@ -3451,8 +3449,17 @@ export class UniverseSceneController {
     this.heroCamera.quaternion.copy(this.camera.quaternion);
     this.heroCamera.updateProjectionMatrix();
 
+    // Safe readable illumination for compact remnants (accretion glow for black hole, pulsar tint for neutron star)
+    const effectiveSunHex =
+      star.stage === 'black_hole'
+        ? '#f2b974'
+        : star.stage === 'neutron_star'
+        ? '#b8e4ff'
+        : star.colorHex;
+    const effectiveBaseColor = resolvePlanetBaseColorHex(planet);
+
     this.heroSunLight.position.copy(_sunDir).multiplyScalar(12);
-    this.heroSunLight.color.set(star.colorHex);
+    this.heroSunLight.color.set(effectiveSunHex);
 
     const cloudRotY = spin * 1.08 + elapsedSec * 0.008;
 
@@ -3465,10 +3472,10 @@ export class UniverseSceneController {
     tUni.uTime.value = elapsedSec;
     tUni.uSeed.value = seedVal;
     tUni.uPlanetType.value = PLANET_TYPE_CODE[planet.planetType ?? 'rocky'];
-    tUni.uBaseColor.value.set(planet.color);
+    tUni.uBaseColor.value.set(effectiveBaseColor);
     tUni.uCamLocalPos.value.set(localCamX, localCamY, localCamZ);
     tUni.uSunDir.value.copy(_sunDir);
-    tUni.uSunColor.value.set(star.colorHex);
+    tUni.uSunColor.value.set(effectiveSunHex);
     tUni.uSunDir2.value.copy(_vec3C);
     if (partnerStar) tUni.uSunColor2.value.set(partnerStar.colorHex);
     tUni.uSunWeight2.value = sunWeight2;
@@ -3502,7 +3509,7 @@ export class UniverseSceneController {
     cUni.uCloudDensity.value = atmo.cloudDensity;
     cUni.uTotalPressure.value = atmo.totalPressureBar;
     cUni.uSunDir.value.copy(_sunDir);
-    cUni.uSunColor.value.set(star.colorHex);
+    cUni.uSunColor.value.set(effectiveSunHex);
     cUni.uSunDir2.value.copy(_vec3C);
     if (partnerStar) cUni.uSunColor2.value.set(partnerStar.colorHex);
     cUni.uSunWeight2.value = sunWeight2;
@@ -3523,7 +3530,7 @@ export class UniverseSceneController {
     const lUni = this.heroAtmoLimbMat.uniforms;
     lUni.uCamLocalPos.value.set(localCamX, localCamY, localCamZ);
     lUni.uSunDir.value.copy(_sunDir);
-    lUni.uSunColor.value.set(star.colorHex);
+    lUni.uSunColor.value.set(effectiveSunHex);
     lUni.uSunDir2.value.copy(_vec3C);
     if (partnerStar) lUni.uSunColor2.value.set(partnerStar.colorHex);
     lUni.uSunWeight2.value = sunWeight2;
@@ -3545,7 +3552,7 @@ export class UniverseSceneController {
     const sUni = this.heroSkyDomeMat.uniforms;
     sUni.uCamLocalPos.value.set(localCamX, localCamY, localCamZ);
     sUni.uSunDir.value.copy(_sunDir);
-    sUni.uSunColor.value.set(star.colorHex);
+    sUni.uSunColor.value.set(effectiveSunHex);
     sUni.uSunDir2.value.copy(_vec3C);
     if (partnerStar) sUni.uSunColor2.value.set(partnerStar.colorHex);
     sUni.uSunWeight2.value = sunWeight2;
@@ -3564,7 +3571,27 @@ export class UniverseSceneController {
 
     this.heroRingMesh.visible = Boolean(planet.hasRing);
     if (planet.hasRing) {
+      const rSpec = getPlanetRingSpec(planet);
+      if (this.heroRingPresetKey !== rSpec.id) {
+        this.heroRingGeo.dispose();
+        this.heroRingGeo = createPolarRingGeometry(rSpec.innerRadius, rSpec.outerRadius, 128);
+        this.heroRingMesh.geometry = this.heroRingGeo;
+        this.heroRingPresetKey = rSpec.id;
+      }
       this.heroRingMesh.scale.setScalar(1.0);
+      this.heroRingMesh.rotation.set(rSpec.tiltXRad, 0, rSpec.tiltZRad);
+      const rUni = this.heroRingMat.uniforms;
+      rUni.uPreset.value = rSpec.code;
+      rUni.uColorInner.value.set(rSpec.colorInner);
+      rUni.uColorOuter.value.set(rSpec.colorOuter);
+      rUni.uOpacity.value = rSpec.opacity;
+      rUni.uScatterGain.value = rSpec.scatterGain;
+      rUni.uSunDir.value.copy(_sunDir);
+      rUni.uSunColor.value.set(effectiveSunHex);
+      rUni.uSunDir2.value.copy(_vec3C);
+      if (partnerStar) rUni.uSunColor2.value.set(partnerStar.colorHex);
+      rUni.uSunWeight2.value = sunWeight2;
+      rUni.uCamLocalPos.value.set(localCamX, localCamY, localCamZ);
     }
 
     // Update Magnetosphere & Composition-Driven Polar Aurora (STRICTLY planet_orbit ONLY)
@@ -4381,7 +4408,7 @@ export class UniverseSceneController {
         const beaconAlpha = 1.0 - THREE.MathUtils.smoothstep(angRad, 0.005, 0.018);
         if (beaconAlpha <= 0.02) continue;
 
-        pColor.set(p.color).lerp(sColor, 0.28);
+        pColor.set(resolvePlanetBaseColorHex(p)).lerp(sColor, 0.28);
         const o = count * 3;
         posArr[o] = px;
         posArr[o + 1] = py;
@@ -4456,7 +4483,8 @@ export class UniverseSceneController {
     const maxAniso = this.renderer.capabilities.getMaxAnisotropy();
     for (const p of s.planets) {
       const pType = p.planetType ?? 'rocky';
-      const albedo = getPlanetAlbedoTexture(pType, p.color, maxAniso);
+      const baseHex = resolvePlanetBaseColorHex(p);
+      const albedo = getPlanetAlbedoTexture(pType, baseHex, maxAniso);
       const pMat = new THREE.MeshStandardMaterial({
         map: albedo,
         color: 0xffffff,
@@ -4468,18 +4496,20 @@ export class UniverseSceneController {
       pMesh.userData = { starId: s.id, planetId: p.id };
 
       if (p.hasRing) {
+        const rSpec = getPlanetRingSpec(p);
         const ringMat = new THREE.MeshStandardMaterial({
-          map: getPlanetRingTexture(),
-          color: 0xf1f5f9,
-          roughness: 0.6,
-          metalness: 0.1,
+          map: getPlanetRingTexture(rSpec.id),
+          color: 0xf8fafc,
+          roughness: 0.58,
+          metalness: 0.06,
           side: THREE.DoubleSide,
           transparent: true,
-          opacity: 0.85,
+          opacity: rSpec.opacity,
           depthWrite: false,
         });
         const ringMesh = new THREE.Mesh(this.ringGeometry, ringMat);
-        ringMesh.rotation.x = Math.PI * 0.44;
+        ringMesh.scale.setScalar(rSpec.outerRadius);
+        ringMesh.rotation.set(rSpec.tiltXRad, 0, rSpec.tiltZRad);
         pMesh.add(ringMesh);
       }
       planetsGroup.add(pMesh);

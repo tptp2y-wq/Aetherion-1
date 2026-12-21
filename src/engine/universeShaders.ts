@@ -1533,7 +1533,6 @@ export function createMobileImpostorMaterial(atlas: GalaxyImpostorAtlas): THREE.
  * Cached Procedural Planetary Albedo & Ring Textures for Close-Range Planet Edit Mode
  */
 const planetTexCache = new Map<string, THREE.CanvasTexture>();
-let cachedRingTexture: THREE.CanvasTexture | null = null;
 
 export function getPlanetAlbedoTexture(
   planetType: PlanetType,
@@ -1673,25 +1672,306 @@ export function getPlanetAlbedoTexture(
   return tex;
 }
 
-export function getPlanetRingTexture(): THREE.CanvasTexture {
-  if (cachedRingTexture) return cachedRingTexture;
-  const size = 128;
+const cachedRingTexturesByPreset = new Map<string, THREE.CanvasTexture>();
+
+export function getPlanetRingTexture(
+  preset: 'saturn' | 'uranus' | 'neptune' | 'jupiter' | 'chariklo' = 'saturn'
+): THREE.CanvasTexture {
+  const existing = cachedRingTexturesByPreset.get(preset);
+  if (existing) return existing;
+
+  const size = 256;
+  const half = size * 0.5;
   const canvas = document.createElement('canvas');
   canvas.width = size;
-  canvas.height = 1;
+  canvas.height = size;
   const ctx = canvas.getContext('2d')!;
-  for (let x = 0; x < size; x += 1) {
-    const t = x / size;
-    const gap = Math.abs(t - 0.58) < 0.055 ? 0.12 : 1.0;
-    const ripple = 0.55 + 0.45 * Math.sin(t * 48.0);
-    const alpha = Math.sin(t * Math.PI) * ripple * gap * 0.82;
-    ctx.fillStyle = `rgba(226, 232, 240, ${alpha.toFixed(3)})`;
-    ctx.fillRect(x, 0, 1, 1);
+  const img = ctx.createImageData(size, size);
+  const data = img.data;
+
+  // Matches Three.js RingGeometry(0.5, 1.0) normalized radial span so concentric rings align perfectly
+  const innerR = 0.5;
+  const outerR = 1.0;
+
+  for (let y = 0; y < size; y += 1) {
+    for (let x = 0; x < size; x += 1) {
+      const dx = (x + 0.5 - half) / half;
+      const dy = (y + 0.5 - half) / half;
+      const rNorm = Math.hypot(dx, dy);
+      const t = (rNorm - innerR) / (outerR - innerR);
+      const idx = (y * size + x) * 4;
+
+      if (t <= 0 || t >= 1) {
+        data[idx] = 0;
+        data[idx + 1] = 0;
+        data[idx + 2] = 0;
+        data[idx + 3] = 0;
+        continue;
+      }
+
+      const theta = Math.atan2(dy, dx);
+      let cr = 230;
+      let cg = 222;
+      let cb = 205;
+      let a = 0;
+
+      if (preset === 'saturn') {
+        const cRing = t > 0.02 && t < 0.24 ? 0.34 : 0;
+        const bRing = t >= 0.24 && t < 0.61 ? 0.92 : 0;
+        const cassini = t >= 0.61 && t < 0.68 ? 0.05 : 1.0;
+        const aRing = t >= 0.68 && t < 0.95 ? 0.72 : 0;
+        const encke = t >= 0.87 && t < 0.895 ? 0.08 : 1.0;
+        const ripple = 0.76 + 0.24 * Math.sin(t * 95.0) * Math.cos(t * 37.0);
+        const edge = Math.min(1, t / 0.04) * Math.min(1, (1 - t) / 0.04);
+        a = Math.max(cRing, bRing, aRing) * cassini * encke * ripple * edge * 0.92;
+        cr = 206 + t * 34;
+        cg = 188 + t * 36;
+        cb = 158 + t * 44;
+      } else if (preset === 'uranus') {
+        const bands = [
+          [0.14, 0.024, 0.45],
+          [0.32, 0.02, 0.4],
+          [0.48, 0.026, 0.56],
+          [0.64, 0.022, 0.48],
+          [0.84, 0.045, 0.82],
+        ];
+        for (const [pos, w, op] of bands) {
+          const d = Math.abs(t - pos) / w;
+          if (d < 1.2) a = Math.max(a, op * Math.max(0, 1 - d * d));
+        }
+        cr = 128;
+        cg = 158;
+        cb = 212;
+      } else if (preset === 'neptune') {
+        const arc = 0.45 + 0.55 * Math.pow(0.5 + 0.5 * Math.sin(theta * 3.0 + 0.8), 2.5);
+        const b1 = Math.exp(-Math.pow((t - 0.34) / 0.08, 2)) * 0.25;
+        const b2 = Math.exp(-Math.pow((t - 0.74) / 0.045, 2)) * 0.62 * arc;
+        a = Math.max(b1, b2);
+        cr = 112;
+        cg = 134;
+        cb = 168;
+      } else if (preset === 'jupiter') {
+        const halo = Math.exp(-Math.pow((t - 0.45) / 0.32, 2)) * 0.26;
+        const main = Math.exp(-Math.pow((t - 0.66) / 0.08, 2)) * 0.38;
+        a = Math.max(halo, main);
+        cr = 168;
+        cg = 132;
+        cb = 104;
+      } else {
+        const r1 = Math.exp(-Math.pow((t - 0.3) / 0.055, 2)) * 0.92;
+        const r2 = Math.exp(-Math.pow((t - 0.72) / 0.04, 2)) * 0.84;
+        a = Math.max(r1, r2);
+        cr = 222;
+        cg = 232;
+        cb = 245;
+      }
+
+      data[idx] = Math.min(255, Math.round(cr));
+      data[idx + 1] = Math.min(255, Math.round(cg));
+      data[idx + 2] = Math.min(255, Math.round(cb));
+      data[idx + 3] = Math.min(255, Math.round(a * 255));
+    }
   }
+
+  ctx.putImageData(img, 0, 0);
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
-  cachedRingTexture = tex;
+  tex.anisotropy = 4;
+  cachedRingTexturesByPreset.set(preset, tex);
   return tex;
+}
+
+/**
+ * Generates a RingGeometry whose UVs are strictly radial polar:
+ * u = normalized radius [0 (inner) .. 1 (outer)]
+ * v = normalized azimuth [0 .. 1]
+ */
+export function createPolarRingGeometry(
+  innerRadius: number,
+  outerRadius: number,
+  thetaSegments = 128
+): THREE.RingGeometry {
+  const geo = new THREE.RingGeometry(innerRadius, outerRadius, thetaSegments, 4);
+  const pos = geo.attributes.position as THREE.BufferAttribute;
+  const uv = geo.attributes.uv as THREE.BufferAttribute;
+  const span = Math.max(1e-5, outerRadius - innerRadius);
+
+  for (let i = 0; i < pos.count; i += 1) {
+    const x = pos.getX(i);
+    const y = pos.getY(i);
+    const r = Math.hypot(x, y);
+    const u = Math.max(0, Math.min(1, (r - innerRadius) / span));
+    const v = (Math.atan2(y, x) + Math.PI) / (Math.PI * 2);
+    uv.setXY(i, u, v);
+  }
+  uv.needsUpdate = true;
+  return geo;
+}
+
+/**
+ * Physically inspired Planetary Ring Shader with:
+ * - Preset radial band/gap profiles (Saturn, Uranus, Neptune arcs, Jupiter dust, Chariklo double)
+ * - Exact cylindrical planet-cast umbra/penumbra shadow (primary + binary secondary star)
+ * - Directional forward/backward Mie scattering glow
+ */
+export function createPlanetRingMaterial(): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    uniforms: {
+      uPreset: { value: 0.0 },
+      uColorInner: { value: new THREE.Color('#c8b392') },
+      uColorOuter: { value: new THREE.Color('#efe6d5') },
+      uOpacity: { value: 0.94 },
+      uScatterGain: { value: 0.65 },
+      uSunDir: { value: new THREE.Vector3(1, 0.2, 0).normalize() },
+      uSunColor: { value: new THREE.Color('#FFF7E6') },
+      uSunDir2: { value: new THREE.Vector3(-1, 0.1, 0).normalize() },
+      uSunColor2: { value: new THREE.Color('#FFD1A0') },
+      uSunWeight2: { value: 0.0 },
+      uCamLocalPos: { value: new THREE.Vector3(0, 0, 3) },
+    },
+    vertexShader: `
+      varying vec2 vUv;
+      varying vec3 vWorldPos;
+      varying vec3 vWorldNormal;
+
+      void main() {
+        vUv = uv;
+        vec4 worldPos = modelMatrix * vec4(position, 1.0);
+        vWorldPos = worldPos.xyz;
+        vWorldNormal = normalize(mat3(modelMatrix) * normal);
+        gl_Position = projectionMatrix * viewMatrix * worldPos;
+      }
+    `,
+    fragmentShader: `
+      uniform float uPreset;
+      uniform vec3 uColorInner;
+      uniform vec3 uColorOuter;
+      uniform float uOpacity;
+      uniform float uScatterGain;
+      uniform vec3 uSunDir;
+      uniform vec3 uSunColor;
+      uniform vec3 uSunDir2;
+      uniform vec3 uSunColor2;
+      uniform float uSunWeight2;
+      uniform vec3 uCamLocalPos;
+
+      varying vec2 vUv;
+      varying vec3 vWorldPos;
+      varying vec3 vWorldNormal;
+
+      float planetShadow(vec3 p, vec3 L) {
+        // Hero planet sphere sits at origin with radius 1.0
+        float proj = dot(p, L);
+        // Only points on the nightside behind the planet can receive its shadow
+        if (proj >= 0.0) return 1.0;
+        vec3 closest = p - L * proj;
+        float dist = length(closest);
+        return smoothstep(0.955, 1.045, dist);
+      }
+
+      void main() {
+        float r = vUv.x;
+        float theta = vUv.y * 6.2831853;
+        if (r <= 0.004 || r >= 0.996) discard;
+
+        float optical = 0.0;
+        vec3 tint = mix(uColorInner, uColorOuter, r);
+
+        if (uPreset < 0.5) {
+          // 0: Saturn — broad C, dense bright B, Cassini Division, A, Encke Gap, delicate F ring
+          float ringlets =
+            0.78 +
+            0.14 * sin(r * 135.0) +
+            0.08 * cos(r * 290.0 + 1.1) +
+            0.05 * sin(r * 520.0);
+          float cRing = smoothstep(0.02, 0.08, r) * (1.0 - smoothstep(0.21, 0.25, r)) * 0.34;
+          float bRing = smoothstep(0.22, 0.26, r) * (1.0 - smoothstep(0.585, 0.615, r)) * 0.96;
+          float aRing = smoothstep(0.675, 0.70, r) * (1.0 - smoothstep(0.915, 0.945, r)) * 0.74;
+          float fRing = exp(-pow((r - 0.972) / 0.009, 2.0)) * 0.42;
+
+          float cassiniGap = 1.0 - (smoothstep(0.595, 0.618, r) * (1.0 - smoothstep(0.665, 0.688, r))) * 0.94;
+          float enckeGap = 1.0 - exp(-pow((r - 0.855) / 0.011, 2.0)) * 0.9;
+          float keelerGap = 1.0 - exp(-pow((r - 0.928) / 0.005, 2.0)) * 0.75;
+
+          optical = max(max(cRing, bRing), max(aRing, fRing)) * cassiniGap * enckeGap * keelerGap * ringlets;
+          vec3 cCol = mix(uColorInner * 0.72, uColorInner * 0.95, r);
+          vec3 bCol = mix(uColorOuter * 0.96, vec3(0.96, 0.92, 0.82), 0.5 + 0.5 * sin(r * 65.0));
+          vec3 aCol = mix(uColorInner * 0.95, uColorOuter * 0.88, smoothstep(0.68, 0.94, r));
+          tint = r < 0.24 ? cCol : (r < 0.64 ? bCol : aCol);
+        } else if (uPreset < 1.5) {
+          // 1: Uranus — sparse, crisp, dark slate/ice narrow ringlets with wide empty voids
+          float b1 = exp(-pow((r - 0.10) / 0.016, 2.0)) * 0.44;
+          float b2 = exp(-pow((r - 0.24) / 0.012, 2.0)) * 0.36;
+          float b3 = exp(-pow((r - 0.36) / 0.015, 2.0)) * 0.52;
+          float b4 = exp(-pow((r - 0.49) / 0.020, 2.0)) * 0.62;
+          float b5 = exp(-pow((r - 0.63) / 0.013, 2.0)) * 0.46;
+          float eps = exp(-pow((r - 0.86) / 0.036, 2.0)) * (0.86 + 0.14 * sin(theta + 0.4));
+          float dust = 0.035 * sin(r * 3.14159);
+          optical = max(max(max(b1, b2), max(b3, b4)), max(max(b5, eps), dust));
+          tint = mix(uColorInner * 0.82, uColorOuter, smoothstep(0.45, 0.9, r));
+        } else if (uPreset < 2.5) {
+          // 2: Neptune — faint dusty Galle/Le Verrier/Adams rings with azimuthal arc clumps
+          float arcs =
+            0.35 +
+            0.65 * pow(0.5 + 0.5 * sin(theta * 3.0 + 1.2), 3.0) +
+            0.3 * pow(0.5 + 0.5 * sin(theta * 5.0 - 0.7), 4.0);
+          float galle = exp(-pow((r - 0.18) / 0.09, 2.0)) * 0.18;
+          float leverrier = exp(-pow((r - 0.44) / 0.028, 2.0)) * 0.36;
+          float lassell = exp(-pow((r - 0.62) / 0.075, 2.0)) * 0.16;
+          float adams = exp(-pow((r - 0.86) / 0.026, 2.0)) * 0.68 * clamp(arcs, 0.0, 1.15);
+          optical = max(max(galle, leverrier), max(lassell, adams));
+          tint = mix(uColorInner, uColorOuter, smoothstep(0.3, 0.9, r));
+        } else if (uPreset < 3.5) {
+          // 3: Jupiter — delicate warm dusty halo & main gossamer ring
+          float ripple = 0.82 + 0.18 * sin(r * 48.0);
+          float halo = exp(-pow((r - 0.34) / 0.28, 2.0)) * 0.30;
+          float mainBand = exp(-pow((r - 0.62) / 0.075, 2.0)) * 0.52;
+          float gossamer = smoothstep(0.65, 0.75, r) * (1.0 - smoothstep(0.9, 1.0, r)) * 0.18;
+          optical = max(max(halo, mainBand), gossamer) * ripple;
+          tint = mix(uColorInner, uColorOuter, smoothstep(0.2, 0.85, r));
+        } else {
+          // 4: Chariklo — razor-sharp double narrow icy bands separated by clear gap
+          float ring1 = exp(-pow((r - 0.26) / 0.055, 2.0)) * 0.95;
+          float ring2 = exp(-pow((r - 0.74) / 0.036, 2.0)) * 0.84;
+          float whisper = exp(-pow((r - 0.50) / 0.18, 2.0)) * 0.06;
+          optical = max(max(ring1, ring2), whisper);
+          tint = mix(uColorInner, uColorOuter, smoothstep(0.2, 0.8, r));
+        }
+
+        float alpha = clamp(optical * uOpacity, 0.0, 0.96);
+        if (alpha < 0.008) discard;
+
+        vec3 L = normalize(uSunDir);
+        vec3 N = normalize(vWorldNormal);
+        vec3 V = normalize(uCamLocalPos - vWorldPos);
+
+        // Two-sided illumination + soft sunlight transmission across thin ice/dust plane
+        float faceLit = 0.35 + 0.65 * abs(dot(N, L));
+        float shadow1 = planetShadow(vWorldPos, L);
+
+        // Forward Mie scattering brightens backlit translucent rings when viewed toward the sun
+        float forwardScatter = pow(max(0.0, dot(-V, L)), 3.2) * uScatterGain * (1.15 - alpha * 0.45);
+        vec3 lit = tint * uSunColor * (0.04 + (faceLit * 1.12 + forwardScatter * 0.85) * shadow1);
+
+        if (uSunWeight2 > 0.005) {
+          vec3 L2 = normalize(uSunDir2);
+          float f2 = 0.35 + 0.65 * abs(dot(N, L2));
+          float sh2 = planetShadow(vWorldPos, L2);
+          float fs2 = pow(max(0.0, dot(-V, L2)), 3.2) * uScatterGain * 0.7;
+          lit += tint * uSunColor2 * (f2 * 0.95 + fs2 * 0.6) * sh2 * uSunWeight2;
+        }
+
+        gl_FragColor = vec4(lit, alpha);
+      }
+    `,
+    transparent: true,
+    depthWrite: false,
+    depthTest: true,
+    side: THREE.DoubleSide,
+    polygonOffset: true,
+    polygonOffsetFactor: -1,
+    polygonOffsetUnits: -1,
+  });
 }
 
 export function createStarSurfaceMaterial(colorHex: string): THREE.ShaderMaterial {

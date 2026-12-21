@@ -22,13 +22,26 @@ import {
   MAX_PLANET_TIME_SPEED,
   MIN_PLANET_TIME_SPEED,
   PEN_LABELS,
+  SPECTRAL_ORDER,
+  STAGE_LABELS,
 } from '../simulation/universeConstants';
 import {
+  applyBinaryArchetype,
+  BINARY_ARCHETYPES,
+  BINARY_SEPARATION_LABELS,
+  BINARY_SEPARATION_VALUES,
+  BINARY_STAGE_OPTIONS,
+  DEFAULT_BINARY_CONFIG,
+} from '../simulation/binaryPresets';
+import {
+  BinarySeparationTier,
   CosmicScale,
+  EvolutionStage,
   InteractionTool,
   PenConfig,
   PenToolType,
   PickFilter,
+  SpectralClass,
   TelemetrySnapshot,
 } from '../types/universe';
 
@@ -291,6 +304,123 @@ export const BottomControlDock: React.FC<BottomControlDockProps> = ({
                   </span>
                 </div>
               </div>
+
+              {penConfig.penType === 'binary_star' && (() => {
+                const bc = penConfig.binaryConfig ?? DEFAULT_BINARY_CONFIG;
+                const updateBc = (patch: Partial<typeof bc>) =>
+                  onUpdatePenConfig({
+                    binaryConfig: { ...bc, archetype: 'custom', ...patch },
+                  });
+                return (
+                  <div className="pt-1.5 border-t border-slate-800/70 flex flex-col gap-1.5">
+                    <div className="flex items-center gap-1 overflow-x-auto cosmos-scroll">
+                      {BINARY_ARCHETYPES.map((arch) => (
+                        <button
+                          key={arch.id}
+                          type="button"
+                          onClick={() =>
+                            onUpdatePenConfig({
+                              binaryConfig: applyBinaryArchetype(arch.id),
+                            })
+                          }
+                          className={`px-2 py-0.5 rounded text-[10px] border whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                            bc.archetype === arch.id
+                              ? 'bg-amber-500/20 text-amber-200 border-amber-500/50 font-semibold'
+                              : 'bg-slate-900 text-slate-400 border-slate-800 hover:text-slate-200'
+                          }`}
+                        >
+                          {arch.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2 text-[10px] text-slate-300">
+                      <div className="flex items-center gap-1">
+                        <span className="text-slate-400">주성</span>
+                        <select
+                          value={bc.primaryClass}
+                          onChange={(e) =>
+                            updateBc({ primaryClass: e.target.value as SpectralClass })
+                          }
+                          className="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-800 text-slate-100"
+                        >
+                          {SPECTRAL_ORDER.map((sc) => (
+                            <option key={sc} value={sc}>
+                              {sc}형
+                            </option>
+                          ))}
+                        </select>
+                        <select
+                          value={bc.primaryStage}
+                          onChange={(e) =>
+                            updateBc({ primaryStage: e.target.value as EvolutionStage })
+                          }
+                          className="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-800 text-slate-100"
+                        >
+                          {BINARY_STAGE_OPTIONS.map((st) => (
+                            <option key={st} value={st}>
+                              {STAGE_LABELS[st]}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div className="flex items-center gap-1">
+                        <span className="text-slate-400">동반성</span>
+                        <select
+                          value={bc.companionClass}
+                          onChange={(e) =>
+                            updateBc({ companionClass: e.target.value as SpectralClass })
+                          }
+                          className="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-800 text-slate-100"
+                        >
+                          {SPECTRAL_ORDER.map((sc) => (
+                            <option key={sc} value={sc}>
+                              {sc}형
+                            </option>
+                          ))}
+                        </select>
+                        <select
+                          value={bc.companionStage}
+                          onChange={(e) =>
+                            updateBc({ companionStage: e.target.value as EvolutionStage })
+                          }
+                          className="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-800 text-slate-100"
+                        >
+                          {BINARY_STAGE_OPTIONS.map((st) => (
+                            <option key={st} value={st}>
+                              {STAGE_LABELS[st]}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div className="flex items-center gap-1">
+                        <span className="text-slate-400">간격</span>
+                        {(['close', 'normal', 'wide'] as BinarySeparationTier[]).map((tier) => (
+                          <button
+                            key={tier}
+                            type="button"
+                            onClick={() =>
+                              updateBc({
+                                separationTier: tier,
+                                separation: BINARY_SEPARATION_VALUES[tier],
+                              })
+                            }
+                            className={`px-1.5 py-0.5 rounded border cursor-pointer ${
+                              bc.separationTier === tier
+                                ? 'bg-sky-500/20 text-sky-200 border-sky-500/45'
+                                : 'bg-slate-900 text-slate-400 border-slate-800 hover:text-slate-200'
+                            }`}
+                          >
+                            {BINARY_SEPARATION_LABELS[tier]}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })()}
             </div>
           )}
 

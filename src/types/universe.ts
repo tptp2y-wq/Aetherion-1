@@ -26,11 +26,34 @@ export type PenToolType =
   | 'ultracompact_dwarf'
   | 'galaxy_group';
 
+export type BinaryArchetypeId =
+  | 'custom'
+  | 'main_sequence_pair'
+  | 'giant_white_dwarf'
+  | 'xray_binary'
+  | 'brown_dwarf_pair'
+  | 'eclipsing_close'
+  | 'wide_binary';
+
+export type BinarySeparationTier = 'close' | 'normal' | 'wide';
+
+export interface BinaryConfig {
+  archetype: BinaryArchetypeId;
+  primaryClass: SpectralClass;
+  primaryStage: EvolutionStage;
+  companionClass: SpectralClass;
+  companionStage: EvolutionStage;
+  separationTier: BinarySeparationTier;
+  separation: number;
+  eccentricity: number;
+}
+
 export interface PenConfig {
   penType: PenToolType;
   thickness: number; // 0.3 ~ 2.5 radius multiplier
   density: number; // 0.3 ~ 2.5 star count multiplier
   dispersion: number; // 0.0 ~ 2.0 velocity scatter multiplier
+  binaryConfig?: BinaryConfig;
 }
 
 export type SpectralClass = 'O' | 'B' | 'A' | 'F' | 'G' | 'K' | 'M' | 'BD' | 'NS' | 'BH';
@@ -57,6 +80,14 @@ export type GalaxyMorphology =
   | 'dSph_ultracompact';
 
 export type PlanetType = 'rocky' | 'ocean' | 'desert' | 'gas_giant' | 'ice_giant';
+
+export type PlanetRingPreset =
+  | 'auto'
+  | 'saturn'
+  | 'uranus'
+  | 'neptune'
+  | 'jupiter'
+  | 'chariklo';
 
 export type PlanetViewMode = 'none' | 'planet_orbit' | 'planet_surface';
 
@@ -150,8 +181,11 @@ export interface PlanetOrbit {
   radius: number;
   color: string;
   hasRing: boolean;
+  ringPreset?: PlanetRingPreset;
   inclination: number;
   atmosphereGases?: Record<string, number>;
+  surfaceMinerals?: Record<string, number>;
+  surfaceColorAuto?: boolean;
   approachDistanceScale?: number;
   axialSpinAngle?: number;
   axialRotationPeriodHours?: number;
@@ -306,8 +340,12 @@ export interface InspectedObject {
   planets?: PlanetOrbit[];
   binaryPartnerId?: string | null;
   binaryPartnerName?: string | null;
+  binaryPartnerClass?: SpectralClass | null;
+  binaryPartnerStage?: EvolutionStage | null;
   binaryRole?: 'primary' | 'secondary' | null;
   binarySeparation?: number;
+  binaryEccentricity?: number;
+  binaryInclination?: number;
   galaxyType?: GalaxyEntity['galaxyType'];
   morphology?: GalaxyMorphology;
   spiralArms?: number;

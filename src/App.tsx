@@ -16,9 +16,11 @@ import {
   DEFAULT_GRAPHICS_CONFIG,
   detectMobileViewport,
 } from './simulation/universeConstants';
+import { DEFAULT_BINARY_CONFIG } from './simulation/binaryPresets';
 import { UniverseEngine } from './simulation/UniverseEngine';
 import {
   CosmicScale,
+  EvolutionStage,
   GalaxyUpdatePatch,
   GraphicsConfig,
   InteractionTool,
@@ -27,6 +29,7 @@ import {
   PlanetOrbit,
   PlanetType,
   SavedUniverseSlot,
+  SpectralClass,
   StarUpdatePatch,
   TelemetrySnapshot,
   UniversePresetId,
@@ -48,6 +51,7 @@ export default function App() {
     thickness: 1.0,
     density: 1.0,
     dispersion: 0.6,
+    binaryConfig: { ...DEFAULT_BINARY_CONFIG },
   });
   const [showDarkMatter, setShowDarkMatter] = useState(false);
   const [wavelengthBands, setWavelengthBands] = useState<WavelengthBand[]>(['optical']);
@@ -401,12 +405,36 @@ export default function App() {
     controllerRef.current?.selectAndFocusById('star', starId);
   }, []);
 
-  const handleAddCompanionStar = useCallback((starId: string) => {
-    const engine = engineRef.current;
-    if (!engine) return;
-    engine.addCompanionToStar(starId);
-    controllerRef.current?.emitTelemetryNow();
-  }, []);
+  const handleAddCompanionStar = useCallback(
+    (
+      starId: string,
+      opts?: {
+        companionClass?: SpectralClass;
+        companionStage?: EvolutionStage;
+        separation?: number;
+        eccentricity?: number;
+      }
+    ) => {
+      const engine = engineRef.current;
+      if (!engine) return;
+      engine.addCompanionToStar(starId, opts);
+      controllerRef.current?.emitTelemetryNow();
+    },
+    []
+  );
+
+  const handleUpdateBinarySystem = useCallback(
+    (
+      starId: string,
+      patch: { separation?: number; eccentricity?: number; inclination?: number }
+    ) => {
+      const engine = engineRef.current;
+      if (!engine) return;
+      engine.updateBinarySystem(starId, patch);
+      controllerRef.current?.emitTelemetryNow();
+    },
+    []
+  );
 
   const handleSeparateBinaryStar = useCallback((starId: string) => {
     const engine = engineRef.current;
@@ -608,6 +636,7 @@ export default function App() {
         onTriggerStarFormation={handleTriggerStarFormation}
         onSelectStarFromGalaxy={handleSelectStarFromGalaxy}
         onAddCompanionStar={handleAddCompanionStar}
+        onUpdateBinarySystem={handleUpdateBinarySystem}
         onSeparateBinaryStar={handleSeparateBinaryStar}
         onFocus={(zoomOverride) => controllerRef.current?.focusOnInspected(zoomOverride)}
         onTriggerSupernova={() => {
