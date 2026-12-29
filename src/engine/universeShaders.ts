@@ -25,7 +25,7 @@ const GR_VERTEX_LENS_GLSL = `
   uniform vec4 uGravLenses[${MAX_VERTEX_LENSES}];
   uniform vec4 uGravLensParams[${MAX_VERTEX_LENSES}];
 
-  void applyGravitationalLensViewPos(inout vec4 mvPos, out float lensMag) {
+  void applyGravitationalLensViewPos(inout vec4 mvPos, out float lensMag, float treatAsInfinity) {
     lensMag = 1.0;
     if (uGravLensEnabled < 0.5 || uGravLensCount <= 0) return;
     float ds = -mvPos.z;
@@ -39,28 +39,36 @@ const GR_VERTEX_LENS_GLSL = `
       vec4 lens = uGravLenses[i];
       vec4 params = uGravLensParams[i];
       float dl = params.x;
+      float galR = max(0.5, params.z);
       float thetaE = lens.w;
-      if (thetaE <= 0.0001 || dl <= 0.2) continue;
+      if (thetaE <= 0.0001 || dl <= galR * 1.45) continue;
 
-      // Strict GR causality: only background light strictly behind the lens (D_S > D_L + galRadius) bends
-      float galR = params.z;
-      float selfGuard = smoothstep(dl + galR * 0.85, dl + galR * 2.15, ds);
-      if (selfGuard <= 0.001) continue;
+      float wDist = 1.0;
+      if (treatAsInfinity < 0.5) {
+        // Strict GR causality: NEVER bend foreground objects, the lens itself, or stars in the same host halo
+        vec3 sep3 = mvPos.xyz - lens.xyz;
+        float selfRad = galR * 1.45;
+        if (dot(sep3, sep3) < selfRad * selfRad) continue;
+        float selfGuard = smoothstep(dl + galR * 1.15, dl + galR * 2.85, ds);
+        if (selfGuard <= 0.001) continue;
+        // Exact thin-lens distance ratio D_LS / D_S
+        wDist = clamp((ds - dl) / max(0.01, ds), 0.0, 1.0) * selfGuard;
+      }
 
-      float wDist = clamp((ds - dl) / ds, 0.0, 1.0) * selfGuard;
       float thetaE2 = thetaE * thetaE * wDist;
       vec2 lensAng = lens.xy / dl;
       vec2 d = theta - lensAng;
       float b2 = dot(d, d);
-      float thetaCore = min(params.y, thetaE * 0.72);
-      float maxReach = max(thetaE * 5.5, thetaCore * 4.0);
+      float thetaCore = max(thetaE * 0.18, min(params.y, thetaE * 0.65));
+      float maxReach = max(thetaE * 4.8, thetaCore * 3.6);
 
       if (b2 < maxReach * maxReach) {
         float b = sqrt(max(b2, 1e-9));
-        float taper = smoothstep(maxReach, thetaE * 1.4, b);
-        float radialFactor = thetaE2 / (b2 + thetaCore * thetaCore + 0.42 * thetaE2);
-        theta += d * (radialFactor * taper);
-        lensMag += smoothstep(thetaE * 2.5, thetaE * 0.25, b) * 0.42 * wDist * taper;
+        float taper = smoothstep(maxReach, thetaE * 1.25, b);
+        float alpha = (thetaE2 / (b2 + thetaCore * thetaCore)) * taper;
+        theta += d * alpha;
+        // Conservative magnification cap to avoid blown-out artifacts
+        lensMag += smoothstep(thetaE * 2.2, thetaE * 0.3, b) * 0.28 * wDist * taper;
       }
     }
 
@@ -79,40 +87,114 @@ export function createSharedGravLensUniformArray(): THREE.Vector4[] {
 const BLACKBODY_GLSL = `
   vec3 blackbodyColor(float tempK) {
     float t = clamp(tempK, 700.0, 45000.0);
-    // Smooth hermite-interpolated chroma-rich Planckian ramp (700K crimson -> 45000K blue-violet)
-    vec3 c0 = vec3(0.45, 0.08, 0.03); // 700K
-    vec3 c1 = vec3(0.76, 0.17, 0.06); // 1500K
-    vec3 c2 = vec3(1.00, 0.30, 0.09); // 2600K
-    vec3 c3 = vec3(1.00, 0.45, 0.16); // 3400K
-    vec3 c4 = vec3(1.00, 0.62, 0.28); // 4200K
-    vec3 c5 = vec3(1.00, 0.78, 0.46); // 5000K
-    vec3 c6 = vec3(1.00, 0.91, 0.72); // 5800K
-    vec3 c7 = vec3(0.98, 0.96, 0.93); // 6800K
-    vec3 c8 = vec3(0.88, 0.93, 1.00); // 8200K
-    vec3 c9 = vec3(0.70, 0.84, 1.00); // 10500K
-    vec3 c10 = vec3(0.50, 0.72, 1.00); // 15000K
-    vec3 c11 = vec3(0.36, 0.60, 1.00); // 23000K
-    vec3 c12 = vec3(0.28, 0.50, 1.00); // 35000K
-    vec3 c13 = vec3(0.24, 0.42, 1.00); // 45000K
+    // Extended chroma-rich Planckian ramp: deep crimson (700K) -> orange -> gold -> white -> sapphire -> blue-violet (45000K)
+    vec3 c0 = vec3(0.48, 0.04, 0.09);  // 700K deep crimson
+    vec3 c1 = vec3(0.72, 0.09, 0.10);  // 1450K ruby brown dwarf
+    vec3 c2 = vec3(0.91, 0.16, 0.09);  // 2300K scarlet
+    vec3 c3 = vec3(1.00, 0.24, 0.11);  // 3050K M-dwarf red-orange
+    vec3 c4 = vec3(1.00, 0.42, 0.14);  // 3750K deep orange
+    vec3 c5 = vec3(1.00, 0.64, 0.24);  // 4600K K-dwarf amber
+    vec3 c6 = vec3(1.00, 0.84, 0.48);  // 5750K G-dwarf gold
+    vec3 c7 = vec3(0.98, 0.96, 0.89);  // 6800K F-type warm white
+    vec3 c8 = vec3(0.78, 0.88, 1.00);  // 8500K A-type ice blue
+    vec3 c9 = vec3(0.53, 0.71, 1.00);  // 12500K B-type sky blue
+    vec3 c10 = vec3(0.36, 0.55, 1.00); // 19500K B-type electric sapphire
+    vec3 c11 = vec3(0.36, 0.35, 1.00); // 29000K deep indigo-blue
+    vec3 c12 = vec3(0.48, 0.30, 1.00); // 38000K O-type blue-violet
+    vec3 c13 = vec3(0.57, 0.31, 1.00); // 45000K UV-rich violet
 
-    if (t < 1500.0) return mix(c0, c1, smoothstep(700.0, 1500.0, t));
-    if (t < 2600.0) return mix(c1, c2, smoothstep(1500.0, 2600.0, t));
-    if (t < 3400.0) return mix(c2, c3, smoothstep(2600.0, 3400.0, t));
-    if (t < 4200.0) return mix(c3, c4, smoothstep(3400.0, 4200.0, t));
-    if (t < 5000.0) return mix(c4, c5, smoothstep(4200.0, 5000.0, t));
-    if (t < 5800.0) return mix(c5, c6, smoothstep(5000.0, 5800.0, t));
-    if (t < 6800.0) return mix(c6, c7, smoothstep(5800.0, 6800.0, t));
-    if (t < 8200.0) return mix(c7, c8, smoothstep(6800.0, 8200.0, t));
-    if (t < 10500.0) return mix(c8, c9, smoothstep(8200.0, 10500.0, t));
-    if (t < 15000.0) return mix(c9, c10, smoothstep(10500.0, 15000.0, t));
-    if (t < 23000.0) return mix(c10, c11, smoothstep(15000.0, 23000.0, t));
-    if (t < 35000.0) return mix(c11, c12, smoothstep(23000.0, 35000.0, t));
-    return mix(c12, c13, smoothstep(35000.0, 45000.0, t));
+    if (t < 1450.0) return mix(c0, c1, smoothstep(700.0, 1450.0, t));
+    if (t < 2300.0) return mix(c1, c2, smoothstep(1450.0, 2300.0, t));
+    if (t < 3050.0) return mix(c2, c3, smoothstep(2300.0, 3050.0, t));
+    if (t < 3750.0) return mix(c3, c4, smoothstep(3050.0, 3750.0, t));
+    if (t < 4600.0) return mix(c4, c5, smoothstep(3750.0, 4600.0, t));
+    if (t < 5750.0) return mix(c5, c6, smoothstep(4600.0, 5750.0, t));
+    if (t < 6800.0) return mix(c6, c7, smoothstep(5750.0, 6800.0, t));
+    if (t < 8500.0) return mix(c7, c8, smoothstep(6800.0, 8500.0, t));
+    if (t < 12500.0) return mix(c8, c9, smoothstep(8500.0, 12500.0, t));
+    if (t < 19500.0) return mix(c9, c10, smoothstep(12500.0, 19500.0, t));
+    if (t < 29000.0) return mix(c10, c11, smoothstep(19500.0, 29000.0, t));
+    if (t < 38000.0) return mix(c11, c12, smoothstep(29000.0, 38000.0, t));
+    return mix(c12, c13, smoothstep(38000.0, 45000.0, t));
+  }
+`;
+
+const STELLAR_LUM_GLSL = `
+  // Compressed physical optical luminosity factor: dims abundant M/BD dwarfs so O/B/A/F define crisp structure
+  float opticalLumFactor(float tempK, float kindFlag) {
+    if (kindFlag >= 1.5 && kindFlag < 2.5) return 2.5;
+    if (kindFlag >= 2.5 && kindFlag < 3.5) return 1.55;
+    if (kindFlag >= 3.5 && kindFlag < 4.5) return 0.16;
+    if (kindFlag >= 4.5) return 1.3;
+    float t = clamp(tempK, 700.0, 45000.0);
+    if (t < 2300.0) return mix(0.11, 0.20, smoothstep(700.0, 2300.0, t));
+    if (t < 3700.0) return mix(0.20, 0.36, smoothstep(2300.0, 3700.0, t));
+    if (t < 5200.0) return mix(0.36, 0.64, smoothstep(3700.0, 5200.0, t));
+    if (t < 6000.0) return mix(0.64, 0.88, smoothstep(5200.0, 6000.0, t));
+    if (t < 7500.0) return mix(0.88, 1.16, smoothstep(6000.0, 7500.0, t));
+    if (t < 10000.0) return mix(1.16, 1.52, smoothstep(7500.0, 10000.0, t));
+    if (t < 28000.0) return mix(1.52, 1.92, smoothstep(10000.0, 28000.0, t));
+    return mix(1.92, 2.25, smoothstep(28000.0, 45000.0, t));
+  }
+
+  // Numerically stable Planck blackbody spectral radiance B_lambda(T) normalized for shader dynamic range
+  float planckRelative(float tempK, float lambdaUm) {
+    float t = max(500.0, tempK);
+    float x = clamp(14388.0 / (lambdaUm * t), 0.05, 50.0);
+    float denom = x < 0.12 ? x : (exp(x) - 1.0);
+    return 1.0 / max(1e-5, denom);
   }
 `;
 
 const MULTI_BAND_STAR_FRAG_FN = `
   ${BLACKBODY_GLSL}
+  ${STELLAR_LUM_GLSL}
+
+  vec3 irHeatMap(float v) {
+    float t = clamp(v, 0.0, 1.0);
+    vec3 c0 = vec3(0.20, 0.02, 0.04);
+    vec3 c1 = vec3(0.82, 0.12, 0.04);
+    vec3 c2 = vec3(1.00, 0.56, 0.08);
+    vec3 c3 = vec3(1.00, 0.96, 0.72);
+    if (t < 0.35) return mix(c0, c1, t / 0.35);
+    if (t < 0.72) return mix(c1, c2, (t - 0.35) / 0.37);
+    return mix(c2, c3, (t - 0.72) / 0.28);
+  }
+
+  vec3 uvHeatMap(float v) {
+    float t = clamp(v, 0.0, 1.0);
+    vec3 c0 = vec3(0.08, 0.03, 0.30);
+    vec3 c1 = vec3(0.32, 0.18, 0.98);
+    vec3 c2 = vec3(0.28, 0.78, 1.00);
+    vec3 c3 = vec3(0.92, 0.98, 1.00);
+    if (t < 0.38) return mix(c0, c1, t / 0.38);
+    if (t < 0.76) return mix(c1, c2, (t - 0.38) / 0.38);
+    return mix(c2, c3, (t - 0.76) / 0.24);
+  }
+
+  vec3 xrayHeatMap(float v) {
+    float t = clamp(v, 0.0, 1.0);
+    vec3 c0 = vec3(0.03, 0.12, 0.42);
+    vec3 c1 = vec3(0.08, 0.62, 1.00);
+    vec3 c2 = vec3(0.84, 0.98, 1.00);
+    return t < 0.55 ? mix(c0, c1, t / 0.55) : mix(c1, c2, (t - 0.55) / 0.45);
+  }
+
+  vec3 radioHeatMap(float v) {
+    float t = clamp(v, 0.0, 1.0);
+    vec3 c0 = vec3(0.02, 0.22, 0.20);
+    vec3 c1 = vec3(0.04, 0.88, 0.64);
+    vec3 c2 = vec3(0.98, 0.26, 0.72);
+    return t < 0.55 ? mix(c0, c1, t / 0.55) : mix(c1, c2, (t - 0.55) / 0.45);
+  }
+
+  vec3 gammaHeatMap(float v) {
+    float t = clamp(v, 0.0, 1.0);
+    vec3 c0 = vec3(0.24, 0.02, 0.36);
+    vec3 c1 = vec3(0.94, 0.18, 0.88);
+    vec3 c2 = vec3(1.00, 0.92, 1.00);
+    return t < 0.5 ? mix(c0, c1, t / 0.5) : mix(c1, c2, (t - 0.5) / 0.5);
+  }
 
   vec4 evaluateStarSpectrum(
     vec2 uv,
@@ -133,25 +215,25 @@ const MULTI_BAND_STAR_FRAG_FN = `
     float r2 = dot(uv, uv) * 4.0;
     if (r2 > 1.0) discard;
 
-    // Tight intense star core for crisp pinpoint stars that preserve rich spectral hue under bloom
-    float core = exp(-r2 * mix(21.0, 13.5, haloScale));
-    float halo = exp(-r2 * 3.6) * 0.34 * haloScale;
+    // Tight pinpoint profile with photographic optical halo & crisp diffraction spikes
+    float core = exp(-r2 * mix(22.0, 14.0, haloScale));
+    float halo = exp(-r2 * 4.4) * 0.32 * haloScale;
 
-    // 4-point JWST/Hubble diffraction spikes for bright close stars
     float spikes = 0.0;
     if (diffractionSpikes > 0.5 && spikeStrength > 0.01) {
       vec2 a = abs(uv);
-      float sx = exp(-a.y * 46.0) * exp(-a.x * 5.6);
-      float sy = exp(-a.x * 46.0) * exp(-a.y * 5.6);
+      float sx = exp(-a.y * 48.0) * exp(-a.x * 5.8);
+      float sy = exp(-a.x * 48.0) * exp(-a.y * 5.8);
       spikes = (sx + sy) * 0.72 * spikeStrength * mix(0.45, 1.0, haloScale);
     }
 
-    float baseAlpha = (core + halo + spikes) * baseOpacity * depthFade;
+    // Keep alpha strictly shape-only (no depthFade here) to prevent quadratic dimming under AdditiveBlending
+    float shapeMask = (core + halo + spikes) * baseOpacity;
 
     vec3 spectralCol = temp > 10.0 ? mix(baseColor, blackbodyColor(temp), 0.78) : baseColor;
     vec3 baseCol = mix(
       spectralCol,
-      vec3(spectralCol.r * 1.18, spectralCol.g * 0.68, spectralCol.b * 0.42),
+      vec3(spectralCol.r * 1.16, spectralCol.g * 0.70, spectralCol.b * 0.46),
       clamp(redshift * 0.35, 0.0, 0.65)
     );
 
@@ -161,90 +243,100 @@ const MULTI_BAND_STAR_FRAG_FN = `
     bool isStellarBH = kindFlag > 3.5 && kindFlag < 4.5;
     bool isCoreBH = kindFlag >= 4.5;
     bool isCompactHE = isSN || isNS || isStellarBH || isCoreBH;
-    bool isBD = temp > 10.0 && temp < 2300.0;
-    bool isCoolM = temp >= 2300.0 && temp < 3700.0;
     bool useFalse = falseColorMode > 0.5;
+    float effT = max(700.0, temp);
+
+    // Real Planck spectral flux ratios per star relative to visual (0.55 um)
+    float fOpt = max(1e-6, planckRelative(effT, 0.55));
+    float fIR = planckRelative(effT, 2.20);
+    float fUV = planckRelative(effT, 0.16);
+    float irExcess = clamp(log(1.0 + (fIR / fOpt) * 0.85) / 3.4, 0.0, 1.0);
+    float uvExcess = clamp(log(1.0 + (fUV / fOpt) * 2.2) / 3.0, 0.0, 1.0);
 
     vec3 accumCol = vec3(0.0);
     float accumAlpha = 0.0;
 
-    // Optical ALWAYS preserves true continuous blackbody colors (700K crimson -> 45000K blue-white)
+    // 1. Optical (0.4 - 0.7 um): realistic flux hierarchy so hot O/B/A/F stars prevent M/K dwarfs from turning galaxies solid orange
     if (hasBand(wavelengthMask, 1.0)) {
-      float optW = isStellarBH ? 0.16 : isBD ? 0.62 : isCoolM ? 0.90 : 1.06;
-      vec3 optCol = isStellarBH ? vec3(0.24, 0.28, 0.38) : baseCol;
-      accumCol += optCol * optW;
-      accumAlpha += baseAlpha * optW;
+      float optLum = opticalLumFactor(effT, kindFlag);
+      float optWeight = isStellarBH ? 0.18 : clamp(pow(optLum, 1.38) * 1.18, 0.08, 4.2);
+      vec3 optCol = isStellarBH ? vec3(0.28, 0.34, 0.46) : baseCol;
+      accumCol += optCol * optWeight;
+      accumAlpha += shapeMask * (isStellarBH ? 0.28 : clamp(0.18 + optLum * 0.56, 0.14, 1.15));
     }
 
+    // 2. Infrared (2.2 um K-band): Planck IR excess + dusty YSOs (BD & M dwarfs dominate; hot O/B fade sharply)
     if (hasBand(wavelengthMask, 2.0)) {
-      float coolFactor = clamp((6800.0 - temp) / 4200.0, 0.12, 1.0);
-      float irW = isBD
-        ? 1.65
-        : isCoolM
-        ? 1.32
-        : isStellarBH
-        ? 0.18
-        : clamp(coolFactor * 0.72 + (isYoung ? 0.88 : 0.0) + gasWeight * 0.38, 0.14, 1.4);
-      vec3 irCol = useFalse
-        ? mix(
-            vec3(1.0, 0.28, 0.08),
-            vec3(1.0, 0.82, 0.34),
-            clamp((isBD ? 0.48 : 0.0) + (isYoung ? 0.65 : 0.0) + core * 0.5, 0.0, 1.0)
-          )
-        : vec3(mix(0.62, 1.0, clamp(irW * 0.55 + core * 0.35, 0.0, 1.0)));
+      float coolBoost = 1.0 - smoothstep(4200.0, 11500.0, effT);
+      float irSignal = isStellarBH
+        ? 0.05
+        : clamp(irExcess * 0.85 + coolBoost * 0.34 + (isYoung ? 0.32 : 0.0) + gasWeight * 0.14 + (isSN ? 0.42 : 0.0), 0.03, 1.0);
+      float irW = isStellarBH ? 0.08 : (effT > 9500.0 && !isYoung && !isSN ? 0.14 + irSignal * 0.42 : 0.28 + irSignal * 1.55);
+      vec3 irCol = useFalse ? irHeatMap(irSignal) : vec3(0.28 + irSignal * 0.72);
       accumCol += irCol * irW;
-      accumAlpha += baseAlpha * irW;
+      accumAlpha += shapeMask * clamp(irW, 0.12, 1.2);
     }
 
+    // 3. Ultraviolet (0.16 um FUV): Strict Wien cutoff eliminates cool M/K/BD orange/yellow stars; O/B/WD/SN blaze
     if (hasBand(wavelengthMask, 4.0)) {
-      float hotFactor = clamp((temp - 5500.0) / 18000.0, 0.0, 1.0);
-      float uvW = isBD ? 0.06 : isCoolM ? 0.12 : clamp(0.14 + hotFactor * 1.25 + (isYoung ? 0.92 : 0.0), 0.10, 1.6);
-      vec3 uvCol = useFalse
-        ? mix(
-            vec3(0.42, 0.26, 0.98),
-            vec3(0.68, 0.94, 1.0),
-            clamp(hotFactor * 0.7 + (isYoung ? 0.5 : 0.0) + core * 0.4, 0.0, 1.0)
-          )
-        : vec3(mix(0.55, 1.0, clamp(hotFactor * 0.7 + core * 0.3, 0.0, 1.0)));
+      float hotFactor = smoothstep(4800.0, 14000.0, effT);
+      float uvSignal = isCompactHE
+        ? (isSN ? 1.0 : isNS ? 0.94 : isCoreBH ? 0.76 : 0.12)
+        : clamp(uvExcess * 0.78 + hotFactor * 0.46 + (isYoung ? 0.24 : 0.0), 0.0, 1.0);
+      float uvW = (effT < 4800.0 && !isCompactHE)
+        ? 0.02
+        : (0.12 + uvSignal * (0.68 + 1.38 * hotFactor));
+      vec3 uvCol = useFalse ? uvHeatMap(uvSignal) : vec3(0.22 + uvSignal * 0.78);
       accumCol += uvCol * uvW;
-      accumAlpha += baseAlpha * uvW;
+      accumAlpha += shapeMask * clamp(uvW, 0.06, 1.2);
     }
 
+    // 4. X-ray (0.5 - 10 keV): Bremsstrahlung / accretion / pulsar / SN shock emission
     if (hasBand(wavelengthMask, 8.0)) {
-      float xW = isCompactHE ? 1.95 : clamp(temp / 50000.0, 0.03, 0.26);
-      vec3 xCol = useFalse
-        ? mix(vec3(0.22, 0.54, 1.0), vec3(0.92, 0.98, 1.0), isCompactHE ? (0.55 + core * 0.45) : 0.22)
-        : vec3(isCompactHE ? (0.78 + core * 0.22) : 0.48);
+      float xSignal = isCompactHE
+        ? (isSN ? 1.0 : isNS ? 0.95 : isCoreBH ? 0.92 : 0.84)
+        : clamp(pow(clamp(effT / 45000.0, 0.0, 1.0), 2.8) * 0.56, 0.02, 0.56);
+      float xW = isCompactHE ? 2.25 : (0.03 + xSignal * 0.54);
+      vec3 xCol = useFalse ? xrayHeatMap(xSignal) : vec3(0.24 + xSignal * 0.76);
       accumCol += xCol * xW;
-      accumAlpha += baseAlpha * xW;
+      accumAlpha += shapeMask * clamp(xW, 0.08, 1.25);
     }
 
+    // 5. Radio (21 cm / Synchrotron): ionized gas, star-forming regions, pulsars, and relativistic jets
     if (hasBand(wavelengthMask, 16.0)) {
-      float rW = clamp(gasWeight * 1.08 + (isYoung ? 0.9 : 0.0), 0.16, 1.45);
-      vec3 rCol = useFalse
-        ? mix(vec3(0.08, 0.90, 0.74), vec3(0.98, 0.30, 0.76), clamp((isYoung ? 0.82 : 0.0) + (isCompactHE ? 0.55 : 0.0), 0.0, 1.0))
-        : vec3(mix(0.52, 0.96, clamp(gasWeight * 0.6 + (isYoung ? 0.4 : 0.0), 0.0, 1.0)));
+      float rSignal = clamp(
+        gasWeight * 0.58 + (isYoung ? 0.44 : 0.0) + (isNS ? 0.78 : 0.0) + (isCoreBH || isStellarBH ? 0.68 : 0.0) + (isSN ? 0.90 : 0.0),
+        0.02,
+        1.0
+      );
+      float rW = 0.12 + rSignal * 1.48;
+      vec3 rCol = useFalse ? radioHeatMap(rSignal) : vec3(0.26 + rSignal * 0.74);
       accumCol += rCol * rW;
-      accumAlpha += baseAlpha * rW;
+      accumAlpha += shapeMask * clamp(rW, 0.12, 1.2);
     }
 
+    // 6. Gamma (>100 MeV): Strictly non-thermal inverse-Compton / jets / SN / pulsars
     if (hasBand(wavelengthMask, 32.0)) {
-      float gW = (isSN || isNS || isCoreBH) ? 2.25 : isStellarBH ? 1.85 : 0.015;
-      vec3 gCol = useFalse
-        ? mix(vec3(0.86, 0.20, 1.0), vec3(1.0, 0.95, 1.0), isCompactHE ? (0.35 + core * 0.65) : 0.1)
-        : vec3(isCompactHE ? (0.82 + core * 0.18) : 0.42);
+      float gSignal = isSN ? 1.0 : isNS ? 0.94 : isCoreBH ? 0.90 : isStellarBH ? 0.78 : 0.02;
+      float gW = isCompactHE ? 2.45 : 0.02;
+      vec3 gCol = useFalse ? gammaHeatMap(gSignal) : vec3(0.22 + gSignal * 0.78);
       accumCol += gCol * gW;
-      accumAlpha += baseAlpha * gW;
+      accumAlpha += shapeMask * clamp(gW, 0.05, 1.25);
     }
 
     float bandCount = countBands(wavelengthMask);
-    float normScale = 1.0 / pow(bandCount, 0.42);
+    float normScale = 1.0 / pow(bandCount, 0.52);
     vec3 finalCol = accumCol * normScale;
-    float finalAlpha = clamp(accumAlpha * normScale, 0.0, 1.35);
+    float finalAlpha = clamp(accumAlpha * normScale, 0.0, 1.0);
 
-    // Balanced HDR radiance so bloom glows richly WITH spectral color instead of clipping everything to white
-    vec3 tintGlow = mix(finalCol, vec3(dot(finalCol, vec3(0.299, 0.587, 0.114))) + finalCol * 0.55, 0.12);
-    return vec4(tintGlow * (brightness * 0.78 + core * 0.92 + spikes * 0.78), finalAlpha);
+    // Hue-preserving gentle HDR roll-off preserves deep red through blue-violet chroma without orange clipping or white-out
+    float luma = dot(finalCol, vec3(0.299, 0.587, 0.114));
+    vec3 vivid = max(vec3(0.0), mix(vec3(luma), finalCol, 1.10));
+    float peak = max(max(vivid.r, vivid.g), vivid.b);
+    float compressedPeak = peak / (1.0 + peak * 0.08);
+    vec3 softCompressed = peak > 0.001 ? vivid * (compressedPeak / peak) : vivid;
+    float hdrGain = depthFade * (brightness * 0.92 + core * 0.88 + spikes * 0.62);
+    return vec4(softCompressed * hdrGain, finalAlpha);
   }
 `;
 
@@ -253,9 +345,9 @@ export function createCosmicParticleMaterial(baseSize: number): THREE.ShaderMate
     uniforms: {
       uPixelRatio: { value: 1.0 },
       uBaseSize: { value: baseSize },
-      uOpacity: { value: 1.0 },
+      uOpacity: { value: 0.94 },
       uRedshift: { value: 0.0 },
-      uBrightness: { value: 1.55 },
+      uBrightness: { value: 3.45 },
       uWavelengthMask: { value: 1.0 },
       uFalseColorMode: { value: 1.0 },
       uSurfaceSkyMode: { value: 0.0 },
@@ -265,6 +357,7 @@ export function createCosmicParticleMaterial(baseSize: number): THREE.ShaderMate
       uGravLensCount: { value: 0 },
       uGravLenses: { value: createSharedGravLensUniformArray() },
       uGravLensParams: { value: createSharedGravLensUniformArray() },
+      uIsSkyLayer: { value: 0.0 },
     },
     vertexShader: `
       attribute float aSize;
@@ -282,7 +375,10 @@ export function createCosmicParticleMaterial(baseSize: number): THREE.ShaderMate
       uniform float uWavelengthMask;
       uniform float uSurfaceSkyMode;
 
+      uniform float uIsSkyLayer;
+
       ${HAS_BAND_GLSL}
+      ${STELLAR_LUM_GLSL}
       ${GR_VERTEX_LENS_GLSL}
 
       void main() {
@@ -292,7 +388,7 @@ export function createCosmicParticleMaterial(baseSize: number): THREE.ShaderMate
 
         vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
         float lensMag = 1.0;
-        applyGravitationalLensViewPos(mvPosition, lensMag);
+        applyGravitationalLensViewPos(mvPosition, lensMag, uIsSkyLayer);
         float dist = max(0.08, -mvPosition.z);
 
         bool isYoung = aFlags.x > 0.5 && aFlags.x < 1.5;
@@ -302,51 +398,58 @@ export function createCosmicParticleMaterial(baseSize: number): THREE.ShaderMate
         bool isCoreBH = aFlags.x >= 4.5;
         bool isBD = aTemp > 10.0 && aTemp < 2300.0;
         bool isCoolM = aTemp >= 2300.0 && aTemp < 3700.0;
+        bool isGalMember = aFlags.y > 0.4 && aFlags.y < 0.9;
 
+        float lumScale = opticalLumFactor(aTemp, aFlags.x);
         float waveBoost = 0.0;
         if (hasBand(uWavelengthMask, 1.0)) {
-          waveBoost = max(waveBoost, isStellarBH ? 0.52 : isBD ? 0.58 : isCoolM ? 0.78 : 1.0);
+          waveBoost = max(waveBoost, isStellarBH ? 0.46 : clamp(0.42 + lumScale * 0.48, 0.42, 1.48));
         }
         if (hasBand(uWavelengthMask, 2.0)) {
-          waveBoost = max(waveBoost, isBD ? 1.52 : isCoolM ? 1.28 : isYoung ? 1.42 : (aTemp < 5200.0 && aTemp > 100.0 ? 1.15 : 0.72));
+          waveBoost = max(waveBoost, isBD ? 1.55 : isCoolM ? 1.28 : isYoung ? 1.35 : (aTemp < 5200.0 && aTemp > 100.0 ? 1.08 : 0.62));
         }
         if (hasBand(uWavelengthMask, 4.0)) {
-          waveBoost = max(waveBoost, (aTemp > 7500.0 || isYoung || isSN) ? 1.55 : isBD ? 0.35 : 0.6);
+          waveBoost = max(waveBoost, (aTemp > 7500.0 || isYoung || isSN) ? 1.52 : (isBD || isCoolM) ? 0.25 : 0.55);
         }
         if (hasBand(uWavelengthMask, 8.0)) {
-          waveBoost = max(waveBoost, (isSN || isNS || isStellarBH || isCoreBH) ? 2.0 : 0.55);
+          waveBoost = max(waveBoost, (isSN || isNS || isStellarBH || isCoreBH) ? 1.95 : 0.35);
         }
         if (hasBand(uWavelengthMask, 16.0)) {
-          waveBoost = max(waveBoost, isYoung ? 1.48 : 0.8 + aFlags.y * 0.62);
+          waveBoost = max(waveBoost, isYoung ? 1.42 : 0.55 + aFlags.y * 0.55);
         }
         if (hasBand(uWavelengthMask, 32.0)) {
-          waveBoost = max(waveBoost, (isSN || isNS || isStellarBH || isCoreBH) ? 2.25 : 0.35);
+          waveBoost = max(waveBoost, (isSN || isNS || isStellarBH || isCoreBH) ? 2.15 : 0.22);
         }
 
-        waveBoost = max(0.35, waveBoost);
+        waveBoost = max(0.28, waveBoost);
 
-        // Smaller, sharper pinpoint stars in cosmic view; strict pinpoint brightness-only dots in surface sky view
+        // Exact 1:1 pinpoint parity + energy-conserving sub-pixel AA (stops <1px rotation twinkling)
         float closeZoom = smoothstep(4.5, 0.35, dist);
-        float scaleNum = mix(28.0, 48.0, closeZoom);
-        float clampedSize = min(aSize, isSN ? 2.0 : isCoreBH ? 1.45 : 1.35);
+        float scaleNum = mix(20.0, 38.0, closeZoom);
+        float clampedSize = min(aSize, isSN ? 2.0 : isCoreBH ? 1.45 : 1.55);
         float pointSize = clampedSize * waveBoost * uBaseSize * uPixelRatio * (scaleNum / dist);
-        float minPt = isStellarBH && !hasBand(uWavelengthMask, 8.0) && !hasBand(uWavelengthMask, 32.0) ? 1.0 : 1.08;
-        float maxPt = mix(isSN ? 8.0 : isCoreBH ? 5.0 : 3.4, 9.5, closeZoom);
+        float minPt = 1.75 * uPixelRatio;
+        float maxPt = mix(isSN ? 6.2 : isCoreBH ? 4.0 : 3.4, 7.6, closeZoom);
+        float rawPt = clamp(pointSize, 0.55 * uPixelRatio, maxPt);
         float finalPt = clamp(pointSize, minPt, maxPt);
+        float subPxCov = clamp((rawPt * rawPt) / max(0.01, finalPt * finalPt), 0.22, 1.0);
 
         float surfaceFlux = 1.0;
         if (uSurfaceSkyMode > 0.5) {
-          float lumWeight = clamp(0.45 + (aTemp - 2500.0) / 14000.0, 0.35, 1.55);
-          if (isSN || isNS || isCoreBH) lumWeight = 1.65;
-          surfaceFlux = clamp(pow(10.0 / max(0.35, dist), 0.72) * lumWeight, 0.18, 2.75);
-          finalPt = clamp(1.05 + (surfaceFlux - 0.18) * 0.52 * uPixelRatio, 1.0, 2.55 * uPixelRatio);
+          float lumWeight = clamp(0.38 + lumScale * 0.72, 0.26, 2.05);
+          surfaceFlux = clamp(pow(10.0 / max(0.35, dist), 0.72) * lumWeight, 0.24, 2.85);
+          float skyRaw = clamp(1.0 + (surfaceFlux - 0.24) * 0.48 * uPixelRatio, 0.65 * uPixelRatio, 2.6 * uPixelRatio);
+          finalPt = clamp(skyRaw, 1.55 * uPixelRatio, 2.6 * uPixelRatio);
+          subPxCov = clamp((skyRaw * skyRaw) / max(0.01, finalPt * finalPt), 0.24, 1.0);
           vSpikeStrength = 0.0;
         } else {
-          vSpikeStrength = smoothstep(3.0, 9.0, finalPt) * (aTemp > 6000.0 || isSN ? 0.92 : 0.35);
+          vSpikeStrength = smoothstep(3.2, 7.4, finalPt) * (aTemp > 6800.0 || isSN ? 0.78 : 0.14);
         }
 
+        float galParity = isGalMember ? mix(0.86, 0.68, smoothstep(8.0, 95.0, dist)) : 1.0;
+
         gl_PointSize = finalPt;
-        vDepthFade = clamp(1.08 - dist / 14000.0, 0.45, 1.0) * lensMag * surfaceFlux * (1.0 - clamp(aFlags.z, 0.0, 1.0));
+        vDepthFade = clamp(1.08 - dist / 18000.0, 0.48, 1.0) * subPxCov * lensMag * surfaceFlux * galParity * (1.0 - clamp(aFlags.z, 0.0, 1.0));
         gl_Position = projectionMatrix * mvPosition;
       }
     `,
@@ -370,12 +473,16 @@ export function createCosmicParticleMaterial(baseSize: number): THREE.ShaderMate
 
       void main() {
         vec2 uv = gl_PointCoord - vec2(0.5);
+        // Derive physical gasWeight instead of blindly reusing membership flag (avoids IR/Radio CPU star spikes)
+        float physGasW = (vFlags.x >= 4.5 || (vFlags.x > 0.5 && vFlags.x < 1.5))
+          ? 0.62
+          : (vFlags.y > 0.45 ? 0.24 : 0.10);
         gl_FragColor = evaluateStarSpectrum(
           uv,
           vColor,
           vTemp,
           vFlags.x,
-          vFlags.y,
+          physGasW,
           uOpacity,
           vDepthFade,
           uRedshift,
@@ -411,9 +518,9 @@ export function createGpuGalaxyStarsMaterial(texSize: number): THREE.ShaderMater
       uGalTexD: { value: null },
       uTexSize: { value: texSize },
       uPixelRatio: { value: 1.0 },
-      uOpacity: { value: 0.85 },
+      uOpacity: { value: 0.94 },
       uRedshift: { value: 0.0 },
-      uBrightness: { value: 1.35 },
+      uBrightness: { value: 3.45 },
       uWavelengthMask: { value: 1.0 },
       uFalseColorMode: { value: 1.0 },
       uSurfaceSkyMode: { value: 0.0 },
@@ -449,13 +556,44 @@ export function createGpuGalaxyStarsMaterial(texSize: number): THREE.ShaderMater
 
       ${HAS_BAND_GLSL}
       ${BLACKBODY_GLSL}
+      ${STELLAR_LUM_GLSL}
       ${GR_VERTEX_LENS_GLSL}
 
       void main() {
         float galIdx = aGalOrbit.x;
-        if (galIdx < -0.5 || aProps.w > 0.5) {
+        bool isFreeWorld = galIdx < -1.5;
+        if ((!isFreeWorld && galIdx < -0.5) || aProps.w > 0.5) {
           gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
           gl_PointSize = 0.0;
+          return;
+        }
+
+        float baseTemp = aGalOrbit.z;
+        float starSize = aGalOrbit.w;
+        float kindFlag = floor(aProps.y * 10.0 + 0.2);
+
+        if (isFreeWorld) {
+          // Shared free-world branch inside the SAME unified GPU shader for dragged/unbound edited stars
+          vec4 mvFree = viewMatrix * vec4(position, 1.0);
+          float freeLensMag = 1.0;
+          applyGravitationalLensViewPos(mvFree, freeLensMag, 0.0);
+          float freeDist = max(0.08, -mvFree.z);
+          float freeClose = smoothstep(4.5, 0.35, freeDist);
+          float freePtRaw = starSize * uPixelRatio * (mix(20.0, 38.0, freeClose) / freeDist);
+          float freeMinPt = 1.75 * uPixelRatio;
+          float freeMaxPt = mix(3.4, 7.6, freeClose);
+          float freeRaw = clamp(freePtRaw, 0.55 * uPixelRatio, freeMaxPt);
+          float freeFinal = clamp(freePtRaw, freeMinPt, freeMaxPt);
+          float freeCov = clamp((freeRaw * freeRaw) / max(0.01, freeFinal * freeFinal), 0.22, 1.0);
+
+          vColor = baseTemp > 10.0 ? mix(color, blackbodyColor(baseTemp), 0.72) : color;
+          vTemp = baseTemp;
+          vGasWeight = aProps.x;
+          vKindFlag = kindFlag;
+          vSpikeStrength = smoothstep(3.2, 7.4, freeFinal) * (baseTemp > 6800.0 ? 0.74 : 0.12);
+          gl_PointSize = freeFinal;
+          vDepthFade = clamp(1.08 - freeDist / 18000.0, 0.48, 1.0) * freeCov * freeLensMag;
+          gl_Position = projectionMatrix * mvFree;
           return;
         }
 
@@ -463,10 +601,10 @@ export function createGpuGalaxyStarsMaterial(texSize: number): THREE.ShaderMater
         float baseAngle = position.y;
         float yLocal = position.z;
         float omegaScale = aGalOrbit.y;
-        float baseTemp = aGalOrbit.z;
-        float starSize = aGalOrbit.w;
-        float isDisk = aProps.z;
-        float kindFlag = floor(aProps.y * 10.0 + 0.2);
+        float compCode = aProps.z; // 0.0=bulge/elliptical, 0.33=halo, 0.66=globular, 1.0=disk
+        float isDisk = compCode >= 0.83 ? 1.0 : 0.0;
+        bool isHalo = compCode >= 0.17 && compCode < 0.5;
+        bool isGlobular = compCode >= 0.5 && compCode < 0.83;
 
         float col = mod(galIdx, uTexSize);
         float row = floor(galIdx / uTexSize);
@@ -483,7 +621,9 @@ export function createGpuGalaxyStarsMaterial(texSize: number): THREE.ShaderMater
         float gType = gMorph.x;
         float numArms = max(2.0, gMorph.y);
         float pitch = max(0.5, gMorph.z);
-        float mergerProg = gMorph.w;
+        float packedMW = gMorph.w;
+        float ageNorm = clamp(floor(packedMW * 0.5) / 255.0, 0.0, 1.0);
+        float mergerProg = clamp(packedMW - floor(packedMW * 0.5) * 2.0, 0.0, 1.0);
 
         bool isSpiralDisk = gType < 0.65;
         bool isFlocculent = abs(gType - 0.25) < 0.1;
@@ -532,36 +672,37 @@ export function createGpuGalaxyStarsMaterial(texSize: number): THREE.ShaderMater
           float barCrest = 0.0;
           float armBlend = 1.0;
           if (isBarred) {
-            float barStrength = 0.78;
-            float barEndFade = 1.0 - smoothstep(0.18, 0.44, rNorm);
-            float bulgeCoreRound = smoothstep(0.03, 0.15, rNorm);
+            float barStrength = 0.56;
+            float barEndFade = 1.0 - smoothstep(0.16, 0.46, rNorm);
+            float bulgeCoreRound = smoothstep(0.03, 0.18, rNorm);
             float barEnv = barEndFade * bulgeCoreRound;
             float barPhase = 2.0 * thetaRot;
-            barPull = -0.36 * barStrength * sin(barPhase) * barEnv * coherence;
-            barStretch = 1.0 + 0.32 * barStrength * cos(barPhase) * barEnv;
-            barCrest = pow(max(0.0, cos(barPhase)), 2.2) * barEndFade;
-            armBlend = smoothstep(0.18, 0.42, rNorm);
+            barPull = -0.26 * barStrength * sin(barPhase) * barEnv * coherence;
+            barStretch = 1.0 + 0.24 * barStrength * cos(barPhase) * barEnv;
+            barCrest = pow(max(0.0, cos(barPhase)), 2.0) * barEndFade;
+            armBlend = smoothstep(0.14, 0.46, rNorm);
           }
 
-          float armAmp = isFlocculent ? 0.56 : 0.64;
+          float armAmp = isFlocculent ? 0.44 : 0.52;
           float dThetaMain = -(armAmp / numArms) * sin(armPhase) * coherence * armBlend;
-          float mainCrest = pow(max(0.0, 0.5 + 0.5 * cos(armPhase)), 2.6) * armBlend;
+          float mainCrest = pow(max(0.0, 0.5 + 0.5 * cos(armPhase)), 2.2) * armBlend;
 
           float spurFreq = numArms * 2.0 + 1.0;
-          float spurPhase = spurFreq * (thetaRot + pitch * 1.24 * uLog) + sin(rNorm * 5.2) * 0.28;
-          float spurGain = isFlocculent ? 0.34 : 0.22;
-          float spurEnv = smoothstep(0.28, 0.68, rNorm) * (1.0 - mainCrest * 0.68) * armBlend;
+          float spurPhase = spurFreq * (thetaRot + pitch * 1.18 * uLog) + sin(rNorm * 5.2) * 0.28;
+          float spurGain = isFlocculent ? 0.32 : 0.20;
+          float spurEnv = smoothstep(0.26, 0.68, rNorm) * (1.0 - mainCrest * 0.58) * armBlend;
           float dThetaSpur = -(spurGain / spurFreq) * sin(spurPhase) * coherence * spurEnv;
-          float spurCrest = pow(max(0.0, 0.5 + 0.5 * cos(spurPhase)), 3.0) * (spurGain * 1.35) * spurEnv;
+          float spurCrest = pow(max(0.0, 0.5 + 0.5 * cos(spurPhase)), 2.8) * (spurGain * 1.25) * spurEnv;
 
           float radialBunch =
-            1.0 - (0.065 * cos(armPhase) * armBlend + 0.028 * cos(spurPhase) * spurEnv) * coherence;
+            1.0 - (0.048 * cos(armPhase) * armBlend + 0.022 * cos(spurPhase) * spurEnv) * coherence;
 
           thetaEff = thetaOrb + barPull + dThetaMain + dThetaSpur;
           rEff = rLocal * barStretch * radialBunch;
 
-          crestBoost = min(1.0, (mainCrest + spurCrest + barCrest * 0.85) * coherence);
-          interArmDim = 0.44 + 0.56 * min(1.0, crestBoost * 1.25);
+          crestBoost = min(1.0, (mainCrest + spurCrest + barCrest * 0.72) * coherence);
+          // Lingering smooth gradient between arms (subtle glow without black cutouts or flat frisbee)
+          interArmDim = 0.28 + 0.72 * pow(max(0.0, crestBoost), 1.15);
 
           if (tidalHeat > 0.01 || mergerProg > 0.01) {
             yEff *= (1.0 + tidalHeat * 2.2 + mergerProg * 3.4);
@@ -583,30 +724,46 @@ export function createGpuGalaxyStarsMaterial(texSize: number): THREE.ShaderMater
 
         vec4 mvPos = viewMatrix * vec4(worldPos, 1.0);
         float lensMag = 1.0;
-        applyGravitationalLensViewPos(mvPos, lensMag);
+        applyGravitationalLensViewPos(mvPos, lensMag, 0.0);
         float dist = max(0.08, -mvPos.z);
 
         vec3 starCol = baseTemp > 10.0 ? mix(color, blackbodyColor(baseTemp), 0.72) : color;
         float effTemp = baseTemp;
         float sizeShock = 1.0;
         float rNormGal = rLocal / gRadius;
+        float youngEpoch = clamp(1.22 - ageNorm * 1.45, 0.0, 1.0);
 
         if (isDisk > 0.5 && isSpiralDisk) {
-          if (crestBoost > 0.28) {
-            float obFactor = clamp((effTemp - 4200.0) / 8000.0, 0.0, 1.0) * 0.68 + (kindFlag > 0.5 ? 0.52 : 0.14);
-            effTemp = mix(effTemp, min(36000.0, effTemp * 1.24 + 2800.0), crestBoost * obFactor * 0.65);
-            starCol = mix(starCol, blackbodyColor(effTemp), crestBoost * obFactor * 0.62);
-            sizeShock = 1.0 + crestBoost * (0.24 + obFactor * 0.2);
+          // Majority of galaxies stay crisp white / soft pale orange; select younger spirals show blue arms -> white center gradient
+          float diskLuma = dot(starCol, vec3(0.299, 0.587, 0.114));
+          starCol = mix(vec3(diskLuma), starCol, 0.88);
+          float blueArmMix = 1.0 - smoothstep(0.28, 0.46, ageNorm);
+          float oldWarmMix = smoothstep(0.50, 0.88, ageNorm);
+          float innerWhiteMix = 1.0 - smoothstep(0.10, 0.42, rNormGal);
+          vec3 armBase = mix(vec3(0.97, 0.94, 0.89), vec3(0.99, 0.87, 0.72), oldWarmMix);
+          vec3 armPalette = mix(armBase, mix(vec3(0.46, 0.72, 1.0), vec3(0.97, 0.97, 1.0), innerWhiteMix), blueArmMix);
+          vec3 interArmPalette = mix(vec3(0.94, 0.91, 0.86), vec3(0.97, 0.83, 0.68), smoothstep(0.32, 0.86, ageNorm));
+          float crestMix = smoothstep(0.16, 0.76, crestBoost);
+          starCol = mix(starCol, mix(interArmPalette, armPalette, crestMix), 0.30);
+
+          if (crestBoost > 0.22 && youngEpoch > 0.05) {
+            float obFactor = clamp((effTemp - 4200.0) / 8000.0, 0.0, 1.0) * 0.72 + (kindFlag > 0.5 ? 0.58 : 0.14);
+            float boost = crestBoost * obFactor * youngEpoch;
+            effTemp = mix(effTemp, min(42000.0, effTemp * 1.32 + 3400.0), boost * 0.70);
+            starCol = mix(starCol, blackbodyColor(effTemp), boost * 0.54);
+            sizeShock = 1.0 + boost * 0.42;
           } else if (crestBoost < 0.14) {
-            sizeShock = 0.86;
+            sizeShock = 0.82;
           }
-        } else if (isDisk < 0.5) {
-          // Warm continuous K/G-giant nuclear bulge gradient rising smoothly into r=0
-          float nuclearProx = 1.0 - smoothstep(0.0, 0.22, rNormGal);
-          float coreTemp = mix(3400.0, 5200.0, clamp(nuclearProx * 0.7 + (baseTemp - 2500.0) / 14000.0 * 0.3, 0.0, 1.0));
-          starCol = mix(starCol, blackbodyColor(coreTemp), nuclearProx * 0.58);
-          effTemp = mix(effTemp, coreTemp, nuclearProx * 0.45);
-          sizeShock = 1.0 + nuclearProx * 0.24;
+        } else if (isDisk < 0.5 && !isHalo && !isGlobular) {
+          // Moderate smooth white/ivory -> pale warm gold bulge gradient (cool white center on blue-armed spirals)
+          float nuclearProx = 1.0 - smoothstep(0.0, 0.28, rNormGal);
+          float oldWarm = smoothstep(0.38, 0.86, ageNorm);
+          float coreTemp = mix(6400.0, 5000.0, oldWarm);
+          vec3 coreTint = mix(vec3(0.98, 0.97, 0.94), vec3(0.99, 0.89, 0.74), oldWarm);
+          starCol = mix(starCol, mix(blackbodyColor(coreTemp), coreTint, 0.46), nuclearProx * 0.50 * (0.45 + 0.55 * ageNorm));
+          effTemp = mix(effTemp, coreTemp, nuclearProx * 0.32 * (0.45 + 0.55 * ageNorm));
+          sizeShock = 1.0 + nuclearProx * 0.18;
         }
 
         vColor = starCol;
@@ -617,55 +774,76 @@ export function createGpuGalaxyStarsMaterial(texSize: number): THREE.ShaderMater
         bool isYoung = vKindFlag > 0.5 && vKindFlag < 1.5;
         bool isBD = vTemp > 10.0 && vTemp < 2300.0;
         bool isCoolM = vTemp >= 2300.0 && vTemp < 3700.0;
+        float lumScale = opticalLumFactor(effTemp, kindFlag);
 
         float waveBoost = 0.0;
         if (hasBand(uWavelengthMask, 1.0)) {
-          waveBoost = max(waveBoost, isBD ? 0.52 : isCoolM ? 0.78 : 1.0);
+          waveBoost = max(waveBoost, clamp(0.42 + lumScale * 0.48, 0.40, 1.48));
         }
         if (hasBand(uWavelengthMask, 2.0)) {
-          waveBoost = max(waveBoost, isBD ? 1.48 : isCoolM ? 1.24 : isYoung ? 1.38 : 0.76);
+          waveBoost = max(waveBoost, isBD ? 1.55 : isCoolM ? 1.28 : isYoung ? 1.32 : 0.66);
         }
         if (hasBand(uWavelengthMask, 4.0)) {
-          waveBoost = max(waveBoost, (vTemp > 7500.0 || isYoung) ? 1.45 : 0.45);
+          waveBoost = max(waveBoost, (vTemp > 7500.0 || isYoung) ? 1.52 : (isBD || isCoolM) ? 0.22 : 0.5);
         }
         if (hasBand(uWavelengthMask, 8.0)) {
-          waveBoost = max(waveBoost, 0.35);
+          waveBoost = max(waveBoost, 0.32);
         }
         if (hasBand(uWavelengthMask, 16.0)) {
-          waveBoost = max(waveBoost, isYoung ? 1.35 : 0.65 + vGasWeight * 0.55);
+          waveBoost = max(waveBoost, isYoung ? 1.38 : 0.52 + vGasWeight * 0.52);
         }
         if (hasBand(uWavelengthMask, 32.0)) {
-          waveBoost = max(waveBoost, 0.25);
+          waveBoost = max(waveBoost, 0.20);
         }
 
-        waveBoost = max(0.3, waveBoost);
+        waveBoost = max(0.28, waveBoost);
         float closeZoom = smoothstep(4.5, 0.35, dist);
-        float scaleNum = mix(24.0, 42.0, closeZoom);
+        float scaleNum = mix(20.0, 38.0, closeZoom);
         float ptSize = starSize * sizeShock * waveBoost * uPixelRatio * (scaleNum / dist);
-        float maxPt = mix(3.0, 8.8, closeZoom);
-        float finalPt = clamp(ptSize, 1.0, maxPt);
+        float minPt = 1.75 * uPixelRatio;
+        float maxPt = mix(isHalo ? 2.4 : isGlobular ? 2.8 : 3.4, isHalo ? 4.4 : 7.6, closeZoom);
+        float rawPt = clamp(ptSize, 0.52 * uPixelRatio, maxPt);
+        float finalPt = clamp(ptSize, minPt, maxPt);
+        // Energy-conserving sub-pixel AA keeps stars pinpoint-sharp while stopping rotation flickering
+        float subPxCov = clamp((rawPt * rawPt) / max(0.01, finalPt * finalPt), 0.18, 1.0);
 
         float surfaceFlux = 1.0;
         if (uSurfaceSkyMode > 0.5) {
-          float lumWeight = clamp(0.42 + (vTemp - 2500.0) / 14000.0, 0.32, 1.45);
-          surfaceFlux = clamp(pow(16.0 / max(1.0, dist), 0.58) * lumWeight, 0.16, 1.85);
-          finalPt = clamp(1.0 + (surfaceFlux - 0.16) * 0.48 * uPixelRatio, 1.0, 2.2 * uPixelRatio);
+          float lumWeight = clamp(0.38 + lumScale * 0.72, 0.26, 2.05);
+          surfaceFlux = clamp(pow(16.0 / max(1.0, dist), 0.58) * lumWeight, 0.22, 2.25);
+          float skyRaw = clamp(1.0 + (surfaceFlux - 0.22) * 0.48 * uPixelRatio, 0.65 * uPixelRatio, 2.4 * uPixelRatio);
+          finalPt = clamp(skyRaw, 1.55 * uPixelRatio, 2.4 * uPixelRatio);
+          subPxCov = clamp((skyRaw * skyRaw) / max(0.01, finalPt * finalPt), 0.22, 1.0);
           vSpikeStrength = 0.0;
         } else {
-          vSpikeStrength = smoothstep(3.2, 8.8, finalPt) * (vTemp > 6500.0 ? 0.78 : 0.16);
+          vSpikeStrength = smoothstep(3.2, 7.4, finalPt) * (vTemp > 6800.0 ? 0.78 : 0.12);
         }
         gl_PointSize = finalPt;
 
-        // HDR-safe additive overdraw normalization (prevents white blowout on dense cores & starbursts)
-        float distCompress = smoothstep(10.0, 95.0, dist);
-        float coreOverdrawNorm = (isDisk < 0.5)
-          ? mix(0.95, 0.42 + 0.42 * smoothstep(0.0, 0.28, rNormGal), distCompress)
-          : mix(1.0, 0.74, smoothstep(22.0, 140.0, dist));
+        // Wide rich halo, soft spherical globular clusters, moderate ellipsoidal bulge
+        float distCompress = smoothstep(14.0, 140.0, dist);
+        float compNorm = 1.0;
+        if (isHalo) {
+          compNorm = 0.82 * exp(-rNormGal * 0.28);
+        } else if (isGlobular) {
+          compNorm = 0.96;
+        } else if (isDisk < 0.5) {
+          compNorm = mix(1.02, 0.74 + 0.22 * smoothstep(0.0, 0.30, rNormGal), distCompress);
+        } else {
+          compNorm = mix(1.06, 0.80, smoothstep(35.0, 260.0, dist));
+        }
 
-        vDepthFade = clamp(1.04 - dist / 13000.0, 0.36, 1.0)
-          * smoothstep(2600.0, 120.0, dist * 0.35 + 110.0)
-          * coreOverdrawNorm
+        // Suppress abundant cool M-dwarfs at long range so distant galaxies show crisp white/blue-arm structure instead of solid orange
+        float farCoolSuppress = (hasBand(uWavelengthMask, 1.0) && vTemp < 3900.0)
+          ? mix(1.0, 0.26 + 0.34 * ageNorm, distCompress)
+          : 1.0;
+
+        // No far-field smoothstep cutoff: real individual GPU stars stay visible to maximum horizon
+        vDepthFade = clamp(1.08 - dist / 24000.0, 0.52, 1.0)
+          * compNorm
           * interArmDim
+          * farCoolSuppress
+          * subPxCov
           * lensMag
           * surfaceFlux;
         gl_Position = projectionMatrix * mvPos;
@@ -732,7 +910,7 @@ export function createSpiralDustMaterial(texSize: number): THREE.ShaderMaterial 
       uPixelRatio: { value: 1.0 },
       uWavelengthMask: { value: 1.0 },
       uFalseColorMode: { value: 1.0 },
-      uOpacity: { value: 0.34 },
+      uOpacity: { value: 0.20 },
       uGravLensEnabled: { value: 1.0 },
       uGravLensCount: { value: 0 },
       uGravLenses: { value: createSharedGravLensUniformArray() },
@@ -776,7 +954,8 @@ export function createSpiralDustMaterial(texSize: number): THREE.ShaderMaterial 
 
         float tidalHeat = gTidal.w;
         float gType = gMorph.x;
-        float mergerProg = gMorph.w;
+        float packedMW = gMorph.w;
+        float mergerProg = clamp(packedMW - floor(packedMW * 0.5) * 2.0, 0.0, 1.0);
         // Hide dust lanes on Ellipticals (1.0), Irregulars (1.5), and Dwarfs (2.0/2.5)
         if (gType > 0.85) {
           gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
@@ -803,7 +982,7 @@ export function createSpiralDustMaterial(texSize: number): THREE.ShaderMaterial 
 
         vec4 mvPos = viewMatrix * vec4(gPosR.xyz + localOffset, 1.0);
         float lensMag = 1.0;
-        applyGravitationalLensViewPos(mvPos, lensMag);
+        applyGravitationalLensViewPos(mvPos, lensMag, 0.0);
         float dist = max(1.6, -mvPos.z);
 
         // Project spin axis to screen space so edge-on dust clouds foreshorten cleanly into equatorial lanes
@@ -844,17 +1023,17 @@ export function createSpiralDustMaterial(texSize: number): THREE.ShaderMaterial 
         float r2 = dot(aligned, aligned) * 4.0;
         if (r2 > 1.0) discard;
 
-        float filament = pow(1.0 - r2, 2.2) * (0.72 + 0.28 * sin(vSeed * 19.0 + aligned.x * 7.5 - aligned.y * 5.2));
+        float filament = pow(1.0 - r2, 2.8) * (0.68 + 0.32 * sin(vSeed * 19.0 + aligned.x * 7.5 - aligned.y * 5.2));
         bool hasOpt = hasBand(uWavelengthMask, 1.0);
         bool hasIR = hasBand(uWavelengthMask, 2.0);
         bool hasRadio = hasBand(uWavelengthMask, 16.0);
         bool useFalse = uFalseColorMode > 0.5;
 
         if (hasOpt) {
-          // Real optical light-blocking dark silicate dust lane (NormalBlending)
-          float alpha = filament * uOpacity * vAlphaFade * vDustStrength * 0.88;
+          // Soft silicate dust lane without harsh concentric wire rings on sparse outer disks
+          float alpha = filament * uOpacity * vAlphaFade * vDustStrength * 0.72;
           if (alpha < 0.008) discard;
-          gl_FragColor = vec4(vColor, min(0.46, alpha));
+          gl_FragColor = vec4(vColor, min(0.28, alpha));
           return;
         }
 
@@ -883,9 +1062,76 @@ export function createSpiralDustMaterial(texSize: number): THREE.ShaderMaterial 
 }
 
 /**
- * Procedural Deep-Space FBM Galactic Nebula Backdrop Dome
+ * One-shot equirectangular bake shader for the procedural galactic nebula dome.
+ * Encodes (n1, n2, filament, galacticPlane) into linear RGBA channels [0..1]
+ * so the runtime backdrop samples a single 2D texel instead of 8x 3D noise/pixel.
  */
-export function createNebulaBackdropMaterial(): THREE.ShaderMaterial {
+export function createNebulaBakeMaterial(): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    vertexShader: `
+      varying vec2 vUv;
+      void main() {
+        vUv = uv;
+        gl_Position = vec4(position.xy, 0.0, 1.0);
+      }
+    `,
+    fragmentShader: `
+      varying vec2 vUv;
+
+      float hash3(vec3 p) {
+        p = fract(p * 0.3183099 + 0.1);
+        p *= 17.0;
+        return fract(p.x * p.y * p.z * (p.x + p.y + p.z));
+      }
+
+      float noise3(vec3 x) {
+        vec3 i = floor(x);
+        vec3 f = fract(x);
+        f = f * f * (3.0 - 2.0 * f);
+        return mix(
+          mix(mix(hash3(i + vec3(0,0,0)), hash3(i + vec3(1,0,0)), f.x),
+              mix(hash3(i + vec3(0,1,0)), hash3(i + vec3(1,1,0)), f.x), f.y),
+          mix(mix(hash3(i + vec3(0,0,1)), hash3(i + vec3(1,0,1)), f.x),
+              mix(hash3(i + vec3(0,1,1)), hash3(i + vec3(1,1,1)), f.x), f.y), f.z
+        );
+      }
+
+      float fbm(vec3 p) {
+        float v = 0.0;
+        float a = 0.5;
+        for (int i = 0; i < 4; i++) {
+          v += a * noise3(p);
+          p = p * 2.06 + vec3(1.7, 9.2, 3.4);
+          a *= 0.5;
+        }
+        return v;
+      }
+
+      void main() {
+        float phi = (vUv.x - 0.5) * 6.28318530718;
+        float theta = (vUv.y - 0.5) * 3.14159265359;
+        float cosT = cos(theta);
+        vec3 d = vec3(cosT * cos(phi), sin(theta), cosT * sin(phi));
+
+        float galacticPlane = exp(-abs(d.y * 0.85 + d.x * 0.32) * 3.4);
+        float n1 = fbm(d * 3.2);
+        float n2 = fbm(d * 7.4 + vec3(n1 * 1.4));
+        float filament = smoothstep(0.38, 0.82, n1 * 0.65 + n2 * 0.45);
+        gl_FragColor = vec4(clamp(n1, 0.0, 1.0), clamp(n2, 0.0, 1.0), clamp(filament, 0.0, 1.0), clamp(galacticPlane, 0.0, 1.0));
+      }
+    `,
+    depthTest: false,
+    depthWrite: false,
+  });
+}
+
+/**
+ * Procedural Deep-Space FBM Galactic Nebula Backdrop Dome
+ * Uses a baked 2048x1024 equirectangular texture when supplied for single-fetch rendering.
+ */
+export function createNebulaBackdropMaterial(
+  bakedMap?: THREE.Texture | null
+): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
     uniforms: {
       uWavelengthMask: { value: 1.0 },
@@ -896,6 +1142,8 @@ export function createNebulaBackdropMaterial(): THREE.ShaderMaterial {
       uGravLensCount: { value: 0 },
       uGravLenses: { value: createSharedGravLensUniformArray() },
       uGravLensParams: { value: createSharedGravLensUniformArray() },
+      uBakedNebula: { value: bakedMap ?? null },
+      uHasBakedNebula: { value: bakedMap ? 1.0 : 0.0 },
     },
     vertexShader: `
       varying vec3 vDir;
@@ -918,6 +1166,8 @@ export function createNebulaBackdropMaterial(): THREE.ShaderMaterial {
       uniform int uGravLensCount;
       uniform vec4 uGravLenses[${MAX_VERTEX_LENSES}];
       uniform vec4 uGravLensParams[${MAX_VERTEX_LENSES}];
+      uniform sampler2D uBakedNebula;
+      uniform float uHasBakedNebula;
 
       ${HAS_BAND_GLSL}
 
@@ -984,10 +1234,22 @@ export function createNebulaBackdropMaterial(): THREE.ShaderMaterial {
           }
         }
 
-        float galacticPlane = exp(-abs(d.y * 0.85 + d.x * 0.32) * 3.4);
-        float n1 = fbm(d * 3.2);
-        float n2 = fbm(d * 7.4 + vec3(n1 * 1.4));
-        float filament = smoothstep(0.38, 0.82, n1 * 0.65 + n2 * 0.45);
+        float galacticPlane;
+        float n2;
+        float filament;
+        if (uHasBakedNebula > 0.5) {
+          float u = atan(d.z, d.x) * 0.15915494309 + 0.5;
+          float v = asin(clamp(d.y, -1.0, 1.0)) * 0.31830988618 + 0.5;
+          vec4 baked = texture2D(uBakedNebula, vec2(u, v));
+          n2 = baked.g;
+          filament = baked.b;
+          galacticPlane = baked.a;
+        } else {
+          galacticPlane = exp(-abs(d.y * 0.85 + d.x * 0.32) * 3.4);
+          float n1 = fbm(d * 3.2);
+          n2 = fbm(d * 7.4 + vec3(n1 * 1.4));
+          filament = smoothstep(0.38, 0.82, n1 * 0.65 + n2 * 0.45);
+        }
         float nebula = galacticPlane * filament;
 
         vec3 colOpt = mix(vec3(0.05, 0.09, 0.22), vec3(0.18, 0.24, 0.48), n2) + vec3(0.24, 0.13, 0.22) * smoothstep(0.58, 0.88, n2);
@@ -1008,6 +1270,7 @@ export function createNebulaBackdropMaterial(): THREE.ShaderMaterial {
     `,
     side: THREE.BackSide,
     transparent: true,
+    depthTest: false,
     depthWrite: false,
   });
 }
@@ -1095,59 +1358,27 @@ export function createGravitationalLensingPassShader() {
           float bCrit = lens.w;
           float lensDist = lDepth.x;
           float lensRs = lDepth.y;
-          if (rE <= 0.0001) continue;
+          // Exclude lenses right against/behind camera
+          if (rE <= 0.0001 || lensDist <= lensRs * 1.8) continue;
 
           vec2 delta = (uv - lens.xy) * aspectScale;
           float b = length(delta);
-          float maxRange = rE * 6.0;
 
-          if (b < maxRange) {
-            // Strict GR causality: NEVER distort or darken the lens itself or anything strictly in front of it
-            float guard = max(lensRs * 1.15, lensDist * 0.008);
-            bool isBehindLens = uHasDepth < 0.5 || fragDist > (lensDist + guard);
+          // Strict GR causality: screen-space pixel warping is disabled for non-depth-writing stars/disks;
+          // background warping runs physically in 3D view space with exact D_LS/D_S.
+          // Here we render ONLY the exact Schwarzschild capture shadow (b < b_c) gated against opaque foreground depth.
+          float guard = max(lensRs * 1.35, lensDist * 0.015);
+          bool hasOpaqueForeground = uHasDepth > 0.5 && fragDist < uCameraFar * 0.99 && fragDist <= (lensDist + guard);
+          if (hasOpaqueForeground) continue;
 
-            if (!isBehindLens) {
-              continue;
-            }
-
-            if (lensDist < nearestActiveLensDist) {
-              nearestActiveLensDist = lensDist;
-              nearestActiveGuard = guard;
-            }
-
-            // Exact Schwarzschild critical impact parameter capture shadow (b_c = 3*sqrt(3)/2 * r_s)
-            if (bCrit > 0.0008) {
-              float capture = smoothstep(bCrit * 0.94, bCrit * 1.04, b);
-              shadowMask = min(shadowMask, capture);
-            }
-
-            // Achromatic Einstein + 2nd-order Post-Newtonian deflection: alpha(b) = r_E^2/b + 0.45*b_c^2*r_E/b^2
-            float safeB = max(b, max(bCrit * 0.88, rE * 0.22));
-            float falloff = smoothstep(maxRange, rE * 1.4, b);
-            float defl = ((rE * rE) / safeB + (0.45 * bCrit * bCrit * rE) / (safeB * safeB)) * falloff;
-            vec2 dir = delta / max(b, 1e-6);
-            totalDeflect += dir * min(defl, rE * 1.55);
+          if (bCrit > 0.0008 && b < bCrit * 1.12) {
+            float capture = smoothstep(bCrit * 0.92, bCrit * 1.04, b);
+            shadowMask = min(shadowMask, capture);
           }
         }
 
-        if (dot(totalDeflect, totalDeflect) <= 1e-10 && shadowMask >= 0.999) {
-          gl_FragColor = texture2D(tDiffuse, uv);
-          return;
-        }
-
-        vec2 sampleUv = clamp(uv - totalDeflect / aspectScale, vec2(0.001), vec2(0.999));
-
-        // Second-side causality check: never pull foreground pixels or the lens disk itself into the Einstein ring
-        if (uHasDepth > 0.5 && nearestActiveLensDist < 1e8) {
-          float sRaw = texture2D(tDepth, sampleUv).r;
-          float sampleDist = sRaw >= 0.99999 ? uCameraFar : linearizeDepth(sRaw);
-          if (sampleDist <= nearestActiveLensDist + nearestActiveGuard) {
-            sampleUv = uv;
-          }
-        }
-
-        vec4 lensedTex = texture2D(tDiffuse, sampleUv);
-        gl_FragColor = vec4(lensedTex.rgb * shadowMask, lensedTex.a);
+        vec4 baseTex = texture2D(tDiffuse, uv);
+        gl_FragColor = vec4(baseTex.rgb * shadowMask, baseTex.a);
       }
     `,
   };
@@ -1234,27 +1465,27 @@ export function createGalaxyImpostorAtlas(): GalaxyImpostorAtlas {
 
     const coreGrad = ctx.createRadialGradient(cx, cy, 0, cx, cy, half * 0.88);
     if (kind === 'e' || kind === 's0') {
-      coreGrad.addColorStop(0.0, 'rgba(255, 240, 200, 0.92)');
-      coreGrad.addColorStop(0.18, 'rgba(255, 214, 148, 0.56)');
-      coreGrad.addColorStop(0.52, 'rgba(230, 178, 108, 0.14)');
+      coreGrad.addColorStop(0.0, 'rgba(255, 244, 224, 0.88)');
+      coreGrad.addColorStop(0.18, 'rgba(245, 218, 178, 0.52)');
+      coreGrad.addColorStop(0.52, 'rgba(218, 184, 148, 0.14)');
       coreGrad.addColorStop(1.0, 'rgba(0, 0, 0, 0.0)');
     } else if (kind === 'sa' || kind === 'sb') {
-      coreGrad.addColorStop(0.0, 'rgba(255, 238, 198, 0.92)');
-      coreGrad.addColorStop(0.16, 'rgba(255, 212, 155, 0.44)');
-      coreGrad.addColorStop(0.45, 'rgba(130, 182, 255, 0.1)');
+      coreGrad.addColorStop(0.0, 'rgba(246, 246, 255, 0.88)');
+      coreGrad.addColorStop(0.15, 'rgba(212, 224, 255, 0.42)');
+      coreGrad.addColorStop(0.46, 'rgba(138, 178, 255, 0.14)');
       coreGrad.addColorStop(1.0, 'rgba(0, 0, 0, 0.0)');
     } else if (kind === 'sc') {
-      coreGrad.addColorStop(0.0, 'rgba(255, 236, 196, 0.78)');
-      coreGrad.addColorStop(0.12, 'rgba(185, 215, 255, 0.36)');
-      coreGrad.addColorStop(0.44, 'rgba(115, 172, 255, 0.11)');
+      coreGrad.addColorStop(0.0, 'rgba(232, 240, 255, 0.78)');
+      coreGrad.addColorStop(0.14, 'rgba(176, 206, 255, 0.36)');
+      coreGrad.addColorStop(0.46, 'rgba(122, 162, 255, 0.14)');
       coreGrad.addColorStop(1.0, 'rgba(0, 0, 0, 0.0)');
     } else if (kind === 'dsph') {
-      coreGrad.addColorStop(0.0, 'rgba(255, 218, 165, 0.85)');
-      coreGrad.addColorStop(0.3, 'rgba(245, 175, 110, 0.28)');
+      coreGrad.addColorStop(0.0, 'rgba(255, 232, 204, 0.82)');
+      coreGrad.addColorStop(0.3, 'rgba(235, 192, 152, 0.28)');
       coreGrad.addColorStop(1.0, 'rgba(0, 0, 0, 0.0)');
     } else {
-      coreGrad.addColorStop(0.0, 'rgba(215, 235, 255, 0.56)');
-      coreGrad.addColorStop(0.35, 'rgba(145, 188, 255, 0.18)');
+      coreGrad.addColorStop(0.0, 'rgba(215, 225, 255, 0.62)');
+      coreGrad.addColorStop(0.35, 'rgba(148, 172, 255, 0.22)');
       coreGrad.addColorStop(1.0, 'rgba(0, 0, 0, 0.0)');
     }
     ctx.fillStyle = coreGrad;
@@ -1430,7 +1661,7 @@ export function createMobileImpostorMaterial(atlas: GalaxyImpostorAtlas): THREE.
 
         vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
         float lensMag = 1.0;
-        applyGravitationalLensViewPos(mvPos, lensMag);
+        applyGravitationalLensViewPos(mvPos, lensMag, 0.0);
         float dist = max(4.0, -mvPos.z);
 
         float pt = aGalParams.x * uPixelRatio * (680.0 / dist);
@@ -1494,28 +1725,32 @@ export function createMobileImpostorMaterial(atlas: GalaxyImpostorAtlas): THREE.
         float texLum = dot(tex.rgb, vec3(0.299, 0.587, 0.114));
         vec3 accum = vec3(0.0);
         if (hasBand(uWavelengthMask, 1.0)) {
-          accum += tex.rgb * mix(vec3(1.0), vTint, 0.26);
+          // Strong epoch hue expression so distant galaxies never collapse into single orange
+          vec3 tintBoost = mix(vec3(dot(vTint, vec3(0.299, 0.587, 0.114))), vTint, 1.25);
+          accum += tex.rgb * mix(vec3(1.0), max(vec3(0.15), tintBoost), 0.72);
         }
         if (hasBand(uWavelengthMask, 2.0)) {
-          accum += useFalse ? tex.rgb * vec3(1.18, 0.62, 0.22) : vec3(texLum * 0.92);
+          float irVal = clamp(texLum * 1.15, 0.0, 1.0);
+          accum += useFalse ? mix(vec3(0.45, 0.06, 0.02), vec3(1.0, 0.72, 0.18), irVal) * (0.45 + texLum * 0.9) : vec3(texLum * 0.92);
         }
         if (hasBand(uWavelengthMask, 4.0)) {
+          float uvBias = isSpiralLike ? 1.28 : 0.32;
           accum += useFalse
-            ? tex.rgb * (isSpiralLike ? vec3(0.68, 0.72, 1.25) : vec3(0.45, 0.38, 0.95))
-            : vec3(texLum * (isSpiralLike ? 1.05 : 0.72));
+            ? mix(vec3(0.14, 0.06, 0.52), vec3(0.48, 0.90, 1.0), clamp(texLum * uvBias, 0.0, 1.0)) * (0.35 + texLum * uvBias)
+            : vec3(texLum * uvBias);
         }
         if (hasBand(uWavelengthMask, 8.0)) {
-          float corePeak = pow(tex.a, 2.4);
-          accum += (useFalse ? vec3(0.38, 0.74, 1.0) : vec3(0.88)) * (0.2 + corePeak * 1.4);
+          float corePeak = pow(tex.a, 2.6);
+          accum += (useFalse ? vec3(0.12, 0.68, 1.0) : vec3(0.88)) * (0.06 + corePeak * 1.65);
         }
         if (hasBand(uWavelengthMask, 16.0)) {
           accum += useFalse
-            ? tex.rgb * (isSpiralLike ? vec3(0.24, 0.94, 0.78) : vec3(0.45, 0.8, 0.75))
-            : vec3(texLum * (isSpiralLike ? 0.95 : 0.75));
+            ? mix(vec3(0.03, 0.42, 0.38), vec3(0.95, 0.22, 0.68), clamp(texLum * (isSpiralLike ? 1.2 : 0.45), 0.0, 1.0)) * (0.32 + texLum * 0.95)
+            : vec3(texLum * (isSpiralLike ? 0.95 : 0.72));
         }
         if (hasBand(uWavelengthMask, 32.0)) {
-          float corePeak = pow(tex.a, 3.0);
-          accum += (useFalse ? vec3(0.92, 0.38, 1.0) : vec3(0.94)) * (0.1 + corePeak * 1.6);
+          float corePeak = pow(tex.a, 3.2);
+          accum += (useFalse ? vec3(0.92, 0.20, 0.96) : vec3(0.94)) * (0.03 + corePeak * 1.85);
         }
 
         vec3 finalCol = accum / pow(max(1.0, countBands(uWavelengthMask)), 0.45);
@@ -1951,14 +2186,15 @@ export function createPlanetRingMaterial(): THREE.ShaderMaterial {
 
         // Forward Mie scattering brightens backlit translucent rings when viewed toward the sun
         float forwardScatter = pow(max(0.0, dot(-V, L)), 3.2) * uScatterGain * (1.15 - alpha * 0.45);
-        vec3 lit = tint * uSunColor * (0.04 + (faceLit * 1.12 + forwardScatter * 0.85) * shadow1);
+        // Keep ring particle colors faithful to inherent composition (neutral white illumination)
+        vec3 lit = tint * (0.04 + (faceLit * 1.12 + forwardScatter * 0.85) * shadow1);
 
         if (uSunWeight2 > 0.005) {
           vec3 L2 = normalize(uSunDir2);
           float f2 = 0.35 + 0.65 * abs(dot(N, L2));
           float sh2 = planetShadow(vWorldPos, L2);
           float fs2 = pow(max(0.0, dot(-V, L2)), 3.2) * uScatterGain * 0.7;
-          lit += tint * uSunColor2 * (f2 * 0.95 + fs2 * 0.6) * sh2 * uSunWeight2;
+          lit += tint * (f2 * 0.95 + fs2 * 0.6) * sh2 * uSunWeight2;
         }
 
         gl_FragColor = vec4(lit, alpha);
@@ -2113,13 +2349,13 @@ export function createStarSurfaceMaterial(colorHex: string): THREE.ShaderMateria
         // Solid photospheres (especially brown dwarfs) are NEVER translucent
         float alphaMul = (hasOpt || hasIR || isBD) ? 1.0 : clamp(accumW / pow(bandCount, 0.4), 0.35, 1.0);
 
-        // Keep white-wash subtle so K/M/red giants stay vivid red-orange & O/B stay vivid blue-white
-        float coreMix = isBD ? (0.02 + flare * 0.10) : uIsWhiteDwarf > 0.5 ? (0.18 + flare * 0.22) : (0.06 + flare * 0.18);
-        vec3 hotCore = mix(tint, vec3(1.0, 0.99, 0.97), coreMix);
-        float bdInten = isBD && !hasIR ? 0.94 : 1.0;
-        float inten = uIntensity * bdInten * clamp(0.48 + accumW / bandCount * 0.78, 0.42, 1.28);
+        // Preserve vivid photosphere hue from deep crimson brown dwarfs to violet-blue O-stars
+        float coreMix = isBD ? (0.01 + flare * 0.04) : uIsWhiteDwarf > 0.5 ? (0.08 + flare * 0.12) : (0.02 + flare * 0.07);
+        vec3 hotCore = mix(tint, vec3(1.0, 0.99, 0.98), coreMix);
+        float bdInten = isBD && !hasIR ? 0.92 : 1.0;
+        float inten = uIntensity * bdInten * clamp(0.46 + accumW / bandCount * 0.68, 0.42, 1.15);
         float limbProfile = isBD ? pow(ndotv, 0.62) : limb;
-        vec3 finalCol = hotCore * ((isBD ? 0.48 : 0.68) + limbProfile * 0.66 + flare * (isBD ? 0.35 : 0.72)) * inten;
+        vec3 finalCol = hotCore * ((isBD ? 0.46 : 0.58) + limbProfile * 0.56 + flare * (isBD ? 0.28 : 0.48)) * inten;
         gl_FragColor = vec4(finalCol, clamp(uOpacity * alphaMul, 0.0, 1.0));
       }
     `,
@@ -2452,6 +2688,8 @@ export function createPlanetTerrainMaterial(): THREE.ShaderMaterial {
       uCloudDensity: { value: 0.42 },
       uCloudRotY: { value: 0.0 },
       uCloudShadowEnabled: { value: 1.0 },
+      uSeasonShiftNorth: { value: 0.0 },
+      uSeasonalTempDelta: { value: 0.0 },
     },
     vertexShader: `
       uniform float uSeed;
@@ -2521,6 +2759,8 @@ export function createPlanetTerrainMaterial(): THREE.ShaderMaterial {
       uniform float uCloudDensity;
       uniform float uCloudRotY;
       uniform float uCloudShadowEnabled;
+      uniform float uSeasonShiftNorth;
+      uniform float uSeasonalTempDelta;
 
       varying vec3 vUnitPos;
       varying vec3 vWorldUnitPos;
@@ -2616,6 +2856,15 @@ export function createPlanetTerrainMaterial(): THREE.ShaderMaterial {
             float latBio = 1.0 - smoothstep(0.68, 0.92, absLat);
             float altBio = smoothstep(-0.004, 0.018, altAboveSea) * (1.0 - smoothstep(0.18, 0.38, altAboveSea));
             float canopyNoise = smoothstep(0.20, 0.74, micro * 0.65 + micro2 * 0.35);
+
+            // Automatic seasonal vegetation tone shift (lush summer vs autumn/dormant winter)
+            float seasonStrength = clamp(uSeasonalTempDelta / 22.0, 0.0, 1.0);
+            float localSeason = unitP.y * uSeasonShiftNorth; // +summer, -winter
+            float winterDormant = smoothstep(-0.08, -0.58, localSeason) * seasonStrength * smoothstep(0.16, 0.56, absLat);
+            vec3 dormantCol = mix(vec3(0.42, 0.34, 0.16), vec3(0.32, 0.27, 0.20), smoothstep(0.45, 0.78, absLat));
+            biomeVeg = mix(biomeVeg, dormantCol, winterDormant * 0.72);
+            biomeVeg *= mix(1.0, 1.12, smoothstep(0.15, 0.65, localSeason) * seasonStrength * 0.55);
+
             float bioMask = clamp(
               uVegetationCoverage * 1.45 * (0.28 + 0.72 * localMoisture) * latBio * altBio * (0.45 + 0.55 * canopyNoise),
               0.0,
@@ -2653,10 +2902,12 @@ export function createPlanetTerrainMaterial(): THREE.ShaderMaterial {
           shininess = mix(10.0, 64.0, waterMask);
           specStrength = mix(0.06, 0.68, waterMask);
 
-          // Dynamic Glacier & Polar Ice Cap Expansion
-          float iceThreshold = 1.18 - clamp(uIceCoverage, 0.0, 1.0) * 1.38;
+          // Dynamic Glacier & Polar Ice Cap Expansion (modulated by automatic axial-tilt seasons)
+          float seasonIceShift = clamp(uSeasonalTempDelta / 36.0, 0.0, 0.30) * (-sign(unitP.y) * uSeasonShiftNorth) * smoothstep(0.05, 0.38, absLat);
+          float effectiveIceCov = clamp(uIceCoverage + seasonIceShift, 0.0, 1.0);
+          float iceThreshold = 1.18 - effectiveIceCov * 1.38;
           float iceScore = absLat * 0.72 + clamp(vElev, -0.2, 0.6) * 0.48 + micro * 0.18;
-          float iceMask = (uIceCoverage > 0.01) ? smoothstep(iceThreshold, iceThreshold + 0.16, iceScore) : 0.0;
+          float iceMask = (effectiveIceCov > 0.01) ? smoothstep(iceThreshold, iceThreshold + 0.16, iceScore) : 0.0;
           vec3 iceCol = mix(vec3(0.82, 0.91, 0.99), vec3(0.97, 0.99, 1.0), micro2);
           terrainCol = mix(terrainCol, iceCol, iceMask);
           shininess = mix(shininess, 32.0, iceMask * 0.5);
@@ -2706,24 +2957,25 @@ export function createPlanetTerrainMaterial(): THREE.ShaderMaterial {
         vec3 H = normalize(L + V);
         float spec = pow(max(0.0, dot(N, H)), shininess) * specStrength * smoothstep(-0.02, 0.25, ndotl) * cloudShadow;
 
-        vec3 ambient = albedo * (0.048 + 0.040 * clamp(uTotalPressure * 0.4, 0.0, 1.0));
-        vec3 lit = ambient + albedo * uSunColor * diffuse * 1.18 * cloudShadow + uSunColor * spec;
-        lit += albedo * uHorizonColor * twilight * 0.34;
+        // Keep planetary surface albedo true under neutral white starlight; star tint lives in atmosphere scattering & sky
+        vec3 ambient = albedo * (0.056 + 0.042 * clamp(uTotalPressure * 0.4, 0.0, 1.0));
+        vec3 lit = ambient + albedo * diffuse * 1.18 * cloudShadow + vec3(spec);
+        lit += albedo * uHorizonColor * twilight * 0.22;
 
-        // Secondary binary companion sun contribution
+        // Secondary binary companion sun contribution (neutral intensity on surface albedo)
         if (uSunWeight2 > 0.005) {
           float ndotl2 = dot(N, L2);
           float diff2 = smoothstep(-0.08, 0.92, ndotl2);
           vec3 H2 = normalize(L2 + V);
           float spec2 = pow(max(0.0, dot(N, H2)), shininess) * specStrength * smoothstep(-0.02, 0.25, ndotl2);
           float twi2 = exp(-pow((ndotl2 + 0.02) * 5.2, 2.0)) * smoothstep(0.0, 0.25, uTotalPressure);
-          lit += (albedo * uSunColor2 * diff2 * 1.05 + uSunColor2 * spec2 + albedo * uHorizonColor * twi2 * 0.24) * uSunWeight2;
+          lit += (albedo * diff2 * 1.05 + vec3(spec2) + albedo * uHorizonColor * twi2 * 0.16) * uSunWeight2;
         }
 
         float ndotv = max(0.0, dot(N, V));
-        float atmoScale = smoothstep(0.0, 0.3, uTotalPressure) * clamp(0.45 + 0.35 * log(1.0 + uTotalPressure), 0.35, 1.1);
-        float fresnel = pow(1.0 - ndotv, 2.75) * atmoScale * smoothstep(-0.22, 0.45, max(ndotl, uSunWeight2 > 0.05 ? dot(N, L2) : -1.0));
-        vec3 finalCol = mix(lit, uScatterColor * 1.15, clamp(fresnel * 0.65, 0.0, 0.65)) + emissive;
+        float atmoScale = smoothstep(0.0, 0.3, uTotalPressure) * clamp(0.42 + 0.30 * log(1.0 + uTotalPressure), 0.32, 0.95);
+        float fresnel = pow(1.0 - ndotv, 3.0) * atmoScale * smoothstep(-0.22, 0.45, max(ndotl, uSunWeight2 > 0.05 ? dot(N, L2) : -1.0));
+        vec3 finalCol = mix(lit, uScatterColor * 1.12, clamp(fresnel * 0.44, 0.0, 0.44)) + emissive;
 
         gl_FragColor = vec4(finalCol, 1.0);
       }
@@ -2802,12 +3054,13 @@ export function createPlanetCloudMaterial(): THREE.ShaderMaterial {
         float twilight = exp(-pow((ndotl + 0.04) * 5.0, 2.0));
 
         float combinedDay = dayLit;
-        vec3 col = uCloudColor * uSunColor * (0.04 + 0.98 * dayLit) + uHorizonColor * twilight * 0.42;
+        // Neutral white illumination preserves true cloud deck color under colored stars
+        vec3 col = uCloudColor * (0.045 + 0.98 * dayLit) + uHorizonColor * twilight * 0.28;
         if (uSunWeight2 > 0.005) {
           float ndotl2 = dot(N, normalize(uSunDir2));
           float day2 = smoothstep(-0.18, 0.45, ndotl2);
           float twi2 = exp(-pow((ndotl2 + 0.04) * 5.0, 2.0));
-          col += (uCloudColor * uSunColor2 * day2 * 0.85 + uHorizonColor * twi2 * 0.28) * uSunWeight2;
+          col += (uCloudColor * day2 * 0.85 + uHorizonColor * twi2 * 0.18) * uSunWeight2;
           combinedDay = max(combinedDay, day2 * uSunWeight2);
         }
 

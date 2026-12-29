@@ -209,8 +209,8 @@ export const SaveLoadModal: React.FC<SaveLoadModalProps> = ({
             <div className="p-3 rounded-lg bg-slate-900/70 border border-slate-800">
               <div className="font-semibold text-slate-100 mb-1">GPU 하이브리드 & 모바일 최적화</div>
               <p className="text-slate-400">
-                데스크톱에서는 은하당 10만+ 항성과 3,000+ 은하를 GPU 데이터 텍스처로 시뮬레이션하고,{' '}
-                <span className="text-teal-300">모바일 모드</span>에서는 GPU 없이도 사전 베이킹된 은하 임포스터 아틀라스로 수백만 개 규모 항성을 쾌적하게 유지합니다.
+                데스크톱에서는 최대 400만 개별 GPU 항성 정점(35B/정점 정밀도)과 3,000+ 은하를 GPU 데이터 텍스처로 시뮬레이션하고,{' '}
+                <span className="text-teal-300">모바일 모드</span>에서는 경량 개별 GPU 항성 풀(최대 60만 정점)과 절두체 우선 할당으로 쾌적하게 유지합니다.
               </p>
             </div>
             <div className="p-3 rounded-lg bg-slate-900/70 border border-slate-800">

@@ -2,6 +2,7 @@ import {
   CompactSerializedUniverseState,
   CosmologyConfig,
   CosmicScale,
+  CrossValidationReport,
   EvolutionStage,
   GalaxyEntity,
   GalaxyMorphology,
@@ -18,13 +19,16 @@ import {
   StarUpdatePatch,
   StellarComponent,
   TelemetrySnapshot,
+  VirtualStarOverrideEntry,
 } from '../types/universe';
 import {
   BASE_MYR_PER_SEC,
   DEFAULT_APPROACH_DISTANCE_SCALE,
+  describeGalaxyEpoch,
   formatCosmicDistance,
   GALAXY_CATALOG_NAMES,
   GALAXY_MORPHOLOGY_LABELS,
+  getDefaultGalaxyFormationAgeGyr,
   GLOBULAR_CLUSTER_NAMES,
   hexToRgbUnit,
   INDEX_TO_STAGE,
@@ -51,6 +55,7 @@ import {
   pickRandomSpectralClass,
   PLANET_TYPE_ORDER,
   PLANET_TYPE_PRESETS,
+  sampleTemperatureInClass,
   SPECTRAL_ORDER,
   SPECTRAL_PRESETS,
   STAGE_INDEX,
@@ -81,10 +86,8 @@ import {
   isSpiralDiskMorphology,
   LIN_SHU_OMEGA_PATTERN,
   makeVirtualKey,
-  queryGalaxyVicinitySlots,
   resolveGalaxyMorphology,
   sampleVirtualStarSlot,
-  VicinityCandidate,
   VIRTUAL_RINGS,
 } from './virtualStarCatalog';
 
@@ -247,14 +250,13 @@ export class UniverseEngine {
   public interactingNeighborIdx: Int32Array = new Int32Array(4096);
   private poolRefreshCounter = 0;
 
-  // Virtual star catalog & camera-vicinity automatic materialization
+  // Virtual star catalog (100% unified GPU rendering; shared override table for edits & planets)
   public deletedVirtualKeys = new Set<string>();
   public persistentVirtualKeys = new Set<string>();
   public activeVirtualStarByKey = new Map<string, StarEntity>();
+  public starOverrides = new Map<string, VirtualStarOverrideEntry>();
+  public crossValidationReport: CrossValidationReport | null = null;
   public virtualMaskDirty = true;
-  private lastMaterializeTarget: [number, number, number] = [99999, 99999, 99999];
-  private lastMaterializeCamDist = 99999;
-  private lastMaterializeMs = 0;
 
   // Per-galaxy synced state for zero-drift background LOD, staggered rotation & GPU DataTexture phase
   private galSyncedX: Float64Array = new Float64Array(4096);
@@ -313,6 +315,7 @@ export class UniverseEngine {
   public showMagnetotail = true;
   public showAurora = true;
   public isMobileActive = false;
+  public renderedGpuStarCount = 0;
   public cameraDistance = 105;
   public cameraTarget: [number, number, number] = [0, 0, 0];
 
@@ -333,9 +336,6 @@ export class UniverseEngine {
   private gridCellList: SpatialCell[] = [];
   private gridCellPool: SpatialCell[] = [];
   private freeStarSet = new Set<number>();
-  private vicinityCandidatesScratch: VicinityCandidate[] = [];
-  private desiredKeysScratch = new Set<string>();
-  private dropIdsScratch = new Set<string>();
   private pendingMergePairs: Array<[number, number]> = [];
   private lastHubbleParam = 0;
 
@@ -352,8 +352,6 @@ export class UniverseEngine {
     this.persistentVirtualKeys.clear();
     this.activeVirtualStarByKey.clear();
     this.virtualMaskDirty = true;
-    this.lastMaterializeTarget = [99999, 99999, 99999];
-    this.lastMaterializeCamDist = 99999;
     this.currentTime = 0;
     this.maxTime = 0;
     this.keyframeRealAccumSec = 0;
@@ -366,6 +364,7 @@ export class UniverseEngine {
     this.selectedPlanetId = null;
     this.planetViewMode = 'none';
     this.surfaceAltitudeKm = 0;
+    this.renderedGpuStarCount = 0;
     this.surfaceAzimuthDeg = 0;
     this.surfaceElevationDeg = 42;
     this.orbitalAutoTour = false;
@@ -373,6 +372,8 @@ export class UniverseEngine {
     this.orbitalIlluminationAzimuthDeg = 35;
     this.orbitalIlluminationElevationDeg = 18;
     this.planetDirtyStarIds.clear();
+    this.starOverrides.clear();
+    this.crossValidationReport = null;
     this.cosmology.scaleFactor = 1.0;
     this.cosmology.redshift = 0.0;
     this.galaxyNameSeq = 1;
@@ -383,6 +384,65 @@ export class UniverseEngine {
     this.galSpinPhase.fill(0);
     this.renderDirty = true;
     this.filamentsDirty = true;
+    this.gpuPoolDirty = true;
+  }
+
+  /**
+   * Mirrors edits to a virtual catalog star into the shared override table so both the GPU
+   * shader pool and v6 saves stay 100% consistent without creating a conflicting CPU-only pool.
+   */
+  public syncVirtualStarOverride(s: StarEntity, posChanged = false): void {
+    if (!s.virtualKey) return;
+    const prev = this.starOverrides.get(s.virtualKey) ?? {};
+    const entry: VirtualStarOverrideEntry = {
+      ...prev,
+      name: s.name,
+      mass: s.mass,
+      temperature: s.temperature,
+      spectralClass: s.spectralClass,
+      colorHex: s.colorHex,
+      planets: s.planets.map((p) => ({ ...p })),
+    };
+
+    if (posChanged) {
+      const gIdx = s.galaxyId ? this.galaxyIndexById.get(s.galaxyId) : undefined;
+      if (gIdx === undefined) {
+        entry.freeWorldPos = [s.x, s.y, s.z];
+        delete entry.orbitOverride;
+      } else {
+        const g = this.galaxies[gIdx];
+        const rx = s.x - g.x;
+        const ry = s.y - g.y;
+        const rz = s.z - g.z;
+        const distFromCenter = Math.hypot(rx, ry, rz);
+        if (distFromCenter > g.radius * 2.2) {
+          // Far outside host galaxy: route through same GPU shader free-world branch (galIdx = -2)
+          entry.freeWorldPos = [s.x, s.y, s.z];
+          delete entry.orbitOverride;
+        } else {
+          // Project edited world position into host galaxy local frame so GPU orbital math matches
+          const sLen = Math.hypot(g.spinAxis[0], g.spinAxis[1], g.spinAxis[2]) || 1;
+          const sn: [number, number, number] = [
+            g.spinAxis[0] / sLen,
+            g.spinAxis[1] / sLen,
+            g.spinAxis[2] / sLen,
+          ];
+          const basis = buildDiskBasis(sn);
+          const uCoord = rx * basis.ux + ry * basis.uy + rz * basis.uz;
+          const vCoord = rx * basis.vx + ry * basis.vy + rz * basis.vz;
+          const yLocal = rx * sn[0] + ry * sn[1] + rz * sn[2];
+          const rLocal = Math.max(0.05, Math.hypot(uCoord, vCoord));
+          const spinPhase = this.galSpinPhase[gIdx] ?? 0;
+          const omegaScale = prev.orbitOverride?.[3] ?? Math.max(0.25, Math.min(2.6, Math.sqrt(Math.max(0.1, g.radius / (rLocal + 0.8)))));
+          const baseAngle = Math.atan2(vCoord, uCoord) - spinPhase * omegaScale;
+          entry.orbitOverride = [rLocal, baseAngle, yLocal, omegaScale];
+          delete entry.freeWorldPos;
+        }
+      }
+    }
+
+    this.starOverrides.set(s.virtualKey, entry);
+    this.virtualMaskDirty = true;
     this.gpuPoolDirty = true;
   }
 
@@ -1358,7 +1418,10 @@ export class UniverseEngine {
         host.barStrength = 0;
         host.bulgeFraction = 0.9;
         host.spurStrength = 0;
-        host.colorTint = '#FDE68A';
+        const hostAge =
+          host.formationAgeGyr ??
+          getDefaultGalaxyFormationAgeGyr('E_giant', host.seed ?? hashString32(host.id));
+        host.colorTint = describeGalaxyEpoch(hostAge).colorHex;
       }
 
       const hostMembers = this.galaxyStarMap.get(host.id) ?? [];
@@ -2201,7 +2264,17 @@ export class UniverseEngine {
       Math.random()
     );
 
-    const cls = pickRandomSpectralClass('young');
+    const hostAge =
+      g.formationAgeGyr ??
+      getDefaultGalaxyFormationAgeGyr(resolveGalaxyMorphology(g), g.seed ?? hashString32(g.id));
+    const birthBias: 'young' | 'old' | 'balanced' = isMergerBurst
+      ? 'young'
+      : hostAge >= 9.0
+      ? 'old'
+      : hostAge <= 4.5
+      ? 'young'
+      : 'balanced';
+    const cls = pickRandomSpectralClass(birthBias);
     const starName = `${g.name} SF-${String(this.starFormationSeq++).padStart(3, '0')}`;
 
     const star = this.addStar({
@@ -2294,7 +2367,7 @@ export class UniverseEngine {
     if (penType === 'planetary_system') {
       if (isStrokeContinuation) return;
       this.ensureStarCapacity(1, pos);
-      const cls: SpectralClass = Math.random() < 0.6 ? 'G' : Math.random() < 0.5 ? 'F' : 'K';
+      const cls = pickRandomSpectralClass('balanced');
       this.addStar({ pos, vel, spectralClass: cls, withPlanets: true });
       this.rebuildIndices();
       return;
@@ -2501,8 +2574,19 @@ export class UniverseEngine {
       )}`;
 
     const isBH = opts.spectralClass === 'BH';
+    const isNS = opts.spectralClass === 'NS';
     const starRadius = isBH ? (opts.isGalaxyCore ? 0.012 : 0.00055) : preset.radius;
-    const starColor = isBH ? (opts.isGalaxyCore ? '#F59E0B' : '#334155') : preset.colorHex;
+    const starTemp =
+      isBH || isNS || opts.isGalaxyCore
+        ? preset.temperature
+        : sampleTemperatureInClass(opts.spectralClass, Math.random());
+    const starColor = isBH
+      ? opts.isGalaxyCore
+        ? '#F59E0B'
+        : '#334155'
+      : isNS
+      ? preset.colorHex
+      : temperatureToColorHex(starTemp);
 
     const planets: PlanetOrbit[] = [];
     if (opts.withPlanets && opts.spectralClass !== 'BH' && opts.spectralClass !== 'NS') {
@@ -2510,7 +2594,7 @@ export class UniverseEngine {
       const roman = ['b', 'c', 'd', 'e', 'f'];
       const hostMass = opts.massOverride ?? preset.mass;
       const lumSun = computeStellarLuminositySun({
-        temperature: preset.temperature,
+        temperature: starTemp,
         mass: hostMass,
       });
       const lumScale = Math.max(0.35, Math.min(3.2, Math.sqrt(lumSun)));
@@ -2531,7 +2615,7 @@ export class UniverseEngine {
           Math.max(MIN_PLANET_SEMI_MAJOR, Math.min(MAX_PLANET_SEMI_MAJOR, cursorAxis)).toFixed(5)
         );
         cursorAxis += (0.0036 + Math.random() * 0.0032) * lumScale;
-        planets.push({
+        const planet: PlanetOrbit = {
           id: nextId('pl'),
           name: `${autoName} ${roman[i] ?? i + 1}`,
           planetType: pType,
@@ -2541,13 +2625,19 @@ export class UniverseEngine {
           radius: pSpec.defaultRadius * (0.85 + Math.random() * 0.3),
           color: pSpec.swatches[i % pSpec.swatches.length] ?? pSpec.defaultColor,
           hasRing: pSpec.defaultRing && i >= 2,
+          ringPreset: 'auto',
           inclination: (Math.random() - 0.5) * 0.14,
           atmosphereGases: getDefaultAtmosphereForPlanet(pType),
+          surfaceMinerals: getDefaultMineralsForPlanet(pType),
+          surfaceColorAuto: true,
           approachDistanceScale: DEFAULT_APPROACH_DISTANCE_SCALE,
           axialSpinAngle: Math.random() * Math.PI * 2,
           axialRotationPeriodHours: getDefaultRotationPeriodHours(pType),
           tidallyLocked: false,
-        });
+          magneticFieldAuto: true,
+        };
+        planet.color = resolvePlanetBaseColorHex(planet);
+        planets.push(planet);
       }
     }
 
@@ -2576,7 +2666,7 @@ export class UniverseEngine {
       mass: opts.massOverride ?? preset.mass,
       baseRadius: starRadius,
       radius: starRadius,
-      temperature: preset.temperature,
+      temperature: starTemp,
       spectralClass: opts.spectralClass,
       age: safeInitialAge,
       lifespan: preset.lifespan,
@@ -3000,6 +3090,7 @@ export class UniverseEngine {
     barStrength?: number;
     bulgeFraction?: number;
     spurStrength?: number;
+    formationAgeGyr?: number;
   }): GalaxyEntity {
     const seq = this.galaxyNameSeq++;
     const galName =
@@ -3070,14 +3161,23 @@ export class UniverseEngine {
         : morph === 'S0_lenticular'
         ? 35
         : 18);
-    const starFormationRate =
-      morph === 'Irr_starburst'
-        ? 1.15
-        : isSpiralDiskMorphology(morph)
-        ? 0.88
-        : morph === 'dIrr_dwarf'
-        ? 0.58
-        : 0.1;
+    const formationAgeGyr =
+      opts.formationAgeGyr !== undefined && Number.isFinite(opts.formationAgeGyr)
+        ? Math.max(0.2, Math.min(13.5, opts.formationAgeGyr))
+        : getDefaultGalaxyFormationAgeGyr(morph, galSeed);
+    const epochInfo = describeGalaxyEpoch(formationAgeGyr);
+    const ageNorm = Math.max(0, Math.min(1, formationAgeGyr / 13.5));
+    const starFormationRate = Number(
+      (
+        (morph === 'Irr_starburst'
+          ? 1.25
+          : isSpiralDiskMorphology(morph)
+          ? 0.95
+          : morph === 'dIrr_dwarf'
+          ? 0.62
+          : 0.25) * Math.max(0.06, 1.35 - ageNorm * 1.15)
+      ).toFixed(2)
+    );
     const spiralArms = opts.spiralArms ?? morphDef.spiralArms;
     const pitchAngle = opts.pitchAngle ?? morphDef.pitchAngle;
     const barStrength = opts.barStrength ?? morphDef.barStrength;
@@ -3103,6 +3203,7 @@ export class UniverseEngine {
       galaxyType: morphDef.galaxyType,
       morphology: morph,
       seed: galSeed,
+      formationAgeGyr,
       x: opts.pos[0],
       y: opts.pos[1],
       z: opts.pos[2],
@@ -3117,7 +3218,7 @@ export class UniverseEngine {
       starFormationRate,
       radius: opts.radius,
       spinAxis,
-      colorTint: opts.colorTint ?? morphDef.colorTint,
+      colorTint: opts.colorTint ?? epochInfo.colorHex,
       starCount: 0,
       visualStarCount: defaultVisualCount,
       mergedCount: 1,
@@ -3219,7 +3320,7 @@ export class UniverseEngine {
         }
       } else if (isHalo) {
         comp = 'halo';
-        const r = opts.radius * (0.44 + 1.38 * Math.pow(Math.random(), 1.25));
+        const r = opts.radius * (0.08 + 1.48 * Math.pow(Math.random(), 1.52));
         const theta = Math.random() * Math.PI * 2;
         const phi = Math.acos(2 * Math.random() - 1);
         lx = r * Math.sin(phi) * Math.cos(theta);
@@ -3277,9 +3378,13 @@ export class UniverseEngine {
         Math.random()
       );
 
-      const cls = pickRandomSpectralClass(
-        comp !== 'disk' || isLenticular ? 'old' : 'young'
-      );
+      const epochBias =
+        comp !== 'disk' || isLenticular || formationAgeGyr >= 8.5
+          ? 'old'
+          : formationAgeGyr <= 4.2
+          ? 'young'
+          : 'balanced';
+      const cls = pickRandomSpectralClass(epochBias);
       const preset = SPECTRAL_PRESETS[cls];
       const starName = `${galName} #${String(i + 1).padStart(3, '0')}`;
       this.addStar({
@@ -3387,6 +3492,8 @@ export class UniverseEngine {
       }
     }
 
+    const posChanged =
+      patch.x !== undefined || patch.y !== undefined || patch.z !== undefined;
     if (patch.x !== undefined && Number.isFinite(patch.x)) s.x = patch.x;
     if (patch.y !== undefined && Number.isFinite(patch.y)) s.y = patch.y;
     if (patch.z !== undefined && Number.isFinite(patch.z)) s.z = patch.z;
@@ -3395,6 +3502,9 @@ export class UniverseEngine {
     if (patch.vz !== undefined && Number.isFinite(patch.vz)) s.vz = patch.vz;
 
     s.rgbCache = hexToRgbUnit(s.colorHex);
+    if (s.virtualKey) {
+      this.syncVirtualStarOverride(s, posChanged);
+    }
     this.topologyDirty = true;
     this.renderDirty = true;
     return true;
@@ -3446,6 +3556,61 @@ export class UniverseEngine {
     }
     if (patch.gasReserve !== undefined && Number.isFinite(patch.gasReserve)) {
       g.gasReserve = Math.max(0, Math.min(2000, patch.gasReserve));
+    }
+    if (patch.formationAgeGyr !== undefined && Number.isFinite(patch.formationAgeGyr)) {
+      const ageGyr = Math.max(0.2, Math.min(13.5, patch.formationAgeGyr));
+      g.formationAgeGyr = ageGyr;
+      const epochInfo = describeGalaxyEpoch(ageGyr);
+      g.colorTint = epochInfo.colorHex;
+      const morph = resolveGalaxyMorphology(g);
+      const ageNorm = ageGyr / 13.5;
+      g.starFormationRate = Number(
+        (
+          (morph === 'Irr_starburst'
+            ? 1.25
+            : isSpiralDiskMorphology(morph)
+            ? 0.95
+            : morph === 'dIrr_dwarf'
+            ? 0.62
+            : 0.25) * Math.max(0.06, 1.35 - ageNorm * 1.15)
+        ).toFixed(2)
+      );
+      const epochBias: 'young' | 'old' | 'balanced' =
+        ageGyr >= 8.5 ? 'old' : ageGyr <= 4.2 ? 'young' : 'balanced';
+      const isLenticular = morph === 'S0_lenticular';
+      for (const sIdx of members) {
+        const s = this.stars[sIdx];
+        if (
+          !s ||
+          s.isGalaxyCore ||
+          s.isPersistentEdit ||
+          s.stage === 'black_hole' ||
+          s.stage === 'neutron_star' ||
+          s.stage === 'supernova'
+        ) {
+          continue;
+        }
+        const comp = s.stellarComponent ?? 'disk';
+        const memberBias: 'young' | 'old' | 'balanced' =
+          comp !== 'disk' || isLenticular ? 'old' : epochBias;
+        const hashRoll = (hashString32(s.id) % 10000) / 10000;
+        const tempRoll = (hashString32(s.id + ':t') % 10000) / 10000;
+        const nextCls = pickRandomSpectralClass(memberBias, hashRoll);
+        const nextPreset = SPECTRAL_PRESETS[nextCls];
+        const nextTemp = sampleTemperatureInClass(nextCls, tempRoll);
+        const nextColor = temperatureToColorHex(nextTemp);
+        s.spectralClass = nextCls;
+        s.temperature = nextTemp;
+        s.mass = nextPreset.mass;
+        s.baseRadius = nextPreset.radius;
+        s.radius = nextPreset.radius;
+        s.lifespan = nextPreset.lifespan;
+        s.colorHex = nextColor;
+        s.rgbCache = hexToRgbUnit(nextColor);
+      }
+      this.gpuPoolDirty = true;
+      this.virtualMaskDirty = true;
+      this.filamentsDirty = true;
     }
 
     const dx = patch.x !== undefined && Number.isFinite(patch.x) ? patch.x - g.x : 0;
@@ -3561,7 +3726,42 @@ export class UniverseEngine {
       asPersistentEdit
     );
 
-    this.ensureStarCapacity(1, [pos.wx, pos.wy, pos.wz]);
+    const ov = this.starOverrides.get(key);
+    if (ov) {
+      if (ov.name !== undefined) star.name = ov.name;
+      if (ov.mass !== undefined && Number.isFinite(ov.mass)) star.mass = ov.mass;
+      if (ov.temperature !== undefined && Number.isFinite(ov.temperature)) {
+        star.temperature = ov.temperature;
+      }
+      if (ov.spectralClass !== undefined) star.spectralClass = ov.spectralClass;
+      if (ov.colorHex !== undefined) {
+        star.colorHex = ov.colorHex;
+        star.rgbCache = hexToRgbUnit(ov.colorHex);
+      }
+      if (Array.isArray(ov.planets)) {
+        star.planets = ov.planets.map((p) => ({ ...p }));
+      }
+      if (ov.freeWorldPos) {
+        star.x = ov.freeWorldPos[0];
+        star.y = ov.freeWorldPos[1];
+        star.z = ov.freeWorldPos[2];
+        star.trail = [star.x, star.y, star.z];
+      } else if (ov.orbitOverride) {
+        const [rOv, aOv, yOv, wOv] = ov.orbitOverride;
+        const theta = aOv + spinPhase * wOv;
+        const sLen = Math.hypot(g.spinAxis[0], g.spinAxis[1], g.spinAxis[2]) || 1;
+        const snx = g.spinAxis[0] / sLen;
+        const sny = g.spinAxis[1] / sLen;
+        const snz = g.spinAxis[2] / sLen;
+        star.x = g.x + (basis.ux * Math.cos(theta) + basis.vx * Math.sin(theta)) * rOv + snx * yOv;
+        star.y = g.y + (basis.uy * Math.cos(theta) + basis.vy * Math.sin(theta)) * rOv + sny * yOv;
+        star.z = g.z + (basis.uz * Math.cos(theta) + basis.vz * Math.sin(theta)) * rOv + snz * yOv;
+        star.trail = [star.x, star.y, star.z];
+      }
+      star.isPersistentEdit = true;
+    }
+
+    this.ensureStarCapacity(1, [star.x, star.y, star.z]);
     this.stars.push(star);
     const idx = this.stars.length - 1;
     this.starIndexById.set(star.id, idx);
@@ -3581,177 +3781,23 @@ export class UniverseEngine {
     return star;
   }
 
-  public syncCameraVicinityMaterialization(force = false): void {
-    const camDist = this.cameraDistance;
-    const tx = this.cameraTarget[0];
-    const ty = this.cameraTarget[1];
-    const tz = this.cameraTarget[2];
-    const nowMs = performance.now();
-
-    if (!force) {
-      if (nowMs - this.lastMaterializeMs < 110) {
-        return;
-      }
-      const moveSq =
-        (tx - this.lastMaterializeTarget[0]) ** 2 +
-        (ty - this.lastMaterializeTarget[1]) ** 2 +
-        (tz - this.lastMaterializeTarget[2]) ** 2;
-      const distDelta = Math.abs(camDist - this.lastMaterializeCamDist);
-      if (
-        moveSq < Math.max(0.4, camDist * 0.09) ** 2 &&
-        distDelta < Math.max(0.45, camDist * 0.11)
-      ) {
-        return;
-      }
-      if (camDist > 160 && this.activeVirtualStarByKey.size === 0) {
-        return;
+  public syncCameraVicinityMaterialization(_force = false): void {
+    // 100% GPU galaxy rendering: automatic vicinity materialization is disabled to eliminate
+    // bright CPU/GPU mismatch splatters. Individual stars are materialized strictly on
+    // explicit user click/selection via pickGalaxyVirtualStarByScreen.
+    let hasTransient = false;
+    for (const st of this.activeVirtualStarByKey.values()) {
+      if (!st.isPersistentEdit && st.id !== this.inspectedId) {
+        hasTransient = true;
+        break;
       }
     }
-
-    this.lastMaterializeMs = nowMs;
-    this.lastMaterializeTarget = [tx, ty, tz];
-    this.lastMaterializeCamDist = camDist;
-
-    if (camDist > 160) {
-      if (this.activeVirtualStarByKey.size > 0) {
-        this.stars = this.stars.filter((s) => !s.virtualKey || s.isPersistentEdit);
-        this.rebuildIndicesPreservingTopology();
-        this.virtualMaskDirty = true;
-      }
-      return;
-    }
-
-    const bubbleRadius = Math.max(1.2, Math.min(24, camDist * 0.65 + 0.8));
-    const maxTotalBudget = this.isMobileActive ? 360 : 1200;
-    const keepRadiusSq = (bubbleRadius * 1.45) ** 2;
-
-    const allCandidates = this.vicinityCandidatesScratch;
-    allCandidates.length = 0;
-
-    for (let i = 0; i < this.galaxies.length; i += 1) {
-      const g = this.galaxies[i];
-      const maxReach = g.radius * (isMajorGalaxy(g) ? 2.05 : 1.45) + bubbleRadius;
-      const dSq = (g.x - tx) ** 2 + (g.y - ty) ** 2 + (g.z - tz) ** 2;
-      if (dSq > maxReach * maxReach) continue;
-
-      let tidalVec: { dx: number; dy: number; dz: number; strength: number } | undefined;
-      const pIdx = this.interactingNeighborIdx[i];
-      if (pIdx >= 0 && this.galaxies[pIdx]) {
-        const p = this.galaxies[pIdx];
-        const len = Math.hypot(p.x - g.x, p.y - g.y, p.z - g.z) || 1;
-        tidalVec = {
-          dx: (p.x - g.x) / len,
-          dy: (p.y - g.y) / len,
-          dz: (p.z - g.z) / len,
-          strength: g.tidalHeat ?? 0,
-        };
-      }
-
-      const galCands = queryGalaxyVicinitySlots(
-        g,
-        this.galSpinPhase[i] ?? 0,
-        [tx, ty, tz],
-        bubbleRadius,
-        maxTotalBudget,
-        this.deletedVirtualKeys,
-        this.persistentVirtualKeys,
-        tidalVec
+    if (hasTransient) {
+      this.stars = this.stars.filter(
+        (s) => !s.virtualKey || s.isPersistentEdit || s.id === this.inspectedId
       );
-      for (let c = 0; c < galCands.length; c += 1) {
-        allCandidates.push(galCands[c]);
-      }
-    }
-
-    allCandidates.sort((a, b) => a.distSq - b.distSq);
-    if (allCandidates.length > maxTotalBudget) {
-      allCandidates.length = maxTotalBudget;
-    }
-
-    const desiredKeys = this.desiredKeysScratch;
-    desiredKeys.clear();
-    for (let c = 0; c < allCandidates.length; c += 1) {
-      desiredKeys.add(allCandidates[c].sample.virtualKey);
-    }
-
-    let changed = false;
-
-    // Recycle transient unmodified virtual stars that drifted well outside camera bubble
-    if (this.activeVirtualStarByKey.size > 0) {
-      const dropIds = this.dropIdsScratch;
-      dropIds.clear();
-      for (const st of this.activeVirtualStarByKey.values()) {
-        if (st.isPersistentEdit || st.id === this.inspectedId) continue;
-        const dSq = (st.x - tx) ** 2 + (st.y - ty) ** 2 + (st.z - tz) ** 2;
-        if (dSq > keepRadiusSq && !desiredKeys.has(st.virtualKey!)) {
-          dropIds.add(st.id);
-        }
-      }
-      if (dropIds.size > 0) {
-        this.stars = this.stars.filter((s) => !dropIds.has(s.id));
-        changed = true;
-      }
-    }
-
-    // Materialize newly visible virtual stars inside camera bubble
-    let added = 0;
-    const basisByGal = new Map<string, ReturnType<typeof buildDiskBasis>>();
-    const freeRoom = Math.max(0, maxTotalBudget - this.activeVirtualStarByKey.size);
-    for (let c = 0; c < allCandidates.length && added < Math.max(freeRoom, 180); c += 1) {
-      const cand = allCandidates[c];
-      const key = cand.sample.virtualKey;
-      if (
-        this.activeVirtualStarByKey.has(key) ||
-        this.persistentVirtualKeys.has(key) ||
-        this.deletedVirtualKeys.has(key)
-      ) {
-        continue;
-      }
-      const g = cand.galaxy;
-      const gIdx = this.galaxyIndexById.get(g.id) ?? 0;
-      let basis = basisByGal.get(g.id);
-      if (!basis) {
-        basis = buildDiskBasis(g.spinAxis);
-        basisByGal.set(g.id, basis);
-      }
-
-      const vel = this.computeComponentVelocity(
-        g,
-        gIdx,
-        basis,
-        cand.wx - g.x,
-        cand.wy - g.y,
-        cand.wz - g.z,
-        cand.sample.stellarComponent,
-        cand.sample.clusterIdx >= 0 ? cand.sample.clusterIdx : undefined,
-        0.16,
-        ((cand.sample.slotIdx * 2654435761) >>> 0) / 4294967296,
-        (((cand.sample.slotIdx + 7) * 1597334677) >>> 0) / 4294967296,
-        (((cand.sample.slotIdx + 13) * 2246822519) >>> 0) / 4294967296
-      );
-
-      const star = createMaterializedStarEntity(
-        g,
-        cand.sample,
-        cand.wx,
-        cand.wy,
-        cand.wz,
-        vel[0],
-        vel[1],
-        vel[2],
-        cand.crestBoost,
-        this.currentTime,
-        false
-      );
-      this.stars.push(star);
-      this.activeVirtualStarByKey.set(key, star);
-      added += 1;
-      changed = true;
-    }
-
-    if (changed) {
       this.rebuildIndicesPreservingTopology();
       this.virtualMaskDirty = true;
-      this.renderDirty = true;
     }
   }
 
@@ -3897,6 +3943,9 @@ export class UniverseEngine {
     }
 
     s.planets.push(basePlanet);
+    if (s.virtualKey) {
+      this.syncVirtualStarOverride(s, false);
+    }
     this.selectedPlanetId = basePlanet.id;
     this.planetDirtyStarIds.add(s.id);
     this.topologyDirty = true;
@@ -4031,6 +4080,9 @@ export class UniverseEngine {
     if (geometryDirty) {
       this.planetDirtyStarIds.add(s.id);
     }
+    if (s.virtualKey) {
+      this.syncVirtualStarOverride(s, false);
+    }
     this.topologyDirty = true;
     this.renderDirty = true;
     return true;
@@ -4053,6 +4105,9 @@ export class UniverseEngine {
     }
     if (this.selectedPlanetId === planetId) {
       this.selectedPlanetId = s.planets[0]?.id ?? null;
+    }
+    if (s.virtualKey) {
+      this.syncVirtualStarOverride(s, false);
     }
     this.planetDirtyStarIds.add(s.id);
     this.topologyDirty = true;
@@ -4130,6 +4185,7 @@ export class UniverseEngine {
       haloRadius: g.haloRadius,
       gasReserve: g.gasReserve,
       starFormationRate: g.starFormationRate,
+      formationAgeGyr: g.formationAgeGyr ?? getDefaultGalaxyFormationAgeGyr(morph, g.seed ?? 1),
       memberStars: memberIndices.slice(0, 80).map((idx) => {
         const st = this.stars[idx];
         return {
@@ -4166,6 +4222,7 @@ export class UniverseEngine {
       redshift: this.cosmology.redshift,
       starCount: this.stars.length,
       visualStarCount,
+      renderedGpuStarCount: this.renderedGpuStarCount,
       activeNBodyCount: focalStars,
       galaxyCount: this.galaxies.length,
       selectedPlanetId: this.selectedPlanetId,
@@ -4190,6 +4247,7 @@ export class UniverseEngine {
         speed: this.speed,
       },
       inspected: this.getInspectedObject(),
+      crossValidation: this.crossValidationReport ?? undefined,
     };
   }
 
@@ -4198,8 +4256,15 @@ export class UniverseEngine {
   public serializeCompactState(): CompactSerializedUniverseState {
     const r3 = (v: number) => Math.round(v * 1000) / 1000;
     const persistentStars = this.stars.filter((s) => !s.virtualKey || s.isPersistentEdit);
+    const starOverridesObj: Record<string, VirtualStarOverrideEntry> = {};
+    this.starOverrides.forEach((val, key) => {
+      starOverridesObj[key] = {
+        ...val,
+        planets: val.planets ? val.planets.map((p) => ({ ...p })) : undefined,
+      };
+    });
     return {
-      version: 4,
+      version: 6,
       simTime: r3(this.currentTime),
       cosmology: { ...this.cosmology },
       galaxies: cloneGalaxies(this.galaxies),
@@ -4232,6 +4297,12 @@ export class UniverseEngine {
           stageIdx,
           s.colorHex,
           s.planets.map((p) => ({ ...p })),
+          s.binaryPartnerId ?? null,
+          s.binaryRole ?? null,
+          s.binarySeparation !== undefined ? r3(s.binarySeparation) : undefined,
+          s.binaryEccentricity !== undefined ? r3(s.binaryEccentricity) : undefined,
+          s.binaryInclination !== undefined ? r3(s.binaryInclination) : undefined,
+          s.stellarComponent,
         ];
       }),
       cameraTarget: [
@@ -4242,6 +4313,7 @@ export class UniverseEngine {
       cameraDistance: r3(this.cameraDistance),
       deletedVirtualKeys: Array.from(this.deletedVirtualKeys),
       galSpinPhases: this.galaxies.map((_, idx) => r3(this.galSpinPhase[idx] ?? 0)),
+      starOverrides: Object.keys(starOverridesObj).length > 0 ? starOverridesObj : undefined,
     };
   }
 
@@ -4270,6 +4342,7 @@ export class UniverseEngine {
         ...g,
         seed,
         morphology: morph,
+        formationAgeGyr: g.formationAgeGyr ?? getDefaultGalaxyFormationAgeGyr(morph, seed),
         darkMatterMass: g.darkMatterMass ?? Math.max(200, g.mass * 5.2),
         haloRadius: g.haloRadius ?? Math.max(6, g.radius * 2.25),
         haloConcentration: g.haloConcentration ?? 7.0,
@@ -4350,6 +4423,18 @@ export class UniverseEngine {
       if (Array.isArray(data.deletedVirtualKeys)) {
         for (const k of data.deletedVirtualKeys) this.deletedVirtualKeys.add(k);
       }
+      if (data.starOverrides && typeof data.starOverrides === 'object') {
+        for (const [k, v] of Object.entries(data.starOverrides)) {
+          if (v && typeof v === 'object') {
+            this.starOverrides.set(k, {
+              ...v,
+              planets: Array.isArray(v.planets)
+                ? v.planets.map((p) => normalizePlanet(p))
+                : undefined,
+            });
+          }
+        }
+      }
 
       this.stars = data.compactStars.map((t) => {
         const flagsBit = t[4] ?? 0;
@@ -4397,6 +4482,12 @@ export class UniverseEngine {
           colorHex,
           planets: Array.isArray(t[20]) ? t[20].map((p) => normalizePlanet(p)) : [],
           trail: [t[5], t[6], t[7]],
+          binaryPartnerId: t[21] ?? null,
+          binaryRole: t[22] ?? null,
+          binarySeparation: t[23],
+          binaryEccentricity: t[24],
+          binaryInclination: t[25],
+          stellarComponent: t[26],
         };
       });
     } else {

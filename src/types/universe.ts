@@ -140,6 +140,13 @@ export interface PlanetAtmosphereTelemetry {
   moistureLevel: number;
   habitabilityScore: number;
   biomeLabel: string;
+  axialTiltDeg: number;
+  subsolarLatitudeDeg: number;
+  seasonNorthKo: string;
+  seasonSouthKo: string;
+  seasonSummaryKo: string;
+  seasonalTempDeltaK: number;
+  seasonShiftNorth: number; // -1 (N winter / S summer) .. +1 (N summer / S winter)
 }
 
 export interface AuroraGasEmissionSummary {
@@ -189,6 +196,7 @@ export interface PlanetOrbit {
   approachDistanceScale?: number;
   axialSpinAngle?: number;
   axialRotationPeriodHours?: number;
+  axialTiltDeg?: number;
   tidallyLocked?: boolean;
   magneticFieldAuto?: boolean;
   magneticFieldStrengthGauss?: number;
@@ -273,6 +281,7 @@ export interface GalaxyEntity {
   pericenterCount?: number;
   prevSep?: number;
   prevSepSlope?: number;
+  formationAgeGyr?: number; // 0.2 (young starburst) ~ 13.5 (ancient quenched red sequence)
 }
 
 export interface CosmologyConfig {
@@ -299,6 +308,9 @@ export interface GraphicsConfig {
   nebulaBackdrop: boolean;
   chromaticAberration: boolean;
   falseColorWavelength: boolean;
+  showFilaments: boolean;
+  exposure: number; // 0.35 ~ 2.40 global tone mapping exposure
+  dynamicResolution?: boolean; // auto-scale internal render DPR on camera drag or frame drop
 }
 
 export interface TimelineState {
@@ -358,6 +370,7 @@ export interface InspectedObject {
   haloRadius?: number;
   gasReserve?: number;
   starFormationRate?: number;
+  formationAgeGyr?: number;
   memberStars?: InspectedStarSummary[];
 }
 
@@ -382,12 +395,47 @@ export interface GalaxyUpdatePatch {
   darkMatterMass?: number;
   darkMatterScale?: number;
   gasReserve?: number;
+  formationAgeGyr?: number;
   x?: number;
   y?: number;
   z?: number;
   vx?: number;
   vy?: number;
   vz?: number;
+}
+
+export type AuthorityMode = 'gpu-lead' | 'balanced' | 'audit-focus';
+
+export interface ImfCounts {
+  O: number;
+  B: number;
+  A: number;
+  F: number;
+  G: number;
+  K: number;
+  M: number;
+  BD: number;
+}
+
+export interface CrossValidationReport {
+  mode: AuthorityMode;
+  totalSlots: number;
+  auditedSlots: number;
+  progressPct: number;
+  nanFixed: number;
+  posFixed: number;
+  imfFixed: number;
+  planetChecked: number;
+  planetsDetected: number;
+  imfCounts: ImfCounts;
+  imfGlobalOk: boolean;
+  bToORatio: number;
+  largeGalaxiesChecked: number;
+  largeGalaxiesOk: number;
+  smallOrOldExceptions: number;
+  lastSweepMs: number;
+  lastCompletedAt: number;
+  freeWorldStarCount: number;
 }
 
 export interface TelemetrySnapshot {
@@ -399,6 +447,7 @@ export interface TelemetrySnapshot {
   redshift: number;
   starCount: number;
   visualStarCount: number;
+  renderedGpuStarCount?: number;
   activeNBodyCount: number;
   galaxyCount: number;
   selectedPlanetId: string | null;
@@ -417,6 +466,7 @@ export interface TelemetrySnapshot {
   isMobileActive: boolean;
   timeline: TimelineState;
   inspected: InspectedObject | null;
+  crossValidation?: CrossValidationReport;
 }
 
 export interface SavedUniverseSlot {
@@ -439,12 +489,23 @@ export interface SerializedUniverseState {
   cameraDistance: number;
 }
 
+export interface VirtualStarOverrideEntry {
+  name?: string;
+  mass?: number;
+  temperature?: number;
+  spectralClass?: SpectralClass;
+  colorHex?: string;
+  freeWorldPos?: [number, number, number];
+  orbitOverride?: [number, number, number, number]; // [rLocal, baseAngle, yLocal, omegaScale]
+  planets?: PlanetOrbit[];
+}
+
 export interface CompactSerializedUniverseState {
-  version: 4;
+  version: 4 | 5 | 6;
   simTime: number;
   cosmology: CosmologyConfig;
   galaxies: GalaxyEntity[];
-  // Compact star tuple: [id, name, galaxyId, groupName, flagsBit, x, y, z, vx, vy, vz, mass, baseRadius, radius, temp, spectralIdx, age, lifespan, stageIdx, colorHex, planets]
+  // Compact star tuple: [id, name, galaxyId, groupName, flagsBit, x, y, z, vx, vy, vz, mass, baseRadius, radius, temp, spectralIdx, age, lifespan, stageIdx, colorHex, planets, binaryPartnerId?, binaryRole?, binarySeparation?, binaryEccentricity?, binaryInclination?, stellarComponent?]
   compactStars: Array<
     [
       string,
@@ -467,11 +528,18 @@ export interface CompactSerializedUniverseState {
       number,
       number,
       string,
-      PlanetOrbit[]
+      PlanetOrbit[],
+      (string | null)?,
+      ('primary' | 'secondary' | null)?,
+      number?,
+      number?,
+      number?,
+      StellarComponent?
     ]
   >;
   cameraTarget: [number, number, number];
   cameraDistance: number;
   deletedVirtualKeys?: string[];
   galSpinPhases?: number[];
+  starOverrides?: Record<string, VirtualStarOverrideEntry>;
 }

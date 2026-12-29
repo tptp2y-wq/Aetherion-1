@@ -12,6 +12,8 @@ import {
   DEFAULT_APPROACH_DISTANCE_SCALE,
   DEFAULT_GRAPHICS_CONFIG,
   detectMobileViewport,
+  getDefaultGalaxyFormationAgeGyr,
+  getQualityDprCap,
   hexToRgbUnit,
   MAX_CAMERA_DISTANCE,
   MAX_GALAXY_TEXTURES,
@@ -19,9 +21,12 @@ import {
   MAX_MOBILE_GPU_STARS,
   MAX_TOTAL_STARS,
   MIN_CAMERA_DISTANCE,
+  pickRandomSpectralClass,
   PLANET_VISIBILITY_MAX_DIST,
+  sampleTemperatureInClass,
   SCALE_CAMERA_TARGETS,
   SCENE_UNITS_PER_AU,
+  temperatureToRgbBytes,
 } from '../simulation/universeConstants';
 import {
   computeStellarLuminositySun,
@@ -43,29 +48,41 @@ import {
   pickGalaxyVirtualStarByScreen,
   resolveGalaxyMorphology,
 } from '../simulation/virtualStarCatalog';
+import type {
+  WorkerAuditRequest,
+  WorkerAuditResponse,
+  WorkerAuditSlice,
+  WorkerBuildRequest,
+  WorkerBuildResponse,
+  WorkerGalaxyJob,
+} from './gpuStarPoolWorker';
 import {
+  AuthorityMode,
   CosmicScale,
+  CrossValidationReport,
   GraphicsConfig,
+  ImfCounts,
   InteractionTool,
   PenConfig,
   PickFilter,
   PlanetOrbit,
+  PlanetViewMode,
   StarEntity,
   TelemetrySnapshot,
+  VirtualStarOverrideEntry,
   WavelengthBand,
 } from '../types/universe';
 import {
   createAccretionDiskMaterial,
   createChromaticVignettePassShader,
   createCosmicParticleMaterial,
-  createGalaxyImpostorAtlas,
   createGlowSpriteTexture,
   createGpuGalaxyStarsMaterial,
   createGravitationalLensingPassShader,
   createLensingRingMaterial,
   createMagnetosphereLineMaterial,
-  createMobileImpostorMaterial,
   createNebulaBackdropMaterial,
+  createNebulaBakeMaterial,
   createPlanetAtmosphereDomeMaterial,
   createPlanetAuroraMaterial,
   createPlanetBeaconMaterial,
@@ -77,7 +94,6 @@ import {
   createSpiralDustMaterial,
   createStarSurfaceMaterial,
   createSupernovaShellMaterial,
-  GalaxyImpostorAtlas,
   getPlanetAlbedoTexture,
   getPlanetRingTexture,
   MAX_POST_LENSES,
@@ -85,6 +101,7 @@ import {
 } from './universeShaders';
 import { resolvePlanetBaseColorHex } from '../simulation/planetMinerals';
 import { getPlanetRingSpec } from '../simulation/planetRings';
+import { getDefaultAxialTiltDeg } from '../simulation/universeConstants';
 
 interface StarDetailBundle {
   group: THREE.Group;
@@ -109,7 +126,6 @@ interface StarDetailBundle {
 
 const GAL_TEX_SIZE = 64; // 64 * 64 = 4096 galaxies
 const MAX_DUST_CLOUDS = 22000;
-const MAX_MOBILE_IMPOSTORS = 4096;
 const MAX_HALO_GALAXIES = 3600;
 const MAX_PLANET_BEACONS = 1024;
 const RING_SEGMENTS = 16;
@@ -203,6 +219,11 @@ export class UniverseSceneController {
   private onTelemetry: (snapshot: TelemetrySnapshot) => void;
   private onContextLost?: () => void;
   private onPlanetPicked?: (starId: string, planetId: string) => void;
+  private onBeforeFrame: ((deltaSec: number) => void) | null = null;
+  private onFrameRendered: ((deltaSec: number) => void) | null = null;
+  private adDirectorActive = false;
+  private externalRenderPaused = false;
+  private adViewportOverride: { width: number; height: number } | null = null;
 
   private isSoftwareGl: boolean;
   private isMobileActive = false;
@@ -233,6 +254,13 @@ export class UniverseSceneController {
   private bgStarsMat!: THREE.ShaderMaterial;
   private nebulaMesh!: THREE.Mesh;
   private nebulaMat!: THREE.ShaderMaterial;
+  private nebulaBakeTarget: THREE.WebGLRenderTarget | null = null;
+  private dynamicResScale = 1.0;
+  private emaFrameMs = 16.6;
+  private lastDynamicResAdjustMs = 0;
+  private appliedDpr = 1.0;
+  private lastViewportW = 1;
+  private lastViewportH = 1;
 
   // Unified CPU Star Cloud
   private allStarsPoints!: THREE.Points;
@@ -253,8 +281,12 @@ export class UniverseSceneController {
   private gpuGalaxyPoints!: THREE.Points;
   private gpuMaxPoolSize = 0;
   private gpuLastAllocTarget = new THREE.Vector3(99999, 99999, 99999);
+  private gpuLastAllocCamDir = new THREE.Vector3(0, 0, -1);
   private gpuLastAllocCamDist = 100;
+  private gpuLastAllocSignature = '';
+  private gpuLastZoomBucket = -999;
   private gpuLastStreamStartMs = 0;
+  private gpuLastFrustumReallocMs = 0;
   private gpuActiveStarDrawCount = 0;
   private gpuStreamCursor = 0;
   private gpuStreamDustCursor = 0;
@@ -273,6 +305,25 @@ export class UniverseSceneController {
   private gpuStreamJobIndex = 0;
   private gpuStreamJobLocalCursor = 0;
   private gpuStreamDone = true;
+  private gpuHeroGalIdx = -1;
+  private gpuWorkers: Worker[] = [];
+  private gpuWorkersDisabled = false;
+  private gpuWorkerBuildGen = 0;
+  private gpuWorkerPending = 0;
+  private gpuWorkerResults: WorkerBuildResponse['jobResults'] = [];
+  private gpuPendingJobs: WorkerGalaxyJob[] = [];
+  private gpuPendingAllocMap: Map<
+    number,
+    { start: number; count: number; stride: number; invStride: number; desiredTotal: number }
+  > | null = null;
+  private gpuPendingGalIdToIdx: Map<string, number> | null = null;
+  private gpuPendingPlannedStars = 0;
+  private gpuPendingPlannedDust = 0;
+  private gpuPendingMobileMode = false;
+  private gpuPendingMobile3dFade: Map<number, number> | null = null;
+  private gpuPendingZoomBucket = -999;
+  private gpuPendingSignature = '';
+  private gpuPendingHeroGalIdx = -1;
   private gpuPoolGalIndices!: Int32Array;
   private gpuPoolSlotIndices!: Int32Array;
   private gpuGalAllocMap = new Map<
@@ -304,11 +355,26 @@ export class UniverseSceneController {
   private spiralDustMat!: THREE.ShaderMaterial;
   private spiralDustPoints!: THREE.Points;
 
-  // Mobile Mode Pre-Baked Impostor Atlas + Lightweight Lensing Fallback (Path B)
-  private impostorAtlas!: GalaxyImpostorAtlas;
-  private mobileImpostorGeo!: THREE.BufferGeometry;
-  private mobileImpostorMat!: THREE.ShaderMaterial;
-  private mobileImpostorPoints!: THREE.Points;
+  // Dynamic Authority Router (gpu-lead / balanced / audit-focus) & 100% CPU Cross-Validation state
+  private authorityMode: AuthorityMode = 'gpu-lead';
+  private auditSweepId = 0;
+  private auditPending = 0;
+  private auditStartMs = 0;
+  private auditAccumAudited = 0;
+  private auditAccumNan = 0;
+  private auditAccumPos = 0;
+  private auditAccumImf = 0;
+  private auditAccumPlanetChecked = 0;
+  private auditAccumPlanetsDetected = 0;
+  private auditAccumFreeWorld = 0;
+  private auditAccumCounts: ImfCounts = { O: 0, B: 0, A: 0, F: 0, G: 0, K: 0, M: 0, BD: 0 };
+  private auditAccumLargeTotal = 0;
+  private auditAccumLargeOk = 0;
+  private auditAccumExceptions = 0;
+  private auditLastJobs: WorkerGalaxyJob[] = [];
+  private auditTimerHandle: number | null = null;
+
+  // Lightweight Gravitational Lensing Einstein Ring Pool for Mobile Mode (NO 2D galaxy impostor sprites!)
   private mobileLensSprites: Array<{ mesh: THREE.Mesh; mat: THREE.ShaderMaterial }> = [];
 
   // Cosmic Web Voronoi filament guides connecting galaxies
@@ -338,6 +404,17 @@ export class UniverseSceneController {
   private heroCamera!: THREE.PerspectiveCamera;
   private heroSunLight!: THREE.DirectionalLight;
   private heroPlanetGroup = new THREE.Group();
+  private heroPlanetTiltPivot = new THREE.Group();
+  private heroHostStarGroup = new THREE.Group();
+  private heroHostStarMesh!: THREE.Mesh;
+  private heroHostStarMat!: THREE.ShaderMaterial;
+  private heroHostStarCorona!: THREE.Sprite;
+  private heroHostStarCoronaMat!: THREE.SpriteMaterial;
+  private heroCompanionStarGroup = new THREE.Group();
+  private heroCompanionStarMesh!: THREE.Mesh;
+  private heroCompanionStarMat!: THREE.ShaderMaterial;
+  private heroCompanionStarCorona!: THREE.Sprite;
+  private heroCompanionStarCoronaMat!: THREE.SpriteMaterial;
   private heroSphereGeo!: THREE.SphereGeometry;
   private heroCloudGeo!: THREE.SphereGeometry;
   private heroRingGeo!: THREE.RingGeometry;
@@ -484,9 +561,11 @@ export class UniverseSceneController {
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.1;
-    this.renderer.setPixelRatio(
-      this.isSoftwareGl || this.isMobileActive ? 1 : Math.min(window.devicePixelRatio, 2)
-    );
+    const initDpr = this.getTargetBaseDpr();
+    this.appliedDpr = initDpr;
+    this.lastViewportW = width;
+    this.lastViewportH = height;
+    this.renderer.setPixelRatio(initDpr);
     this.renderer.setSize(width, height);
     this.renderer.setClearColor(0x04060b, 1);
 
@@ -602,9 +681,9 @@ export class UniverseSceneController {
 
     this.bloomPass = new UnrealBloomPass(
       new THREE.Vector2(width, height),
-      this.graphicsConfig.bloomStrength,
+      Math.min(1.45, this.graphicsConfig.bloomStrength * 1.0),
       0.44,
-      0.58
+      0.28
     );
     this.composer.addPass(this.bloomPass);
 
@@ -641,12 +720,48 @@ export class UniverseSceneController {
   }
 
   private buildDeepBackground(): void {
-    // Procedural FBM Deep Space Nebula Backdrop Dome
-    const domeGeo = new THREE.SphereGeometry(28000, 32, 20);
-    this.nebulaMat = createNebulaBackdropMaterial();
+    // One-shot 2048x1024 equirectangular bake of procedural nebula fBm (eliminates 8x 3D noise/pixel every frame)
+    if (!this.nebulaBakeTarget) {
+      const rt = new THREE.WebGLRenderTarget(2048, 1024, {
+        type: THREE.UnsignedByteType,
+        format: THREE.RGBAFormat,
+        minFilter: THREE.LinearFilter,
+        magFilter: THREE.LinearFilter,
+        depthBuffer: false,
+        stencilBuffer: false,
+      });
+      rt.texture.wrapS = THREE.RepeatWrapping;
+      rt.texture.wrapT = THREE.ClampToEdgeWrapping;
+      rt.texture.generateMipmaps = false;
+      rt.texture.colorSpace = THREE.NoColorSpace;
+
+      const bakeScene = new THREE.Scene();
+      const bakeCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+      const bakeGeo = new THREE.PlaneGeometry(2, 2);
+      const bakeMat = createNebulaBakeMaterial();
+      const bakeQuad = new THREE.Mesh(bakeGeo, bakeMat);
+      bakeScene.add(bakeQuad);
+
+      const prevTarget = this.renderer.getRenderTarget();
+      const prevAutoClear = this.renderer.autoClear;
+      this.renderer.setRenderTarget(rt);
+      this.renderer.autoClear = true;
+      this.renderer.render(bakeScene, bakeCam);
+      this.renderer.setRenderTarget(prevTarget);
+      this.renderer.autoClear = prevAutoClear;
+
+      bakeGeo.dispose();
+      bakeMat.dispose();
+      this.nebulaBakeTarget = rt;
+    }
+
+    // Camera-centered procedural deep-space nebula dome (depthTest/depthWrite OFF => zero Z-fighting or clipping!)
+    const domeGeo = new THREE.SphereGeometry(500, 32, 20);
+    this.nebulaMat = createNebulaBackdropMaterial(this.nebulaBakeTarget?.texture ?? null);
     this.nebulaMat.uniforms.uGravLenses.value = this.gravLensPosArr;
     this.nebulaMat.uniforms.uGravLensParams.value = this.gravLensParamArr;
     this.nebulaMesh = new THREE.Mesh(domeGeo, this.nebulaMat);
+    this.nebulaMesh.renderOrder = -1000;
     this.nebulaMesh.frustumCulled = false;
     this.backgroundGroup.add(this.nebulaMesh);
 
@@ -658,18 +773,29 @@ export class UniverseSceneController {
     const flags = new Float32Array(bgCount * 3);
 
     for (let i = 0; i < bgCount; i += 1) {
-      const r = 11500 + Math.random() * 6500;
+      const r = 280 + Math.random() * 160;
       const theta = Math.random() * Math.PI * 2;
       const phi = Math.acos(2 * Math.random() - 1);
       positions[i * 3] = r * Math.sin(phi) * Math.cos(theta);
       positions[i * 3 + 1] = r * Math.cos(phi);
       positions[i * 3 + 2] = r * Math.sin(phi) * Math.sin(theta);
 
-      colors[i * 3] = 0.74;
-      colors[i * 3 + 1] = 0.82;
-      colors[i * 3 + 2] = 0.98;
-      sizes[i] = 0.65 + Math.random() * 1.15;
-      temps[i] = 5500;
+      // Authentic IMF-weighted deep background star colors (crimson -> gold -> white -> sapphire -> violet-blue)
+      const cls = pickRandomSpectralClass('balanced');
+      const tempK = sampleTemperatureInClass(cls, Math.random());
+      const [r8, g8, b8] = temperatureToRgbBytes(tempK);
+      colors[i * 3] = r8 / 255;
+      colors[i * 3 + 1] = g8 / 255;
+      colors[i * 3 + 2] = b8 / 255;
+      sizes[i] =
+        cls === 'O'
+          ? 1.85
+          : cls === 'B'
+          ? 1.48
+          : cls === 'A'
+          ? 1.24
+          : 0.65 + Math.random() * 0.72;
+      temps[i] = tempK;
       flags[i * 3] = 0;
       flags[i * 3 + 1] = 0.1;
       flags[i * 3 + 2] = 0;
@@ -683,15 +809,19 @@ export class UniverseSceneController {
     geo.setAttribute('aFlags', new THREE.BufferAttribute(flags, 3));
 
     const mat = createCosmicParticleMaterial(1.85);
+    mat.depthTest = false;
+    mat.depthWrite = false;
     mat.uniforms.uPixelRatio.value = this.renderer.getPixelRatio();
-    mat.uniforms.uOpacity.value = 0.56;
-    mat.uniforms.uBrightness.value = 1.35;
+    mat.uniforms.uOpacity.value = 0.66;
+    mat.uniforms.uBrightness.value = 1.22;
     mat.uniforms.uDiffractionSpikes.value = 0.0;
+    mat.uniforms.uIsSkyLayer.value = 1.0;
     mat.uniforms.uGravLenses.value = this.gravLensPosArr;
     mat.uniforms.uGravLensParams.value = this.gravLensParamArr;
     this.bgStarsMat = mat;
 
     const pts = new THREE.Points(geo, mat);
+    pts.renderOrder = -999;
     pts.frustumCulled = false;
     this.backgroundGroup.add(pts);
   }
@@ -718,7 +848,8 @@ export class UniverseSceneController {
 
     this.allStarsMat = createCosmicParticleMaterial(1.0);
     this.allStarsMat.uniforms.uPixelRatio.value = this.renderer.getPixelRatio();
-    this.allStarsMat.uniforms.uOpacity.value = 1.0;
+    this.allStarsMat.uniforms.uOpacity.value = 0.94;
+    this.allStarsMat.uniforms.uBrightness.value = 3.45;
     this.allStarsMat.uniforms.uGravLenses.value = this.gravLensPosArr;
     this.allStarsMat.uniforms.uGravLensParams.value = this.gravLensParamArr;
 
@@ -819,36 +950,7 @@ export class UniverseSceneController {
   }
 
   private buildMobileImpostorLayer(): void {
-    this.impostorAtlas = createGalaxyImpostorAtlas();
-    this.mobileImpostorGeo = new THREE.BufferGeometry();
-
-    const posAttr = new THREE.BufferAttribute(new Float32Array(MAX_MOBILE_IMPOSTORS * 3), 3);
-    posAttr.setUsage(THREE.DynamicDrawUsage);
-    const colAttr = new THREE.BufferAttribute(new Float32Array(MAX_MOBILE_IMPOSTORS * 3), 3);
-    colAttr.setUsage(THREE.DynamicDrawUsage);
-    const paramsAttr = new THREE.BufferAttribute(new Float32Array(MAX_MOBILE_IMPOSTORS * 4), 4);
-    paramsAttr.setUsage(THREE.DynamicDrawUsage);
-    const tiltAttr = new THREE.BufferAttribute(new Float32Array(MAX_MOBILE_IMPOSTORS * 3), 3);
-    tiltAttr.setUsage(THREE.DynamicDrawUsage);
-    const tiltArr = tiltAttr.array as Float32Array;
-    for (let i = 0; i < MAX_MOBILE_IMPOSTORS; i += 1) {
-      tiltArr[i * 3 + 1] = 1.0;
-    }
-
-    this.mobileImpostorGeo.setAttribute('position', posAttr);
-    this.mobileImpostorGeo.setAttribute('color', colAttr);
-    this.mobileImpostorGeo.setAttribute('aGalParams', paramsAttr);
-    this.mobileImpostorGeo.setAttribute('aGalTilt', tiltAttr);
-    this.mobileImpostorGeo.setDrawRange(0, 0);
-
-    this.mobileImpostorMat = createMobileImpostorMaterial(this.impostorAtlas);
-    this.mobileImpostorMat.uniforms.uGravLenses.value = this.gravLensPosArr;
-    this.mobileImpostorMat.uniforms.uGravLensParams.value = this.gravLensParamArr;
-    this.mobileImpostorPoints = new THREE.Points(this.mobileImpostorGeo, this.mobileImpostorMat);
-    this.mobileImpostorPoints.frustumCulled = false;
-    this.mobileImpostorPoints.visible = false;
-    this.scene.add(this.mobileImpostorPoints);
-
+    // 2D galaxy impostor atlas REMOVED: mobile now renders real individual GPU stars everywhere (<= 360k).
     // Lightweight Gravitational Lensing Einstein Ring Pool for Mobile Mode
     for (let i = 0; i < MAX_POST_LENSES; i += 1) {
       const mat = createLensingRingMaterial();
@@ -930,12 +1032,12 @@ export class UniverseSceneController {
   }
 
   private buildSelectionRing(): void {
-    const geo = new THREE.RingGeometry(1.15, 1.32, 48);
+    const geo = new THREE.RingGeometry(1.06, 1.095, 64);
     const mat = new THREE.MeshBasicMaterial({
       color: 0x38bdf8,
       side: THREE.DoubleSide,
       transparent: true,
-      opacity: 0.92,
+      opacity: 0.52,
       depthWrite: false,
     });
     this.selectionRing = new THREE.Mesh(geo, mat);
@@ -992,13 +1094,59 @@ export class UniverseSceneController {
     this.heroRingMesh.renderOrder = 4;
     this.heroRingMesh.frustumCulled = false;
 
-    this.heroPlanetGroup.add(
+    this.heroPlanetTiltPivot.add(
       this.heroTerrainMesh,
       this.heroCloudMesh,
-      this.heroAtmoLimbMesh,
-      this.heroSkyDomeMesh,
       this.heroRingMesh
     );
+
+    this.heroPlanetGroup.add(
+      this.heroPlanetTiltPivot,
+      this.heroAtmoLimbMesh,
+      this.heroSkyDomeMesh
+    );
+
+    // Origin-centered host star & binary companion beacons rendered in real orbital direction with crisp corona
+    const hostStarGeo = new THREE.SphereGeometry(1, 32, 24);
+    this.heroHostStarMat = createStarSurfaceMaterial('#FFF4D6');
+    this.heroHostStarMesh = new THREE.Mesh(hostStarGeo, this.heroHostStarMat);
+    this.heroHostStarMesh.frustumCulled = false;
+    this.heroHostStarMesh.renderOrder = -2;
+    this.heroHostStarCoronaMat = new THREE.SpriteMaterial({
+      map: this.glowTexture,
+      color: 0xfff4d6,
+      transparent: true,
+      opacity: 0.92,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      depthTest: true,
+    });
+    this.heroHostStarCorona = new THREE.Sprite(this.heroHostStarCoronaMat);
+    this.heroHostStarCorona.frustumCulled = false;
+    this.heroHostStarCorona.renderOrder = -1;
+    this.heroHostStarGroup.add(this.heroHostStarMesh, this.heroHostStarCorona);
+    this.heroHostStarGroup.visible = false;
+    this.heroScene.add(this.heroHostStarGroup);
+
+    this.heroCompanionStarMat = createStarSurfaceMaterial('#FFE1B8');
+    this.heroCompanionStarMesh = new THREE.Mesh(hostStarGeo, this.heroCompanionStarMat);
+    this.heroCompanionStarMesh.frustumCulled = false;
+    this.heroCompanionStarMesh.renderOrder = -2;
+    this.heroCompanionStarCoronaMat = new THREE.SpriteMaterial({
+      map: this.glowTexture,
+      color: 0xffe1b8,
+      transparent: true,
+      opacity: 0.85,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      depthTest: true,
+    });
+    this.heroCompanionStarCorona = new THREE.Sprite(this.heroCompanionStarCoronaMat);
+    this.heroCompanionStarCorona.frustumCulled = false;
+    this.heroCompanionStarCorona.renderOrder = -1;
+    this.heroCompanionStarGroup.add(this.heroCompanionStarMesh, this.heroCompanionStarCorona);
+    this.heroCompanionStarGroup.visible = false;
+    this.heroScene.add(this.heroCompanionStarGroup);
 
     // Initialize Magnetosphere & Dual-Pole Aurora Oval Rig (planet_orbit ONLY)
     this.heroAuroraNorthMat = createPlanetAuroraMaterial();
@@ -1591,18 +1739,51 @@ export class UniverseSceneController {
     this.darkMatterLines.visible = enabled;
   }
 
+  private getTargetBaseDpr(): number {
+    if (this.isSoftwareGl || this.isMobileActive) return 1;
+    const cap = getQualityDprCap(this.graphicsConfig.qualityPreset);
+    return Math.min(window.devicePixelRatio || 1, cap);
+  }
+
+  private applyEffectivePixelRatio(dpr: number): void {
+    const safeDpr = THREE.MathUtils.clamp(dpr, 0.65, 2.0);
+    if (Math.abs(safeDpr - this.appliedDpr) < 0.04) return;
+    this.appliedDpr = safeDpr;
+    this.renderer.setPixelRatio(safeDpr);
+    this.renderer.setSize(this.lastViewportW, this.lastViewportH, false);
+    if (this.composer) {
+      this.composer.setPixelRatio(safeDpr);
+    }
+    this.allStarsMat.uniforms.uPixelRatio.value = safeDpr;
+    this.gpuGalaxyMat.uniforms.uPixelRatio.value = safeDpr;
+    this.spiralDustMat.uniforms.uPixelRatio.value = safeDpr;
+    if (this.planetBeaconMat) {
+      this.planetBeaconMat.uniforms.uPixelRatio.value = safeDpr;
+    }
+  }
+
   public setGraphicsConfig(config: GraphicsConfig): void {
     const prevMobile = this.isMobileActive;
+    const prevPreset = this.graphicsConfig.qualityPreset;
+    const prevDynRes = this.graphicsConfig.dynamicResolution !== false;
     this.graphicsConfig = { ...config };
     this.isMobileActive = this.computeIsMobileEffective();
     this.engine.isMobileActive = this.isMobileActive;
 
-    if (prevMobile !== this.isMobileActive) {
-      this.renderer.setPixelRatio(
-        this.isSoftwareGl || this.isMobileActive ? 1 : Math.min(window.devicePixelRatio, 2)
-      );
+    const nextDynRes = this.graphicsConfig.dynamicResolution !== false;
+    if (
+      prevMobile !== this.isMobileActive ||
+      prevPreset !== this.graphicsConfig.qualityPreset ||
+      prevDynRes !== nextDynRes
+    ) {
+      this.dynamicResScale = 1.0;
+      if (!this.adViewportOverride) {
+        this.applyEffectivePixelRatio(this.getTargetBaseDpr());
+      }
       this.engine.renderDirty = true;
-      this.engine.gpuPoolDirty = true;
+      if (prevMobile !== this.isMobileActive) {
+        this.engine.gpuPoolDirty = true;
+      }
     }
 
     this.applyGraphicsStateToPipeline();
@@ -1611,6 +1792,8 @@ export class UniverseSceneController {
 
   private applyGraphicsStateToPipeline(): void {
     const pr = this.renderer.getPixelRatio();
+    const exp = THREE.MathUtils.clamp(this.graphicsConfig.exposure ?? 1.1, 0.35, 2.4);
+    this.renderer.toneMappingExposure = exp;
     const haloScale = this.graphicsConfig.bloomEnabled ? 1.0 : 0.48;
     this.allStarsMat.uniforms.uPixelRatio.value = pr;
     this.allStarsMat.uniforms.uDiffractionSpikes.value =
@@ -1621,7 +1804,6 @@ export class UniverseSceneController {
       this.graphicsConfig.diffractionSpikes && !this.isMobileActive ? 1.0 : 0.0;
     this.gpuGalaxyMat.uniforms.uHaloScale.value = haloScale;
     this.spiralDustMat.uniforms.uPixelRatio.value = pr;
-    this.mobileImpostorMat.uniforms.uPixelRatio.value = pr;
 
     this.nebulaMesh.visible = this.graphicsConfig.nebulaBackdrop;
     const lensEnabledVal = this.graphicsConfig.gravitationalLensing ? 1.0 : 0.0;
@@ -1631,24 +1813,23 @@ export class UniverseSceneController {
     this.allStarsMat.uniforms.uGravLensEnabled.value = lensEnabledVal;
     this.gpuGalaxyMat.uniforms.uGravLensEnabled.value = lensEnabledVal;
     this.spiralDustMat.uniforms.uGravLensEnabled.value = lensEnabledVal;
-    this.mobileImpostorMat.uniforms.uGravLensEnabled.value = lensEnabledVal;
     this.allStarsMat.uniforms.uFalseColorMode.value = falseColorVal;
     this.gpuGalaxyMat.uniforms.uFalseColorMode.value = falseColorVal;
     this.spiralDustMat.uniforms.uFalseColorMode.value = falseColorVal;
-    this.mobileImpostorMat.uniforms.uFalseColorMode.value = falseColorVal;
     this.bgStarsMat.uniforms.uFalseColorMode.value = falseColorVal;
     this.nebulaMat.uniforms.uFalseColorMode.value = falseColorVal;
 
-    // Desktop GPU 2M Hybrid vs Mobile 2D Impostor + 3D 56K Hybrid
-    this.gpuGalaxyPoints.visible = !this.isMobileActive || this.gpuActiveStarDrawCount > 0;
+    // Unified real individual GPU stars everywhere (NO 2D galaxy impostor sprites!)
+    this.gpuGalaxyPoints.visible = true;
     this.spiralDustPoints.visible = !this.isMobileActive && this.graphicsConfig.dustLanesEnabled;
-    this.mobileImpostorPoints.visible = this.isMobileActive;
     this.mobileLensGroup.visible =
       this.isMobileActive && this.graphicsConfig.gravitationalLensing;
 
     if (this.bloomPass) {
       this.bloomPass.enabled = !this.isMobileActive && this.graphicsConfig.bloomEnabled;
-      this.bloomPass.strength = this.graphicsConfig.bloomStrength;
+      this.bloomPass.strength = Math.min(1.45, this.graphicsConfig.bloomStrength * 1.0);
+      this.bloomPass.radius = 0.44;
+      this.bloomPass.threshold = 0.28;
     }
     if (this.lensingPass) {
       this.lensingPass.enabled = !this.isMobileActive && this.graphicsConfig.gravitationalLensing;
@@ -1667,7 +1848,6 @@ export class UniverseSceneController {
     this.allStarsMat.uniforms.uWavelengthMask.value = this.wavelengthMask;
     this.gpuGalaxyMat.uniforms.uWavelengthMask.value = this.wavelengthMask;
     this.spiralDustMat.uniforms.uWavelengthMask.value = this.wavelengthMask;
-    this.mobileImpostorMat.uniforms.uWavelengthMask.value = this.wavelengthMask;
     this.bgStarsMat.uniforms.uWavelengthMask.value = this.wavelengthMask;
     this.nebulaMat.uniforms.uWavelengthMask.value = this.wavelengthMask;
 
@@ -1772,7 +1952,7 @@ export class UniverseSceneController {
       this.camera.fov = 52;
       this.camera.updateProjectionMatrix();
     }
-    this.controls.enabled = true;
+    this.controls.enabled = !this.adDirectorActive;
     const approachScale = planet.approachDistanceScale ?? DEFAULT_APPROACH_DISTANCE_SCALE;
     this.controls.minDistance = planet.radius * approachScale;
     this.followSelectedId = null;
@@ -1850,13 +2030,15 @@ export class UniverseSceneController {
     this.hasLastTrackedPlanetPos = false;
     this.surfaceDragActive = false;
     this.heroPlanetGroup.visible = false;
+    this.heroHostStarGroup.visible = false;
+    this.heroCompanionStarGroup.visible = false;
 
     this.camera.up.set(0, 1, 0);
     if (this.camera.fov !== 52) {
       this.camera.fov = 52;
       this.camera.updateProjectionMatrix();
     }
-    this.controls.enabled = true;
+    this.controls.enabled = !this.adDirectorActive;
     this.controls.minDistance = MIN_CAMERA_DISTANCE;
     this.renderer.domElement.style.cursor = this.activeTool === 'paint' ? 'crosshair' : 'grab';
 
@@ -1948,8 +2130,376 @@ export class UniverseSceneController {
     this.controls.update();
   }
 
+  public getCanvasElement(): HTMLCanvasElement {
+    return this.renderer.domElement;
+  }
+
+  public setOnBeforeFrame(cb: ((deltaSec: number) => void) | null): void {
+    this.onBeforeFrame = cb;
+  }
+
+  public setOnFrameRendered(cb: ((deltaSec: number) => void) | null): void {
+    this.onFrameRendered = cb;
+  }
+
+  public setAdDirectorMode(active: boolean): void {
+    this.adDirectorActive = active;
+    if (active) {
+      this.followSelectedId = null;
+      this.flyTargetPos = null;
+      this.flyDistanceTarget = null;
+      this.controls.enabled = false;
+    } else if (this.engine.planetViewMode !== 'planet_surface') {
+      this.controls.enabled = true;
+    }
+  }
+
+  public setExternalRenderPaused(paused: boolean): void {
+    this.externalRenderPaused = paused;
+    this.lastFrameMs = performance.now();
+  }
+
+  /**
+   * Advances simulation by an exact fixed deltaSec and renders one complete full-quality frame
+   * using deterministic elapsedSec so offline video export is 100% locked to 30fps with zero stutter.
+   */
+  public renderDeterministicFrame(
+    deltaSec: number,
+    elapsedSec: number,
+    applyCameraForFrame?: () => void
+  ): void {
+    if (this.disposed) return;
+
+    this.engine.advance(deltaSec);
+
+    if (applyCameraForFrame) {
+      applyCameraForFrame();
+    }
+
+    if (this.engine.planetViewMode === 'planet_surface') {
+      const tracked = this.getTrackedPlanet();
+      if (tracked) {
+        const { star, planet } = tracked;
+        this.computePlanetWorldPos(star, planet, _planetPos);
+        const spin = planet.axialSpinAngle ?? 0;
+        _surfNormal.copy(this.surfaceLocalNormal).applyAxisAngle(_upAxis, spin).normalize();
+        const eyeRadius = planet.radius * 1.008;
+        this.camera.position.copy(_planetPos).addScaledVector(_surfNormal, eyeRadius);
+
+        _surfEast.crossVectors(_upAxis, _surfNormal);
+        if (_surfEast.lengthSq() < 1e-6) _surfEast.set(1, 0, 0);
+        _surfEast.normalize();
+        _surfNorth.crossVectors(_surfNormal, _surfEast).normalize();
+
+        const cosEl = Math.cos(this.surfaceElevationRad);
+        const sinEl = Math.sin(this.surfaceElevationRad);
+        _surfLook
+          .set(0, 0, 0)
+          .addScaledVector(_surfNorth, cosEl * Math.cos(this.surfaceAzimuthRad))
+          .addScaledVector(_surfEast, cosEl * Math.sin(this.surfaceAzimuthRad))
+          .addScaledVector(_surfNormal, sinEl)
+          .normalize();
+
+        this.camera.up.copy(_surfNormal);
+        this.controls.target
+          .copy(this.camera.position)
+          .addScaledVector(_surfLook, Math.max(0.002, planet.radius * 1.5));
+        this.camera.lookAt(this.controls.target);
+
+        this.engine.surfaceAltitudeKm = Math.round((eyeRadius / planet.radius - 1) * 6371);
+        this.engine.surfaceAzimuthDeg = THREE.MathUtils.radToDeg(this.surfaceAzimuthRad);
+        this.engine.surfaceElevationDeg = THREE.MathUtils.radToDeg(this.surfaceElevationRad);
+      }
+    }
+
+    const camDist = this.camera.position.distanceTo(this.controls.target);
+    this.engine.cameraDistance = camDist;
+    this.engine.cameraTarget = [
+      this.controls.target.x,
+      this.controls.target.y,
+      this.controls.target.z,
+    ];
+
+    this.syncSceneFromEngine(camDist, elapsedSec);
+
+    if (this.composer && !this.isSoftwareGl && !this.isMobileActive) {
+      this.composer.render();
+    } else {
+      this.renderer.render(this.scene, this.camera);
+    }
+
+    if (this.heroPlanetGroup.visible) {
+      const prevAutoClear = this.renderer.autoClear;
+      this.renderer.autoClear = false;
+      this.renderer.clearDepth();
+      this.renderer.render(this.heroScene, this.heroCamera);
+      this.renderer.autoClear = prevAutoClear;
+    }
+  }
+
+  public setAdCameraPose(pose: {
+    target: [number, number, number];
+    distance: number;
+    azimuthRad: number;
+    elevationRad: number;
+    fov?: number;
+  }): void {
+    const cosEl = Math.cos(pose.elevationRad);
+    const sinEl = Math.sin(pose.elevationRad);
+    this.controls.target.set(pose.target[0], pose.target[1], pose.target[2]);
+    this.camera.up.set(0, 1, 0);
+    this.camera.position.set(
+      pose.target[0] + pose.distance * cosEl * Math.cos(pose.azimuthRad),
+      pose.target[1] + pose.distance * sinEl,
+      pose.target[2] + pose.distance * cosEl * Math.sin(pose.azimuthRad)
+    );
+    this.camera.lookAt(this.controls.target);
+    if (pose.fov !== undefined && Math.abs(this.camera.fov - pose.fov) > 0.05) {
+      this.camera.fov = pose.fov;
+      this.camera.updateProjectionMatrix();
+    }
+    this.followSelectedId = null;
+    this.flyTargetPos = null;
+    this.flyDistanceTarget = null;
+  }
+
+  public setAdPlanetOrbitPose(
+    distanceScale: number,
+    azimuthRad: number,
+    elevationRad: number,
+    fov?: number
+  ): void {
+    const tracked = this.getTrackedPlanet();
+    if (!tracked) return;
+    const { star, planet } = tracked;
+    this.computePlanetWorldPos(star, planet, _planetPos);
+    const dist = Math.max(planet.radius * 1.12, planet.radius * distanceScale);
+    const cosEl = Math.cos(elevationRad);
+    const sinEl = Math.sin(elevationRad);
+    this.controls.target.copy(_planetPos);
+    this.camera.up.set(0, 1, 0);
+    this.camera.position.set(
+      _planetPos.x + dist * cosEl * Math.cos(azimuthRad),
+      _planetPos.y + dist * sinEl,
+      _planetPos.z + dist * cosEl * Math.sin(azimuthRad)
+    );
+    this.camera.lookAt(_planetPos);
+    if (fov !== undefined && Math.abs(this.camera.fov - fov) > 0.05) {
+      this.camera.fov = fov;
+      this.camera.updateProjectionMatrix();
+    }
+    this.lastTrackedPlanetPos.copy(_planetPos);
+    this.hasLastTrackedPlanetPos = true;
+    this.flyTargetPos = null;
+    this.flyDistanceTarget = null;
+  }
+
+  public setAdSurfaceLook(azimuthRad: number, elevationRad: number, fov?: number): void {
+    this.surfaceAzimuthRad = azimuthRad;
+    this.surfaceElevationRad = THREE.MathUtils.clamp(
+      elevationRad,
+      THREE.MathUtils.degToRad(-8),
+      THREE.MathUtils.degToRad(84)
+    );
+    if (fov !== undefined && Math.abs(this.camera.fov - fov) > 0.05) {
+      this.surfaceFov = fov;
+      this.camera.fov = fov;
+      this.camera.updateProjectionMatrix();
+    }
+  }
+
+  /**
+   * Positions the surface observer on the planet's clear night/twilight belt
+   * so atmospheric haze stays minimal while the target galaxy arcs cleanly above the horizon.
+   * Returns the local azimuth/elevation angles pointing directly toward the galaxy.
+   */
+  public orientAdSurfaceForGalaxyView(
+    targetWorldPos: [number, number, number],
+    targetSunElev = -0.17,
+    targetGalaxySinEl = 0.46
+  ): { azimuthRad: number; elevationRad: number } {
+    const tracked = this.getTrackedPlanet();
+    if (!tracked) return { azimuthRad: 0, elevationRad: THREE.MathUtils.degToRad(28) };
+
+    const { star, planet } = tracked;
+    this.computePlanetWorldPos(star, planet, _planetPos);
+
+    _sunDir.set(star.x - _planetPos.x, star.y - _planetPos.y, star.z - _planetPos.z).normalize();
+    _surfLook
+      .set(
+        targetWorldPos[0] - _planetPos.x,
+        targetWorldPos[1] - _planetPos.y,
+        targetWorldPos[2] - _planetPos.z
+      )
+      .normalize();
+
+    const gDotS = _surfLook.dot(_sunDir);
+    _surfEast.copy(_sunDir).addScaledVector(_surfLook, -gDotS);
+    if (_surfEast.lengthSq() < 1e-4) {
+      _surfEast.crossVectors(_upAxis, _surfLook);
+      if (_surfEast.lengthSq() < 1e-4) _surfEast.set(1, 0, 0);
+    }
+    _surfEast.normalize();
+
+    // Orthogonal complement completing right-handed basis (G, S_perp, B)
+    _surfNorth.crossVectors(_surfLook, _surfEast).normalize();
+
+    const a = THREE.MathUtils.clamp(targetGalaxySinEl, 0.25, 0.68);
+    const sProj = Math.max(0.15, _surfEast.dot(_sunDir));
+    let b = (targetSunElev - a * gDotS) / sProj;
+    const maxB = Math.sqrt(Math.max(0.05, 0.94 - a * a));
+    b = THREE.MathUtils.clamp(b, -maxB, maxB);
+    const c = Math.sqrt(Math.max(0.02, 1 - a * a - b * b));
+
+    // Pick sign of c that keeps observer off extreme poles for a flattering horizon line
+    const nPosY = a * _surfLook.y + b * _surfEast.y + c * _surfNorth.y;
+    const nNegY = a * _surfLook.y + b * _surfEast.y - c * _surfNorth.y;
+    const signC = Math.abs(nPosY) <= Math.abs(nNegY) ? c : -c;
+
+    _surfNormal
+      .set(0, 0, 0)
+      .addScaledVector(_surfLook, a)
+      .addScaledVector(_surfEast, b)
+      .addScaledVector(_surfNorth, signC)
+      .normalize();
+
+    const spin = planet.axialSpinAngle ?? 0;
+    this.surfaceLocalNormal.copy(_surfNormal).applyAxisAngle(_upAxis, -spin).normalize();
+
+    _surfEast.crossVectors(_upAxis, _surfNormal);
+    if (_surfEast.lengthSq() < 1e-6) _surfEast.set(1, 0, 0);
+    _surfEast.normalize();
+    _surfNorth.crossVectors(_surfNormal, _surfEast).normalize();
+
+    const gN = _surfLook.dot(_surfNorth);
+    const gE = _surfLook.dot(_surfEast);
+    const gUp = THREE.MathUtils.clamp(_surfLook.dot(_surfNormal), -1, 1);
+
+    const azimuthRad = Math.atan2(gE, gN);
+    const elevationRad = Math.asin(gUp);
+    this.surfaceAzimuthRad = azimuthRad;
+    this.surfaceElevationRad = elevationRad;
+    return { azimuthRad, elevationRad };
+  }
+
+  public setAdViewportOverride(width: number, height: number): void {
+    const w = Math.max(2, Math.floor(width / 2) * 2);
+    const h = Math.max(2, Math.floor(height / 2) * 2);
+    this.adViewportOverride = { width: w, height: h };
+    this.applyViewportDimensions(w, h, 1);
+  }
+
+  public clearAdViewportOverride(): void {
+    if (!this.adViewportOverride) return;
+    this.adViewportOverride = null;
+    this.handleResize();
+  }
+
+  private applyViewportDimensions(width: number, height: number, dprOverride?: number): void {
+    const safeW = Math.max(1, width);
+    const safeH = Math.max(1, height);
+    this.lastViewportW = safeW;
+    this.lastViewportH = safeH;
+    this.camera.aspect = safeW / safeH;
+    this.camera.updateProjectionMatrix();
+    if (this.heroCamera) {
+      this.heroCamera.aspect = safeW / safeH;
+      this.heroCamera.updateProjectionMatrix();
+    }
+    const baseDpr = this.getTargetBaseDpr();
+    const dpr =
+      dprOverride !== undefined
+        ? dprOverride
+        : THREE.MathUtils.clamp(baseDpr * this.dynamicResScale, 0.65, 2.0);
+    this.appliedDpr = dpr;
+    this.renderer.setPixelRatio(dpr);
+    this.renderer.setSize(safeW, safeH, !this.adViewportOverride);
+    if (this.composer) {
+      this.composer.setSize(safeW, safeH);
+      this.composer.setPixelRatio(dpr);
+    }
+    if (this.bloomPass) this.bloomPass.resolution.set(safeW, safeH);
+    if (this.lensingPass) {
+      this.lensingPass.uniforms.uAspect.value = safeW / safeH;
+    }
+    if (this.planetBeaconMat) {
+      this.planetBeaconMat.uniforms.uPixelRatio.value = dpr;
+    }
+    this.applyGraphicsStateToPipeline();
+  }
+
+  public getCameraPoseSnapshot(): {
+    target: [number, number, number];
+    position: [number, number, number];
+    fov: number;
+    planetViewMode: PlanetViewMode;
+    trackedStarId: string | null;
+    trackedPlanetId: string | null;
+    orbitalAutoTour: boolean;
+    showMagneticFieldLines: boolean;
+    showMagnetotail: boolean;
+    showAurora: boolean;
+  } {
+    return {
+      target: [this.controls.target.x, this.controls.target.y, this.controls.target.z],
+      position: [this.camera.position.x, this.camera.position.y, this.camera.position.z],
+      fov: this.camera.fov,
+      planetViewMode: this.engine.planetViewMode,
+      trackedStarId: this.trackedPlanetStarId,
+      trackedPlanetId: this.trackedPlanetId,
+      orbitalAutoTour: this.engine.orbitalAutoTour,
+      showMagneticFieldLines: this.engine.showMagneticFieldLines,
+      showMagnetotail: this.engine.showMagnetotail,
+      showAurora: this.engine.showAurora,
+    };
+  }
+
+  public restoreCameraPoseSnapshot(snap: {
+    target: [number, number, number];
+    position: [number, number, number];
+    fov: number;
+    planetViewMode: PlanetViewMode;
+    trackedStarId: string | null;
+    trackedPlanetId: string | null;
+    orbitalAutoTour: boolean;
+    showMagneticFieldLines: boolean;
+    showMagnetotail: boolean;
+    showAurora: boolean;
+  }): void {
+    this.engine.showMagneticFieldLines = snap.showMagneticFieldLines;
+    this.engine.showMagnetotail = snap.showMagnetotail;
+    this.engine.showAurora = snap.showAurora;
+
+    if (snap.planetViewMode === 'planet_orbit' && snap.trackedStarId && snap.trackedPlanetId) {
+      this.enterPlanetOrbit(snap.trackedStarId, snap.trackedPlanetId);
+      this.engine.orbitalAutoTour = snap.orbitalAutoTour;
+    } else if (snap.planetViewMode === 'planet_surface' && snap.trackedStarId && snap.trackedPlanetId) {
+      this.enterPlanetSurface(snap.trackedStarId, snap.trackedPlanetId);
+    } else {
+      if (this.engine.planetViewMode !== 'none') {
+        this.exitPlanetView(false);
+      }
+      this.controls.target.set(snap.target[0], snap.target[1], snap.target[2]);
+      this.camera.position.set(snap.position[0], snap.position[1], snap.position[2]);
+      this.camera.up.set(0, 1, 0);
+      this.camera.fov = snap.fov;
+      this.camera.updateProjectionMatrix();
+      this.controls.enabled = true;
+      this.controls.update();
+    }
+    this.emitTelemetryNow();
+  }
+
   private handleResize = (): void => {
     if (this.disposed) return;
+    if (this.adViewportOverride) {
+      this.applyViewportDimensions(
+        this.adViewportOverride.width,
+        this.adViewportOverride.height,
+        1
+      );
+      return;
+    }
     const width = Math.max(1, this.container.clientWidth);
     const height = Math.max(1, this.container.clientHeight);
 
@@ -1962,35 +2512,47 @@ export class UniverseSceneController {
       this.engine.gpuPoolDirty = true;
     }
 
-    this.camera.aspect = width / height;
-    this.camera.updateProjectionMatrix();
-    if (this.heroCamera) {
-      this.heroCamera.aspect = width / height;
-      this.heroCamera.updateProjectionMatrix();
-    }
-    const dpr = this.isSoftwareGl || this.isMobileActive ? 1 : Math.min(window.devicePixelRatio, 2);
-    this.renderer.setPixelRatio(dpr);
-    this.renderer.setSize(width, height);
-    if (this.composer) {
-      this.composer.setSize(width, height);
-      this.composer.setPixelRatio(dpr);
-    }
-    if (this.bloomPass) this.bloomPass.resolution.set(width, height);
-    if (this.lensingPass) {
-      this.lensingPass.uniforms.uAspect.value = width / height;
-    }
-    if (this.planetBeaconMat) {
-      this.planetBeaconMat.uniforms.uPixelRatio.value = dpr;
-    }
-    this.applyGraphicsStateToPipeline();
+    this.applyViewportDimensions(width, height);
   };
 
   private startLoop(): void {
     const tick = () => {
       if (this.disposed) return;
+      if (this.externalRenderPaused) {
+        this.lastFrameMs = performance.now();
+        this.frameId = window.setTimeout(tick, 40);
+        return;
+      }
       const now = performance.now();
-      const delta = Math.min(0.05, (now - this.lastFrameMs) / 1000);
+      const rawMs = now - this.lastFrameMs;
+      const delta = Math.min(0.05, rawMs / 1000);
       this.lastFrameMs = now;
+      if (rawMs > 0 && rawMs < 250) {
+        this.emaFrameMs = this.emaFrameMs * 0.9 + rawMs * 0.1;
+      }
+
+      if (
+        !this.isSoftwareGl &&
+        !this.isMobileActive &&
+        !this.adViewportOverride &&
+        this.graphicsConfig.dynamicResolution !== false &&
+        now - this.lastDynamicResAdjustMs > 400
+      ) {
+        let nextScale = this.dynamicResScale;
+        if (this.isOrbitDragging || this.surfaceDragActive) {
+          const dragCap = this.emaFrameMs > 22 ? 0.68 : 0.78;
+          nextScale = Math.min(this.dynamicResScale, dragCap);
+        } else if (this.emaFrameMs > 25) {
+          nextScale = Math.max(0.65, this.dynamicResScale - 0.12);
+        } else if (this.emaFrameMs < 17.5) {
+          nextScale = Math.min(1.0, this.dynamicResScale + 0.1);
+        }
+        if (Math.abs(nextScale - this.dynamicResScale) >= 0.04) {
+          this.dynamicResScale = nextScale;
+          this.lastDynamicResAdjustMs = now;
+          this.applyEffectivePixelRatio(this.getTargetBaseDpr() * this.dynamicResScale);
+        }
+      }
 
       this.engine.advance(delta);
 
@@ -2077,10 +2639,12 @@ export class UniverseSceneController {
                 .applyAxisAngle(_upAxis, delta * 0.16);
               this.camera.position.copy(this.controls.target).add(_vec3A);
             }
-            this.controls.update();
+            if (!this.adDirectorActive) {
+              this.controls.update();
+            }
           }
         }
-      } else {
+      } else if (!this.adDirectorActive) {
         if (this.followSelectedId) {
           const info = this.engine.getInspectedObject();
           if (info && info.id === this.followSelectedId) {
@@ -2116,6 +2680,10 @@ export class UniverseSceneController {
         this.controls.update();
       }
 
+      if (this.onBeforeFrame) {
+        this.onBeforeFrame(delta);
+      }
+
       const camDist = this.camera.position.distanceTo(this.controls.target);
       this.engine.cameraDistance = camDist;
       this.engine.cameraTarget = [
@@ -2140,7 +2708,11 @@ export class UniverseSceneController {
         this.renderer.autoClear = prevAutoClear;
       }
 
-      if (now - this.lastTelemetryEmitMs > 60) {
+      if (this.onFrameRendered) {
+        this.onFrameRendered(delta);
+      }
+
+      if (!this.adDirectorActive && now - this.lastTelemetryEmitMs > 60) {
         this.lastTelemetryEmitMs = now;
         this.onTelemetry(this.engine.getTelemetry());
       }
@@ -2214,10 +2786,15 @@ export class UniverseSceneController {
 
       const morphResolved = resolveGalaxyMorphology(g);
       const morphDef = getMorphologyDefaults(morphResolved, g.seed ?? hashString32(g.id));
+      const ageGyr =
+        g.formationAgeGyr ??
+        getDefaultGalaxyFormationAgeGyr(morphResolved, g.seed ?? hashString32(g.id));
+      const ageNorm = Math.max(0, Math.min(1, ageGyr / 13.5));
+      const mergerProg = Math.max(0, Math.min(0.999, g.mergerProgress ?? 0));
       this.galTexDData[o] = encodeGalaxyMorphCode(morphResolved);
       this.galTexDData[o + 1] = g.spiralArms ?? morphDef.spiralArms;
       this.galTexDData[o + 2] = g.pitchAngle ?? morphDef.pitchAngle;
-      this.galTexDData[o + 3] = g.mergerProgress ?? 0;
+      this.galTexDData[o + 3] = Math.round(ageNorm * 255) * 2.0 + mergerProg;
     }
     this.galTexA.needsUpdate = true;
     this.galTexB.needsUpdate = true;
@@ -2276,221 +2853,363 @@ export class UniverseSceneController {
     this.engine.virtualMaskDirty = false;
   }
 
-  private rebuildGpuGalaxyStarPool(camDist: number, mobileMode: boolean): void {
-    const galaxies = this.engine.galaxies;
-    const gCount = Math.min(galaxies.length, MAX_GALAXY_TEXTURES);
-    this.gpuGalAllocMap.clear();
-    this.galIdToIdx.clear();
-    this.hiddenSlotsByGalIdx.clear();
-    this.currentlyMaskedGpuVertices.length = 0;
-    this.mobile3dGalFade.clear();
-    this.gpuStreamJobs.length = 0;
-    this.gpuStreamJobIndex = 0;
-    this.gpuStreamJobLocalCursor = 0;
-    this.gpuStreamCursor = 0;
-    this.gpuStreamDustCursor = 0;
-    this.gpuStreamDone = true;
-
-    if (gCount === 0) {
-      this.gpuGalaxyGeo.setDrawRange(0, 0);
-      this.spiralDustGeo.setDrawRange(0, 0);
-      this.gpuActiveStarDrawCount = 0;
-      this.gpuGalaxyPoints.visible = !mobileMode;
-      this.engine.gpuPoolDirty = false;
-      return;
+  private ensureGpuWorkers(): Worker[] {
+    if (this.gpuWorkersDisabled || typeof Worker === 'undefined') {
+      return [];
     }
-
-    for (let i = 0; i < gCount; i += 1) {
-      this.galIdToIdx.set(galaxies[i].id, i);
+    if (this.gpuWorkers.length > 0) {
+      return this.gpuWorkers;
     }
-
-    const registerHiddenKey = (vKey: string) => {
-      const colonIdx = vKey.lastIndexOf(':');
-      if (colonIdx <= 0) return;
-      const gi = this.galIdToIdx.get(vKey.slice(0, colonIdx));
-      if (gi === undefined) return;
-      const slot = Number(vKey.slice(colonIdx + 1));
-      if (!Number.isFinite(slot)) return;
-      let set = this.hiddenSlotsByGalIdx.get(gi);
-      if (!set) {
-        set = new Set<number>();
-        this.hiddenSlotsByGalIdx.set(gi, set);
-      }
-      set.add(slot);
-    };
-    for (const vKey of this.engine.deletedVirtualKeys) registerHiddenKey(vKey);
-    for (const vKey of this.engine.persistentVirtualKeys) registerHiddenKey(vKey);
-    for (const vKey of this.engine.activeVirtualStarByKey.keys()) registerHiddenKey(vKey);
-
-    this.camera.updateMatrixWorld();
-    _projScreenMatrix.multiplyMatrices(
-      this.camera.projectionMatrix,
-      this.camera.matrixWorldInverse
-    );
-    _frustum.setFromProjectionMatrix(_projScreenMatrix);
-
-    const tx = this.controls.target.x;
-    const ty = this.controls.target.y;
-    const tz = this.controls.target.z;
-    const cx = this.camera.position.x;
-    const cy = this.camera.position.y;
-    const cz = this.camera.position.z;
-
-    const ranked: Array<{ idx: number; distCam: number; priority: number }> = [];
-    for (let i = 0; i < gCount; i += 1) {
-      const g = galaxies[i];
-      const dx = g.x - tx;
-      const dy = g.y - ty;
-      const dz = g.z - tz;
-      const distTargetSq = dx * dx + dy * dy + dz * dz;
-      const distCam = Math.hypot(g.x - cx, g.y - cy, g.z - cz);
-      const isInspected = g.id === this.engine.inspectedId;
-      const inFrustum =
-        distCam < g.radius * 2.4 || _frustum.containsPoint(_vec3A.set(g.x, g.y, g.z));
-      const isMajor = (g.visualStarCount ?? g.starCount) >= 95000;
-      const priority =
-        (isInspected ? 0 : inFrustum ? 0.32 : 1.48) *
-        (isMajor ? 0.34 : 1.0) *
-        (distTargetSq + 160);
-      ranked.push({ idx: i, distCam, priority });
-    }
-    ranked.sort((a, b) => a.priority - b.priority);
-
-    const maxPool = mobileMode
-      ? this.isSoftwareGl
-        ? 24000
-        : Math.min(this.gpuMaxPoolSize, MAX_MOBILE_GPU_STARS)
-      : this.gpuMaxPoolSize;
-
-    let plannedStars = 0;
-    for (let rIdx = 0; rIdx < ranked.length && plannedStars < maxPool; rIdx += 1) {
-      const { idx: gIdx, distCam } = ranked[rIdx];
-      const g = galaxies[gIdx];
-      const desiredTotal = Math.max(
-        100,
-        g.visualStarCount ?? (g.galaxyType === 'spiral' ? 55000 : 25000)
+    try {
+      const workerCount = Math.min(
+        4,
+        Math.max(2, (typeof navigator !== 'undefined' ? navigator.hardwareConcurrency || 4 : 4) - 1)
       );
-
-      let allocCount = 0;
-      if (mobileMode) {
-        const isInspected = g.id === this.engine.inspectedId;
-        if (rIdx >= 6 || (!isInspected && distCam > g.radius * 7.5 + 85 && camDist > 195)) {
-          continue;
-        }
-        if (rIdx === 0) allocCount = Math.min(desiredTotal, 24000);
-        else if (rIdx === 1) allocCount = Math.min(desiredTotal, 14000);
-        else allocCount = Math.min(desiredTotal, 4500);
-      } else if (this.isSoftwareGl) {
-        if (rIdx === 0) allocCount = Math.min(desiredTotal, 16000);
-        else if (rIdx === 1) allocCount = Math.min(desiredTotal, 9000);
-        else if (rIdx < 8) allocCount = Math.min(desiredTotal, 1800);
-        else if (rIdx < 48) allocCount = Math.min(desiredTotal, 250);
-        else if (rIdx < 160) allocCount = Math.min(desiredTotal, 36);
-        else break;
-      } else {
-        if (rIdx === 0) allocCount = Math.min(desiredTotal, 360000);
-        else if (rIdx === 1) allocCount = Math.min(desiredTotal, 220000);
-        else if (rIdx < 8) allocCount = Math.min(desiredTotal, 65000);
-        else if (rIdx < 32) allocCount = Math.min(desiredTotal, 14000);
-        else if (rIdx < 160) allocCount = Math.min(desiredTotal, 2200);
-        else if (rIdx < 1100) allocCount = Math.min(desiredTotal, 240);
-        else allocCount = Math.min(desiredTotal, 48);
+      for (let i = 0; i < workerCount; i += 1) {
+        const w = new Worker(new URL('./gpuStarPoolWorker.ts', import.meta.url), {
+          type: 'module',
+        });
+        w.onmessage = (ev: MessageEvent<WorkerBuildResponse | WorkerAuditResponse>) => {
+          const msg = ev.data;
+          if (msg && msg.type === 'audit') {
+            this.handleGpuAuditMessage(msg);
+          } else {
+            this.handleGpuWorkerMessage(msg as WorkerBuildResponse);
+          }
+        };
+        w.onerror = () => {
+          this.disableGpuWorkersAndFallback();
+        };
+        this.gpuWorkers.push(w);
       }
-
-      allocCount = Math.min(allocCount, maxPool - plannedStars);
-      if (allocCount <= 0) break;
-
-      if (mobileMode) {
-        const coverage = Math.min(1, allocCount / Math.max(400, Math.min(desiredTotal, 24000)));
-        this.mobile3dGalFade.set(gIdx, Math.max(0.18, 1.0 - coverage * 0.82));
-      }
-
-      let stride = 1;
-      let invStride = 1;
-      if (allocCount < desiredTotal) {
-        stride = Math.max(1, Math.floor(desiredTotal / Math.max(1, allocCount)));
-        if (stride % 2 === 0 && desiredTotal % 2 === 0) stride += 1;
-        while (gcdInt(stride, desiredTotal) !== 1) {
-          stride += 1;
-        }
-        stride = stride % desiredTotal || 1;
-        invStride = modInverse(stride, desiredTotal);
-      }
-
-      const morph = resolveGalaxyMorphology(g);
-      const hasDust =
-        morph === 'SA_grand' ||
-        morph === 'SA_flocculent' ||
-        morph === 'SB_barred' ||
-        morph === 'S0_lenticular';
-      const dustAlloc =
-        !mobileMode && hasDust && rIdx < 64
-          ? rIdx < 2
-            ? 4200
-            : rIdx < 8
-            ? 1200
-            : rIdx < 24
-            ? 360
-            : 120
-          : 0;
-
-      const galSeed = g.seed ?? hashString32(g.id);
-      const isMajor = isMajorGalaxy(g);
-      const clusters = isMajor ? getMajorGalaxyClusters(g) : [];
-
-      this.gpuGalAllocMap.set(gIdx, {
-        start: plannedStars,
-        count: allocCount,
-        stride,
-        invStride,
-        desiredTotal,
-      });
-
-      this.gpuStreamJobs.push({
-        gIdx,
-        rIdx,
-        galSeed,
-        isMajor,
-        clusters,
-        desiredTotal,
-        allocCount,
-        stride,
-        invStride,
-        dustAlloc,
-      });
-      plannedStars += allocCount;
-    }
-
-    this.gpuStreamDone = this.gpuStreamJobs.length === 0;
-    this.gpuActiveStarDrawCount = 0;
-    this.gpuGalaxyGeo.setDrawRange(0, 0);
-    this.spiralDustGeo.setDrawRange(0, 0);
-
-    // Synchronously upload fast frame-1 focal batch (<= 95k), then time-box stream remainder smoothly
-    if (!this.gpuStreamDone) {
-      const immediateBudget = mobileMode
-        ? maxPool
-        : this.isSoftwareGl
-        ? maxPool
-        : 95000;
-      this.stepGpuStreamChunk(immediateBudget, Infinity);
-    }
-
-    this.gpuGalaxyPoints.visible = !mobileMode || this.gpuActiveStarDrawCount > 0;
-    this.gpuLastAllocTarget.copy(this.controls.target);
-    this.gpuLastAllocCamDist = camDist;
-    this.gpuLastStreamStartMs = performance.now();
-    this.engine.gpuPoolDirty = false;
-    if (this.gpuStreamDone) {
-      this.engine.virtualMaskDirty = false;
+      return this.gpuWorkers;
+    } catch {
+      this.gpuWorkersDisabled = true;
+      return [];
     }
   }
 
-  private stepGpuStreamChunk(maxVertices: number, timeBudgetMs = 4.2): void {
-    if (this.gpuStreamDone || this.gpuStreamJobs.length === 0) return;
+  private disableGpuWorkersAndFallback(): void {
+    this.gpuWorkersDisabled = true;
+    for (const w of this.gpuWorkers) {
+      w.terminate();
+    }
+    this.gpuWorkers.length = 0;
+    this.gpuWorkerPending = 0;
+    this.gpuWorkerResults.length = 0;
 
-    const chunkStartMs = performance.now();
-    const galaxies = this.engine.galaxies;
+    if (!this.gpuStreamDone && this.gpuPendingJobs.length > 0) {
+      const jobs = this.gpuPendingJobs;
+      const allocMap = this.gpuPendingAllocMap ?? new Map();
+      const galIdToIdx = this.gpuPendingGalIdToIdx ?? new Map();
+      const mobile3dFade = this.gpuPendingMobile3dFade ?? new Map();
+      this.runSyncSinglePassBuild(
+        jobs,
+        allocMap,
+        galIdToIdx,
+        mobile3dFade,
+        this.gpuPendingPlannedStars,
+        this.gpuPendingPlannedDust,
+        this.gpuPendingMobileMode,
+        this.gpuPendingZoomBucket,
+        this.gpuPendingSignature,
+        this.gpuPendingHeroGalIdx
+      );
+    }
+  }
+
+  private handleGpuWorkerMessage(data: WorkerBuildResponse): void {
+    if (this.disposed) return;
+    if (!data || data.gen !== this.gpuWorkerBuildGen) {
+      return;
+    }
+    if (!data.ok) {
+      this.disableGpuWorkersAndFallback();
+      return;
+    }
+    for (let i = 0; i < data.jobResults.length; i += 1) {
+      this.gpuWorkerResults.push(data.jobResults[i]);
+    }
+    this.gpuWorkerPending -= 1;
+    if (this.gpuWorkerPending <= 0) {
+      this.commitGpuWorkerResults();
+    }
+  }
+
+  /**
+   * Public trigger for a 100% full-catalog CPU cross-validation sweep & partial auto-repair.
+   */
+  public runFullCrossValidation(manual = false): void {
+    if (this.disposed || this.auditLastJobs.length === 0 || this.gpuActiveStarDrawCount === 0) {
+      return;
+    }
+    this.authorityMode = manual
+      ? 'audit-focus'
+      : this.engine.starOverrides.size > 0
+      ? 'balanced'
+      : 'gpu-lead';
+
+    this.auditSweepId += 1;
+    const sweepId = this.auditSweepId;
+    this.auditStartMs = performance.now();
+    this.auditAccumAudited = 0;
+    this.auditAccumNan = 0;
+    this.auditAccumPos = 0;
+    this.auditAccumImf = 0;
+    this.auditAccumPlanetChecked = 0;
+    this.auditAccumPlanetsDetected = 0;
+    this.auditAccumFreeWorld = 0;
+    this.auditAccumCounts = { O: 0, B: 0, A: 0, F: 0, G: 0, K: 0, M: 0, BD: 0 };
+    this.auditAccumLargeTotal = 0;
+    this.auditAccumLargeOk = 0;
+    this.auditAccumExceptions = 0;
+
+    const posAttr = this.gpuGalaxyGeo.getAttribute('position') as THREE.BufferAttribute;
+    const colAttr = this.gpuGalaxyGeo.getAttribute('color') as THREE.BufferAttribute;
+    const orbitAttr = this.gpuGalaxyGeo.getAttribute('aGalOrbit') as THREE.BufferAttribute;
+    const propsAttr = this.gpuGalaxyGeo.getAttribute('aProps') as THREE.BufferAttribute;
+    const posArr = posAttr.array as Float32Array;
+    const colArr = colAttr.array as Uint8Array;
+    const orbitArr = orbitAttr.array as Float32Array;
+    const propsArr = propsAttr.array as Uint8Array;
+
+    const workers = this.isSoftwareGl ? [] : this.ensureGpuWorkers();
+    const totalSlots = this.gpuActiveStarDrawCount;
+
+    if (workers.length === 0) {
+      // Synchronous fallback audit when Web Workers are unavailable
+      const counts: ImfCounts = { O: 0, B: 0, A: 0, F: 0, G: 0, K: 0, M: 0, BD: 0 };
+      let nanF = 0;
+      let posF = 0;
+      let freeC = 0;
+      for (let i = 0; i < totalSlots; i += 1) {
+        const v3 = i * 3;
+        const v4 = i * 4;
+        if (!Number.isFinite(posArr[v3]) || !Number.isFinite(orbitArr[v4 + 2])) nanF += 1;
+        if (orbitArr[v4] < -1.5) freeC += 1;
+        else if (orbitArr[v4] < -0.5) posF += 1;
+        const t = orbitArr[v4 + 2];
+        if (t >= 30000) counts.O += 1;
+        else if (t >= 10000) counts.B += 1;
+        else if (t >= 7500) counts.A += 1;
+        else if (t >= 6000) counts.F += 1;
+        else if (t >= 5200) counts.G += 1;
+        else if (t >= 3700) counts.K += 1;
+        else if (t >= 2300) counts.M += 1;
+        else counts.BD += 1;
+      }
+      const bToO = counts.O > 0 ? counts.B / counts.O : counts.B;
+      const imfGlobalOk =
+        counts.B >= counts.O * 15 &&
+        counts.B < counts.A &&
+        counts.A < counts.F &&
+        counts.F < counts.G &&
+        counts.G < counts.K &&
+        counts.K < counts.M;
+      this.engine.crossValidationReport = {
+        mode: this.authorityMode,
+        totalSlots,
+        auditedSlots: totalSlots,
+        progressPct: 100,
+        nanFixed: nanF,
+        posFixed: posF,
+        imfFixed: 0,
+        planetChecked: 0,
+        planetsDetected: 0,
+        imfCounts: counts,
+        imfGlobalOk,
+        bToORatio: Number(bToO.toFixed(1)),
+        largeGalaxiesChecked: 0,
+        largeGalaxiesOk: 0,
+        smallOrOldExceptions: 0,
+        lastSweepMs: Math.round(performance.now() - this.auditStartMs),
+        lastCompletedAt: Date.now(),
+        freeWorldStarCount: freeC,
+      };
+      this.emitTelemetryNow();
+      return;
+    }
+
+    // Dispatch 100% of active GPU slots across parallel CPU worker pool in balanced slices
+    const buckets: WorkerAuditSlice[][] = Array.from({ length: workers.length }, () => []);
+    const bucketLoads = new Float64Array(workers.length);
+    for (let j = 0; j < this.auditLastJobs.length; j += 1) {
+      const job = this.auditLastJobs[j];
+      const start = job.starOffset;
+      const count = job.allocCount;
+      if (count <= 0 || start + count > this.gpuMaxPoolSize) continue;
+
+      let bestW = 0;
+      for (let w = 1; w < workers.length; w += 1) {
+        if (bucketLoads[w] < bucketLoads[bestW]) bestW = w;
+      }
+      buckets[bestW].push({
+        gIdx: job.gIdx,
+        galSeed: job.galSeed,
+        isMajor: job.isMajor,
+        clusters: job.clusters,
+        starOffset: start,
+        galaxy: job.galaxy,
+        pos: posArr.slice(start * 3, (start + count) * 3),
+        col: colArr.slice(start * 3, (start + count) * 3),
+        orbit: orbitArr.slice(start * 4, (start + count) * 4),
+        props: propsArr.slice(start * 4, (start + count) * 4),
+        slotIndices: this.gpuPoolSlotIndices.slice(start, start + count),
+        overrides: job.overrides,
+      });
+      bucketLoads[bestW] += count;
+    }
+
+    const active = buckets.filter((b) => b.length > 0);
+    this.auditPending = active.length;
+    for (let i = 0; i < active.length; i += 1) {
+      const transfers: Transferable[] = [];
+      for (let k = 0; k < active[i].length; k += 1) {
+        const sl = active[i][k];
+        transfers.push(
+          sl.pos.buffer,
+          sl.col.buffer,
+          sl.orbit.buffer,
+          sl.props.buffer,
+          sl.slotIndices.buffer
+        );
+      }
+      const req: WorkerAuditRequest = { type: 'audit', sweepId, slices: active[i] };
+      workers[i].postMessage(req, transfers);
+    }
+  }
+
+  private handleGpuAuditMessage(data: WorkerAuditResponse): void {
+    if (this.disposed || data.sweepId !== this.auditSweepId) return;
+
+    this.auditAccumAudited += data.auditedSlots;
+    this.auditAccumNan += data.nanFixed;
+    this.auditAccumPos += data.posFixed;
+    this.auditAccumImf += data.imfFixed;
+    this.auditAccumPlanetChecked += data.planetChecked;
+    this.auditAccumPlanetsDetected += data.planetsDetected;
+    this.auditAccumFreeWorld += data.freeWorldCount;
+
+    this.auditAccumCounts.O += data.imfCounts.O;
+    this.auditAccumCounts.B += data.imfCounts.B;
+    this.auditAccumCounts.A += data.imfCounts.A;
+    this.auditAccumCounts.F += data.imfCounts.F;
+    this.auditAccumCounts.G += data.imfCounts.G;
+    this.auditAccumCounts.K += data.imfCounts.K;
+    this.auditAccumCounts.M += data.imfCounts.M;
+    this.auditAccumCounts.BD += data.imfCounts.BD;
+
+    // Tiered IMF verification: strict on large non-ancient galaxies; small/quenched logged as exceptions
+    for (let i = 0; i < data.galaxyStats.length; i += 1) {
+      const gs = data.galaxyStats[i];
+      if (gs.total < 10000 || gs.ageGyr >= 8.5) {
+        this.auditAccumExceptions += 1;
+      } else {
+        this.auditAccumLargeTotal += 1;
+        const c = gs.counts;
+        const bRatioOk = c.O === 0 ? c.B > 0 : c.B / c.O >= 15;
+        if (bRatioOk && c.B < c.A && c.A < c.F && c.F < c.G && c.G < c.K && c.K < c.M) {
+          this.auditAccumLargeOk += 1;
+        }
+      }
+    }
+
+    // Partial addUpdateRange auto-repair upload for ONLY mismatched slots (zero drawRange reset!)
+    if (data.repairs.length > 0) {
+      const posAttr = this.gpuGalaxyGeo.getAttribute('position') as THREE.BufferAttribute;
+      const colAttr = this.gpuGalaxyGeo.getAttribute('color') as THREE.BufferAttribute;
+      const orbitAttr = this.gpuGalaxyGeo.getAttribute('aGalOrbit') as THREE.BufferAttribute;
+      const propsAttr = this.gpuGalaxyGeo.getAttribute('aProps') as THREE.BufferAttribute;
+      const posArr = posAttr.array as Float32Array;
+      const colArr = colAttr.array as Uint8Array;
+      const orbitArr = orbitAttr.array as Float32Array;
+      const propsArr = propsAttr.array as Uint8Array;
+      posAttr.clearUpdateRanges();
+      colAttr.clearUpdateRanges();
+      orbitAttr.clearUpdateRanges();
+      propsAttr.clearUpdateRanges();
+
+      for (let i = 0; i < data.repairs.length; i += 1) {
+        const rep = data.repairs[i];
+        const v = rep.vertIndex;
+        if (v < 0 || v >= this.gpuMaxPoolSize) continue;
+        const v3 = v * 3;
+        const v4 = v * 4;
+        posArr[v3] = rep.pos[0];
+        posArr[v3 + 1] = rep.pos[1];
+        posArr[v3 + 2] = rep.pos[2];
+        colArr[v3] = rep.col[0];
+        colArr[v3 + 1] = rep.col[1];
+        colArr[v3 + 2] = rep.col[2];
+        orbitArr[v4] = rep.orbit[0];
+        orbitArr[v4 + 1] = rep.orbit[1];
+        orbitArr[v4 + 2] = rep.orbit[2];
+        orbitArr[v4 + 3] = rep.orbit[3];
+        propsArr[v4] = rep.props[0];
+        propsArr[v4 + 1] = rep.props[1];
+        propsArr[v4 + 2] = rep.props[2];
+        propsArr[v4 + 3] = rep.props[3];
+        posAttr.addUpdateRange(v3, 3);
+        colAttr.addUpdateRange(v3, 3);
+        orbitAttr.addUpdateRange(v4, 4);
+        propsAttr.addUpdateRange(v4, 4);
+      }
+      posAttr.needsUpdate = true;
+      colAttr.needsUpdate = true;
+      orbitAttr.needsUpdate = true;
+      propsAttr.needsUpdate = true;
+    }
+
+    this.auditPending -= 1;
+    const totalSlots = Math.max(1, this.gpuActiveStarDrawCount);
+    const c = this.auditAccumCounts;
+    const bToORatio = c.O > 0 ? c.B / c.O : c.B;
+    const imfGlobalOk =
+      c.B >= c.O * 15 &&
+      c.B < c.A &&
+      c.A < c.F &&
+      c.F < c.G &&
+      c.G < c.K &&
+      c.K < c.M;
+
+    const totalFixed = this.auditAccumNan + this.auditAccumPos + this.auditAccumImf;
+    const errorRate = totalFixed / Math.max(1, this.auditAccumAudited);
+    if (errorRate > 0.001) {
+      this.authorityMode = 'audit-focus';
+    } else if (this.engine.starOverrides.size > 0) {
+      this.authorityMode = 'balanced';
+    } else if (this.auditPending <= 0) {
+      this.authorityMode = 'gpu-lead';
+    }
+
+    const report: CrossValidationReport = {
+      mode: this.authorityMode,
+      totalSlots: this.gpuActiveStarDrawCount,
+      auditedSlots: this.auditAccumAudited,
+      progressPct: Math.min(100, Math.round((this.auditAccumAudited / totalSlots) * 100)),
+      nanFixed: this.auditAccumNan,
+      posFixed: this.auditAccumPos,
+      imfFixed: this.auditAccumImf,
+      planetChecked: this.auditAccumPlanetChecked,
+      planetsDetected: this.auditAccumPlanetsDetected,
+      imfCounts: { ...c },
+      imfGlobalOk,
+      bToORatio: Number(bToORatio.toFixed(1)),
+      largeGalaxiesChecked: this.auditAccumLargeTotal,
+      largeGalaxiesOk: this.auditAccumLargeOk,
+      smallOrOldExceptions: this.auditAccumExceptions,
+      lastSweepMs: Math.round(performance.now() - this.auditStartMs),
+      lastCompletedAt: this.auditPending <= 0 ? Date.now() : 0,
+      freeWorldStarCount: this.auditAccumFreeWorld,
+    };
+    this.engine.crossValidationReport = report;
+    if (this.auditPending <= 0) {
+      this.emitTelemetryNow();
+    }
+  }
+
+  private commitGpuWorkerResults(): void {
+    const results = this.gpuWorkerResults;
     const posAttr = this.gpuGalaxyGeo.getAttribute('position') as THREE.BufferAttribute;
     const colAttr = this.gpuGalaxyGeo.getAttribute('color') as THREE.BufferAttribute;
     const orbitAttr = this.gpuGalaxyGeo.getAttribute('aGalOrbit') as THREE.BufferAttribute;
@@ -2512,39 +3231,180 @@ export class UniverseSceneController {
     const dPropsArr = dPropsAttr.array as Float32Array;
     const maxDust = dGalIdxArr.length;
 
-    const startStarCursor = this.gpuStreamCursor;
-    const startDustCursor = this.gpuStreamDustCursor;
-    let remaining = maxVertices;
+    const nextMasked: number[] = [];
+    let maxStarWritten = 0;
+    let maxDustWritten = 0;
+
+    for (let r = 0; r < results.length; r += 1) {
+      const res = results[r];
+      const starStart = res.starOffset;
+      const starCount = res.starCount;
+      if (starCount > 0 && starStart >= 0 && starStart + starCount <= this.gpuMaxPoolSize) {
+        posArr.set(res.pos, starStart * 3);
+        colArr.set(res.col, starStart * 3);
+        orbitArr.set(res.orbit, starStart * 4);
+        propsArr.set(res.props, starStart * 4);
+        this.gpuPoolGalIndices.set(res.galIndices, starStart);
+        this.gpuPoolSlotIndices.set(res.slotIndices, starStart);
+        for (let m = 0; m < res.maskedVerts.length; m += 1) {
+          nextMasked.push(res.maskedVerts[m]);
+        }
+        if (starStart + starCount > maxStarWritten) {
+          maxStarWritten = starStart + starCount;
+        }
+      }
+
+      const dustStart = res.dustOffset;
+      const dustCount = res.dustCount;
+      if (dustCount > 0 && dustStart >= 0 && dustStart + dustCount <= maxDust) {
+        dColArr.set(res.dCol, dustStart * 3);
+        dGalIdxArr.set(res.dGalIdx, dustStart);
+        dOrbitArr.set(res.dOrbit, dustStart * 4);
+        dPropsArr.set(res.dProps, dustStart * 3);
+        if (dustStart + dustCount > maxDustWritten) {
+          maxDustWritten = dustStart + dustCount;
+        }
+      }
+    }
+
+    const totalStars = Math.min(this.gpuPendingPlannedStars, maxStarWritten, this.gpuMaxPoolSize);
+    const totalDust = Math.min(this.gpuPendingPlannedDust, maxDustWritten, maxDust);
+
+    if (totalStars > 0) {
+      posAttr.clearUpdateRanges();
+      posAttr.addUpdateRange(0, totalStars * 3);
+      posAttr.needsUpdate = true;
+
+      colAttr.clearUpdateRanges();
+      colAttr.addUpdateRange(0, totalStars * 3);
+      colAttr.needsUpdate = true;
+
+      orbitAttr.clearUpdateRanges();
+      orbitAttr.addUpdateRange(0, totalStars * 4);
+      orbitAttr.needsUpdate = true;
+
+      propsAttr.clearUpdateRanges();
+      propsAttr.addUpdateRange(0, totalStars * 4);
+      propsAttr.needsUpdate = true;
+    }
+
+    if (totalDust > 0) {
+      dColAttr.clearUpdateRanges();
+      dColAttr.addUpdateRange(0, totalDust * 3);
+      dColAttr.needsUpdate = true;
+
+      dGalIdxAttr.clearUpdateRanges();
+      dGalIdxAttr.addUpdateRange(0, totalDust);
+      dGalIdxAttr.needsUpdate = true;
+
+      dOrbitAttr.clearUpdateRanges();
+      dOrbitAttr.addUpdateRange(0, totalDust * 4);
+      dOrbitAttr.needsUpdate = true;
+
+      dPropsAttr.clearUpdateRanges();
+      dPropsAttr.addUpdateRange(0, totalDust * 3);
+      dPropsAttr.needsUpdate = true;
+    }
+
+    // Atomic single-frame draw range swap: never drop stars or turn galaxies off mid-load
+    this.gpuGalaxyGeo.setDrawRange(0, totalStars);
+    this.spiralDustGeo.setDrawRange(0, totalDust);
+    this.gpuActiveStarDrawCount = totalStars;
+    this.engine.renderedGpuStarCount = totalStars;
+    this.gpuStreamCursor = totalStars;
+    this.gpuStreamDustCursor = totalDust;
+
+    this.gpuGalAllocMap = this.gpuPendingAllocMap ?? new Map();
+    this.galIdToIdx = this.gpuPendingGalIdToIdx ?? new Map();
+    this.mobile3dGalFade = this.gpuPendingMobile3dFade ?? new Map();
+    this.currentlyMaskedGpuVertices = nextMasked;
+    this.gpuHeroGalIdx = this.gpuPendingHeroGalIdx;
+    this.gpuLastZoomBucket = this.gpuPendingZoomBucket;
+    this.gpuLastAllocSignature = this.gpuPendingSignature;
+
+    this.auditLastJobs = this.gpuPendingJobs;
+    this.gpuPendingJobs = [];
+    this.gpuPendingAllocMap = null;
+    this.gpuPendingGalIdToIdx = null;
+    this.gpuPendingMobile3dFade = null;
+    this.gpuWorkerResults = [];
+    this.gpuWorkerPending = 0;
+    this.gpuStreamDone = true;
+    this.gpuGalaxyPoints.visible = true;
+
+    if (this.engine.virtualMaskDirty) {
+      this.syncVirtualGpuMask();
+    }
+
+    // Automatically schedule async 100% CPU cross-validation sweep after each GPU pool commit
+    if (this.auditTimerHandle !== null) {
+      window.clearTimeout(this.auditTimerHandle);
+    }
+    this.auditTimerHandle = window.setTimeout(() => {
+      this.auditTimerHandle = null;
+      this.runFullCrossValidation(false);
+    }, 80);
+  }
+
+  private runSyncSinglePassBuild(
+    jobs: WorkerGalaxyJob[],
+    allocMap: Map<
+      number,
+      { start: number; count: number; stride: number; invStride: number; desiredTotal: number }
+    >,
+    galIdToIdx: Map<string, number>,
+    mobile3dFade: Map<number, number>,
+    plannedStars: number,
+    plannedDust: number,
+    mobileMode: boolean,
+    zoomBucket: number,
+    allocSignature: string,
+    heroGalIdx: number
+  ): void {
+    const posAttr = this.gpuGalaxyGeo.getAttribute('position') as THREE.BufferAttribute;
+    const colAttr = this.gpuGalaxyGeo.getAttribute('color') as THREE.BufferAttribute;
+    const orbitAttr = this.gpuGalaxyGeo.getAttribute('aGalOrbit') as THREE.BufferAttribute;
+    const propsAttr = this.gpuGalaxyGeo.getAttribute('aProps') as THREE.BufferAttribute;
+
+    const posArr = posAttr.array as Float32Array;
+    const colArr = colAttr.array as Uint8Array;
+    const orbitArr = orbitAttr.array as Float32Array;
+    const propsArr = propsAttr.array as Uint8Array;
+
+    const dColAttr = this.spiralDustGeo.getAttribute('color') as THREE.BufferAttribute;
+    const dGalIdxAttr = this.spiralDustGeo.getAttribute('aGalIdx') as THREE.BufferAttribute;
+    const dOrbitAttr = this.spiralDustGeo.getAttribute('aLocalOrbit') as THREE.BufferAttribute;
+    const dPropsAttr = this.spiralDustGeo.getAttribute('aCloudProps') as THREE.BufferAttribute;
+
+    const dColArr = dColAttr.array as Float32Array;
+    const dGalIdxArr = dGalIdxAttr.array as Float32Array;
+    const dOrbitArr = dOrbitAttr.array as Float32Array;
+    const dPropsArr = dPropsAttr.array as Float32Array;
+    const maxDust = dGalIdxArr.length;
+
     const scratch = this.gpuSampleScratch;
+    const nextMasked: number[] = [];
+    let starCursor = 0;
+    let dustCursor = 0;
 
-    let seed = 918273 + this.gpuStreamCursor;
-    const rand = () => {
-      seed = (seed * 1664525 + 1013904223) >>> 0;
-      return seed / 4294967296;
-    };
+    for (let j = 0; j < jobs.length; j += 1) {
+      const job = jobs[j];
+      const g = job.galaxy;
+      const dCount = Math.min(job.dustAlloc, maxDust - dustCursor);
 
-    while (remaining > 0 && this.gpuStreamJobIndex < this.gpuStreamJobs.length) {
-      if (timeBudgetMs < Infinity && this.gpuStreamCursor > startStarCursor && performance.now() - chunkStartMs >= timeBudgetMs) {
-        break;
-      }
-
-      const job = this.gpuStreamJobs[this.gpuStreamJobIndex];
-      const g = galaxies[job.gIdx];
-      if (!g) {
-        this.gpuStreamJobIndex += 1;
-        this.gpuStreamJobLocalCursor = 0;
-        continue;
-      }
-
-      // Emit dark silicate absorption dust lanes strictly phase-locked along concave inner trailing arm shock
-      if (this.gpuStreamJobLocalCursor === 0 && job.dustAlloc > 0 && this.gpuStreamDustCursor < maxDust) {
+      if (dCount > 0) {
+        let seed = (918273 + job.dustOffset) >>> 0;
+        const rand = () => {
+          seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+          return seed / 4294967296;
+        };
         const gRadius = Math.max(0.9, g.radius);
         const morph = resolveGalaxyMorphology(g);
         const morphDef = getMorphologyDefaults(morph, g.seed ?? hashString32(g.id));
         const isBarred = morph === 'SB_barred';
         const numArms = Math.max(2, g.spiralArms ?? morphDef.spiralArms);
         const pitch = g.pitchAngle ?? morphDef.pitchAngle;
-        const dCount = Math.min(job.dustAlloc, maxDust - this.gpuStreamDustCursor);
+        const ageNorm = Math.max(0, Math.min(1, (g.formationAgeGyr ?? 6.2) / 13.5));
 
         for (let d = 0; d < dCount; d += 1) {
           const rNorm = 0.14 + Math.pow(rand(), 0.88) * 0.86;
@@ -2561,15 +3421,17 @@ export class UniverseSceneController {
             const barBend = Math.max(0, Math.min(1, (rNorm - 0.1) / 0.24));
             angle = barSide - 0.16 * barBend + (rand() - 0.5) * 0.07;
           } else if (rNorm > 0.32 && rand() < 0.26) {
-            // Outer-flank feathered spur dust filaments
             const spurFreq = numArms * 2 + 1;
             const spurIdx = d % spurFreq;
             const uLog = computeSpiralLogCoord(rNorm, isBarred);
             const spurPhase = -pitch * 1.24 * uLog - (Math.sin(rNorm * 5.2) * 0.28) / spurFreq;
-            angle = (spurIdx / spurFreq) * Math.PI * 2 + spurPhase - 0.12 / spurFreq + (rand() - 0.5) * 0.08;
+            angle =
+              (spurIdx / spurFreq) * Math.PI * 2 +
+              spurPhase -
+              0.12 / spurFreq +
+              (rand() - 0.5) * 0.08;
             dustStrength *= 0.72;
           } else {
-            // Concave inner edge of trailing spiral arm: theta = armIdx*(2pi/m) - k_wind * uLog - 0.16/m
             const armIdx = d % numArms;
             const uLog = computeSpiralLogCoord(rNorm, isBarred);
             angle =
@@ -2580,157 +3442,548 @@ export class UniverseSceneController {
           }
 
           const yLocal = (rand() - 0.5) * gRadius * 0.016;
-          const cOff = this.gpuStreamDustCursor * 3;
-          dColArr[cOff] = 0.032;
-          dColArr[cOff + 1] = 0.02;
-          dColArr[cOff + 2] = 0.026;
+          const dIdx = job.dustOffset + d;
+          if (dIdx < maxDust) {
+            const cOff = dIdx * 3;
+            dColArr[cOff] = 0.024 + ageNorm * 0.036;
+            dColArr[cOff + 1] = 0.016 + (1 - Math.abs(ageNorm - 0.5) * 2) * 0.008;
+            dColArr[cOff + 2] = 0.048 - ageNorm * 0.028;
 
-          dGalIdxArr[this.gpuStreamDustCursor] = job.gIdx;
+            dGalIdxArr[dIdx] = job.gIdx;
 
-          const oOff = this.gpuStreamDustCursor * 4;
-          dOrbitArr[oOff] = rLocal;
-          dOrbitArr[oOff + 1] = angle;
-          dOrbitArr[oOff + 2] = yLocal;
-          dOrbitArr[oOff + 3] = LIN_SHU_OMEGA_PATTERN;
+            const oOff = dIdx * 4;
+            dOrbitArr[oOff] = rLocal;
+            dOrbitArr[oOff + 1] = angle;
+            dOrbitArr[oOff + 2] = yLocal;
+            dOrbitArr[oOff + 3] = LIN_SHU_OMEGA_PATTERN;
 
-          dPropsArr[cOff] = (1.6 + rand() * 1.35) * (gRadius / 24);
-          dPropsArr[cOff + 1] = dustStrength;
-          dPropsArr[cOff + 2] = rand();
-
-          this.gpuStreamDustCursor += 1;
+            dPropsArr[cOff] = (1.6 + rand() * 1.35) * (gRadius / 24);
+            dPropsArr[cOff + 1] = dustStrength;
+            dPropsArr[cOff + 2] = rand();
+            if (dIdx + 1 > dustCursor) dustCursor = dIdx + 1;
+          }
         }
       }
 
-      const toProcess = Math.min(
-        remaining,
-        job.allocCount - this.gpuStreamJobLocalCursor,
-        this.gpuMaxPoolSize - this.gpuStreamCursor
-      );
-
-      if (toProcess <= 0) {
-        this.gpuStreamJobIndex += 1;
-        this.gpuStreamJobLocalCursor = 0;
-        continue;
-      }
-
-      const hiddenSet = this.hiddenSlotsByGalIdx.get(job.gIdx);
-      let processed = 0;
-
-      for (let i = 0; i < toProcess; i += 1) {
-        const k = this.gpuStreamJobLocalCursor + i;
-        const slotIdx = job.stride === 1 ? k : mulMod(k, job.stride, job.desiredTotal);
+      const hiddenSet = job.hiddenSlots.length > 0 ? new Set<number>(job.hiddenSlots) : null;
+      const overrideMap =
+        job.overrides && job.overrides.length > 0
+          ? new Map<number, VirtualStarOverrideEntry>(job.overrides)
+          : null;
+      const count = Math.min(job.allocCount, this.gpuMaxPoolSize - job.starOffset);
+      for (let i = 0; i < count; i += 1) {
+        const slotIdx = job.stride === 1 ? i : mulMod(i, job.stride, job.desiredTotal);
         fillVirtualStarGpuScratch(g, job.galSeed, job.isMajor, job.clusters, slotIdx, scratch);
-        const v = this.gpuStreamCursor;
+        const v = job.starOffset + i;
+
+        let px = scratch.rLocal;
+        let py = scratch.baseAngle;
+        let pz = scratch.yLocal;
+        let r8 = scratch.r8;
+        let g8 = scratch.g8;
+        let b8 = scratch.b8;
+        let gIdxVal = job.gIdx;
+        let omegaScale = scratch.omegaScale;
+        let tempK = scratch.temperature;
+
+        const ov = overrideMap ? overrideMap.get(slotIdx) : undefined;
+        if (ov) {
+          if (ov.temperature !== undefined && Number.isFinite(ov.temperature)) {
+            tempK = ov.temperature;
+          }
+          if (ov.colorHex) {
+            const [ur, ug, ub] = hexToRgbUnit(ov.colorHex);
+            r8 = Math.round(ur * 255);
+            g8 = Math.round(ug * 255);
+            b8 = Math.round(ub * 255);
+          }
+          if (ov.freeWorldPos) {
+            px = ov.freeWorldPos[0];
+            py = ov.freeWorldPos[1];
+            pz = ov.freeWorldPos[2];
+            gIdxVal = -2;
+          } else if (ov.orbitOverride) {
+            px = ov.orbitOverride[0];
+            py = ov.orbitOverride[1];
+            pz = ov.orbitOverride[2];
+            omegaScale = ov.orbitOverride[3];
+          }
+        }
 
         const v3 = v * 3;
-        posArr[v3] = scratch.rLocal;
-        posArr[v3 + 1] = scratch.baseAngle;
-        posArr[v3 + 2] = scratch.yLocal;
+        posArr[v3] = px;
+        posArr[v3 + 1] = py;
+        posArr[v3 + 2] = pz;
 
-        colArr[v3] = scratch.r8;
-        colArr[v3 + 1] = scratch.g8;
-        colArr[v3 + 2] = scratch.b8;
+        colArr[v3] = r8;
+        colArr[v3 + 1] = g8;
+        colArr[v3 + 2] = b8;
 
         const v4 = v * 4;
-        orbitArr[v4] = job.gIdx;
-        orbitArr[v4 + 1] = scratch.omegaScale;
-        orbitArr[v4 + 2] = scratch.temperature;
+        orbitArr[v4] = gIdxVal;
+        orbitArr[v4 + 1] = omegaScale;
+        orbitArr[v4 + 2] = tempK;
         orbitArr[v4 + 3] = scratch.size;
 
-        const isHidden = hiddenSet !== undefined && hiddenSet.has(slotIdx);
-
+        const isHidden = hiddenSet !== null && hiddenSet.has(slotIdx);
         propsArr[v4] = Math.round(scratch.gasWeight * 255);
         propsArr[v4 + 1] = Math.round((scratch.kindFlag / 10.0) * 255);
-        propsArr[v4 + 2] = scratch.isDisk > 0.5 ? 255 : 0;
+        propsArr[v4 + 2] =
+          scratch.isDisk > 0.5
+            ? 255
+            : scratch.stellarComponent === 'globular'
+            ? 170
+            : scratch.stellarComponent === 'halo'
+            ? 85
+            : 0;
         propsArr[v4 + 3] = isHidden ? 255 : 0;
 
         this.gpuPoolGalIndices[v] = job.gIdx;
         this.gpuPoolSlotIndices[v] = slotIdx;
-        if (isHidden) {
-          this.currentlyMaskedGpuVertices.push(v);
-        }
-
-        this.gpuStreamCursor += 1;
-        processed += 1;
-
-        if ((i & 4095) === 4095 && timeBudgetMs < Infinity && performance.now() - chunkStartMs >= timeBudgetMs) {
-          break;
-        }
-      }
-
-      this.gpuStreamJobLocalCursor += processed;
-      remaining -= processed;
-
-      if (this.gpuStreamJobLocalCursor >= job.allocCount) {
-        this.gpuStreamJobIndex += 1;
-        this.gpuStreamJobLocalCursor = 0;
-      }
-      if (this.gpuStreamCursor >= this.gpuMaxPoolSize) {
-        break;
-      }
-      if (processed < toProcess) {
-        break;
+        if (isHidden) nextMasked.push(v);
+        if (v + 1 > starCursor) starCursor = v + 1;
       }
     }
 
-    const writtenStars = this.gpuStreamCursor - startStarCursor;
-    if (writtenStars > 0) {
+    const totalStars = Math.min(plannedStars, starCursor, this.gpuMaxPoolSize);
+    const totalDust = Math.min(plannedDust, dustCursor, maxDust);
+
+    if (totalStars > 0) {
       posAttr.clearUpdateRanges();
-      posAttr.addUpdateRange(startStarCursor * 3, writtenStars * 3);
+      posAttr.addUpdateRange(0, totalStars * 3);
       posAttr.needsUpdate = true;
 
       colAttr.clearUpdateRanges();
-      colAttr.addUpdateRange(startStarCursor * 3, writtenStars * 3);
+      colAttr.addUpdateRange(0, totalStars * 3);
       colAttr.needsUpdate = true;
 
       orbitAttr.clearUpdateRanges();
-      orbitAttr.addUpdateRange(startStarCursor * 4, writtenStars * 4);
+      orbitAttr.addUpdateRange(0, totalStars * 4);
       orbitAttr.needsUpdate = true;
 
       propsAttr.clearUpdateRanges();
-      propsAttr.addUpdateRange(startStarCursor * 4, writtenStars * 4);
+      propsAttr.addUpdateRange(0, totalStars * 4);
       propsAttr.needsUpdate = true;
     }
 
-    const writtenDust = this.gpuStreamDustCursor - startDustCursor;
-    if (writtenDust > 0) {
+    if (totalDust > 0) {
       dColAttr.clearUpdateRanges();
-      dColAttr.addUpdateRange(startDustCursor * 3, writtenDust * 3);
+      dColAttr.addUpdateRange(0, totalDust * 3);
       dColAttr.needsUpdate = true;
 
       dGalIdxAttr.clearUpdateRanges();
-      dGalIdxAttr.addUpdateRange(startDustCursor, writtenDust);
+      dGalIdxAttr.addUpdateRange(0, totalDust);
       dGalIdxAttr.needsUpdate = true;
 
       dOrbitAttr.clearUpdateRanges();
-      dOrbitAttr.addUpdateRange(startDustCursor * 4, writtenDust * 4);
+      dOrbitAttr.addUpdateRange(0, totalDust * 4);
       dOrbitAttr.needsUpdate = true;
 
       dPropsAttr.clearUpdateRanges();
-      dPropsAttr.addUpdateRange(startDustCursor * 3, writtenDust * 3);
+      dPropsAttr.addUpdateRange(0, totalDust * 3);
       dPropsAttr.needsUpdate = true;
-
-      this.spiralDustGeo.setDrawRange(0, this.gpuStreamDustCursor);
     }
 
-    this.gpuActiveStarDrawCount = this.gpuStreamCursor;
-    this.gpuGalaxyGeo.setDrawRange(0, this.gpuActiveStarDrawCount);
+    this.gpuGalaxyGeo.setDrawRange(0, totalStars);
+    this.spiralDustGeo.setDrawRange(0, totalDust);
+    this.gpuActiveStarDrawCount = totalStars;
+    this.engine.renderedGpuStarCount = totalStars;
+    this.gpuStreamCursor = totalStars;
+    this.gpuStreamDustCursor = totalDust;
 
-    if (this.gpuStreamJobIndex >= this.gpuStreamJobs.length || this.gpuStreamCursor >= this.gpuMaxPoolSize) {
+    this.gpuGalAllocMap = allocMap;
+    this.galIdToIdx = galIdToIdx;
+    this.mobile3dGalFade = mobile3dFade;
+    this.currentlyMaskedGpuVertices = nextMasked;
+    this.gpuHeroGalIdx = heroGalIdx;
+    this.gpuLastZoomBucket = zoomBucket;
+    this.gpuLastAllocSignature = allocSignature;
+    this.auditLastJobs = jobs;
+    this.gpuPendingJobs = [];
+    this.gpuPendingAllocMap = null;
+    this.gpuPendingGalIdToIdx = null;
+    this.gpuPendingMobile3dFade = null;
+    this.gpuWorkerPending = 0;
+    this.gpuWorkerResults = [];
+    this.gpuStreamDone = true;
+    this.gpuGalaxyPoints.visible = true;
+
+    if (this.engine.virtualMaskDirty) {
+      this.syncVirtualGpuMask();
+    }
+    this.runFullCrossValidation(false);
+  }
+
+  private rebuildGpuGalaxyStarPool(camDist: number, mobileMode: boolean): void {
+    const galaxies = this.engine.galaxies;
+    const gCount = Math.min(galaxies.length, MAX_GALAXY_TEXTURES);
+    const zoomBucket = Math.round(Math.log2(Math.max(1, camDist)) * 2);
+
+    if (gCount === 0) {
+      this.gpuWorkerBuildGen += 1;
+      this.gpuWorkerPending = 0;
+      this.gpuWorkerResults = [];
+      this.gpuPendingJobs = [];
+      this.gpuGalAllocMap.clear();
+      this.galIdToIdx.clear();
+      this.hiddenSlotsByGalIdx.clear();
+      this.currentlyMaskedGpuVertices.length = 0;
+      this.mobile3dGalFade.clear();
+      this.gpuStreamJobs.length = 0;
+      this.gpuStreamJobIndex = 0;
+      this.gpuStreamJobLocalCursor = 0;
+      this.gpuStreamCursor = 0;
+      this.gpuStreamDustCursor = 0;
       this.gpuStreamDone = true;
+      this.gpuHeroGalIdx = -1;
+      this.gpuPendingHeroGalIdx = -1;
+      this.gpuGalaxyGeo.setDrawRange(0, 0);
+      this.spiralDustGeo.setDrawRange(0, 0);
+      this.gpuActiveStarDrawCount = 0;
+      this.engine.renderedGpuStarCount = 0;
+      this.gpuLastAllocSignature = '';
+      this.gpuLastZoomBucket = zoomBucket;
+      this.gpuGalaxyPoints.visible = !mobileMode;
+      this.engine.gpuPoolDirty = false;
+      this.engine.virtualMaskDirty = false;
+      return;
+    }
+
+    this.camera.updateMatrixWorld();
+    _projScreenMatrix.multiplyMatrices(
+      this.camera.projectionMatrix,
+      this.camera.matrixWorldInverse
+    );
+    _frustum.setFromProjectionMatrix(_projScreenMatrix);
+
+    const tx = this.controls.target.x;
+    const ty = this.controls.target.y;
+    const tz = this.controls.target.z;
+    const cx = this.camera.position.x;
+    const cy = this.camera.position.y;
+    const cz = this.camera.position.z;
+
+    let heroGalIdx = -1;
+    let bestHeroDist = Infinity;
+    const ranked: Array<{ idx: number; distCam: number; priority: number }> = [];
+    for (let i = 0; i < gCount; i += 1) {
+      const g = galaxies[i];
+      const dx = g.x - tx;
+      const dy = g.y - ty;
+      const dz = g.z - tz;
+      const distTargetSq = dx * dx + dy * dy + dz * dz;
+      const distCam = Math.hypot(g.x - cx, g.y - cy, g.z - cz);
+      const isInspected = g.id === this.engine.inspectedId;
+      const inFrustum =
+        distCam < g.radius * 3.2 || _frustum.containsPoint(_vec3A.set(g.x, g.y, g.z));
+      const isMajor = (g.visualStarCount ?? g.starCount) >= 95000;
+      if (isMajor) {
+        const distTarget = Math.sqrt(distTargetSq);
+        if (distTarget < g.radius * 2.2 && distTarget < bestHeroDist) {
+          bestHeroDist = distTarget;
+          heroGalIdx = i;
+        }
+      }
+      const priority =
+        (isInspected ? 0 : inFrustum ? 0.14 : 4.5) *
+        (isMajor ? 0.34 : 1.0) *
+        (distTargetSq + 160);
+      ranked.push({ idx: i, distCam, priority });
+    }
+    ranked.sort((a, b) => a.priority - b.priority);
+
+    this.camera.getWorldDirection(_vec3A);
+    const lookDirKey = `${Math.round(_vec3A.x * 4)},${Math.round(_vec3A.y * 4)},${Math.round(_vec3A.z * 4)}`;
+    let frustumHash = 2166136261 >>> 0;
+    const sigLimit = Math.min(36, ranked.length);
+    for (let i = 0; i < sigLimit; i += 1) {
+      frustumHash = Math.imul(frustumHash ^ ranked[i].idx, 16777619) >>> 0;
+    }
+    const sigParts: string[] = [
+      mobileMode ? 'M' : 'D',
+      String(gCount),
+      String(heroGalIdx),
+      this.engine.inspectedId ?? '',
+      lookDirKey,
+      frustumHash.toString(36),
+    ];
+    const topLimit = Math.min(18, ranked.length);
+    for (let i = 0; i < topLimit; i += 1) sigParts.push(String(ranked[i].idx));
+    const allocSignature = sigParts.join('|');
+
+    this.gpuLastAllocCamDir.copy(_vec3A);
+    this.gpuLastFrustumReallocMs = performance.now();
+
+    if (
+      !this.engine.gpuPoolDirty &&
+      this.gpuActiveStarDrawCount > 0 &&
+      allocSignature === this.gpuLastAllocSignature
+    ) {
+      this.gpuLastAllocTarget.copy(this.controls.target);
+      this.gpuLastAllocCamDist = camDist;
+      this.gpuLastZoomBucket = zoomBucket;
+      this.gpuLastStreamStartMs = performance.now();
+      return;
+    }
+
+    // Build staging metadata WITHOUT clearing the currently rendered GPU buffer or drawRange!
+    const nextAllocMap = new Map<
+      number,
+      { start: number; count: number; stride: number; invStride: number; desiredTotal: number }
+    >();
+    const nextGalIdToIdx = new Map<string, number>();
+    const nextHiddenSlotsByGalIdx = new Map<number, Set<number>>();
+    const nextMobile3dFade = new Map<number, number>();
+    const jobs: WorkerGalaxyJob[] = [];
+
+    for (let i = 0; i < gCount; i += 1) {
+      nextGalIdToIdx.set(galaxies[i].id, i);
+    }
+
+    const registerHiddenKey = (vKey: string) => {
+      const colonIdx = vKey.lastIndexOf(':');
+      if (colonIdx <= 0) return;
+      const gi = nextGalIdToIdx.get(vKey.slice(0, colonIdx));
+      if (gi === undefined) return;
+      const slot = Number(vKey.slice(colonIdx + 1));
+      if (!Number.isFinite(slot)) return;
+      let set = nextHiddenSlotsByGalIdx.get(gi);
+      if (!set) {
+        set = new Set<number>();
+        nextHiddenSlotsByGalIdx.set(gi, set);
+      }
+      set.add(slot);
+    };
+    for (const vKey of this.engine.deletedVirtualKeys) registerHiddenKey(vKey);
+    for (const vKey of this.engine.persistentVirtualKeys) registerHiddenKey(vKey);
+    for (const vKey of this.engine.activeVirtualStarByKey.keys()) registerHiddenKey(vKey);
+
+    const maxPool = mobileMode
+      ? this.isSoftwareGl
+        ? 24000
+        : Math.min(this.gpuMaxPoolSize, MAX_MOBILE_GPU_STARS)
+      : this.gpuMaxPoolSize;
+    const maxDust = (this.spiralDustGeo.getAttribute('aGalIdx') as THREE.BufferAttribute).array
+      .length;
+
+    let plannedStars = 0;
+    let plannedDust = 0;
+    for (let rIdx = 0; rIdx < ranked.length && plannedStars < maxPool; rIdx += 1) {
+      const { idx: gIdx, distCam } = ranked[rIdx];
+      const g = galaxies[gIdx];
+      const desiredTotal = Math.max(
+        100,
+        g.visualStarCount ?? (g.galaxyType === 'spiral' ? 55000 : 25000)
+      );
+
+      let allocCount = 0;
+      if (mobileMode) {
+        // Real individual full-precision GPU stars for ALL galaxies (600k mobile pool)
+        if (rIdx === 0) allocCount = Math.min(desiredTotal, 85000);
+        else if (rIdx === 1) allocCount = Math.min(desiredTotal, 50000);
+        else if (rIdx < 8) allocCount = Math.min(desiredTotal, 18000);
+        else if (rIdx < 32) allocCount = Math.min(desiredTotal, 4500);
+        else if (rIdx < 160) allocCount = Math.min(desiredTotal, 900);
+        else if (rIdx < 1100) allocCount = Math.min(desiredTotal, 260);
+        else allocCount = Math.min(desiredTotal, 120);
+      } else if (this.isSoftwareGl) {
+        if (rIdx === 0) allocCount = Math.min(desiredTotal, 16000);
+        else if (rIdx === 1) allocCount = Math.min(desiredTotal, 9000);
+        else if (rIdx < 8) allocCount = Math.min(desiredTotal, 1800);
+        else if (rIdx < 48) allocCount = Math.min(desiredTotal, 250);
+        else if (rIdx < 160) allocCount = Math.min(desiredTotal, 64);
+        else break;
+      } else {
+        // Full-precision 35B/vertex desktop pool (4M stars, generous outer-galaxy floors)
+        if (rIdx === 0) allocCount = Math.min(desiredTotal, 420000);
+        else if (rIdx === 1) allocCount = Math.min(desiredTotal, 260000);
+        else if (rIdx < 8) allocCount = Math.min(desiredTotal, 80000);
+        else if (rIdx < 32) allocCount = Math.min(desiredTotal, 20000);
+        else if (rIdx < 160) allocCount = Math.min(desiredTotal, 4500);
+        else if (rIdx < 1100) allocCount = Math.min(desiredTotal, 900);
+        else allocCount = Math.min(desiredTotal, 320);
+      }
+
+      allocCount = Math.min(allocCount, maxPool - plannedStars);
+      if (allocCount <= 0) break;
+
+      let stride = 1;
+      let invStride = 1;
+      if (allocCount < desiredTotal) {
+        stride = Math.max(1, Math.floor(desiredTotal / Math.max(1, allocCount)));
+        if (stride % 2 === 0 && desiredTotal % 2 === 0) stride += 1;
+        while (gcdInt(stride, desiredTotal) !== 1) {
+          stride += 1;
+        }
+        stride = stride % desiredTotal || 1;
+        invStride = modInverse(stride, desiredTotal);
+      }
+
+      const morph = resolveGalaxyMorphology(g);
+      const hasDust =
+        morph === 'SA_grand' ||
+        morph === 'SA_flocculent' ||
+        morph === 'SB_barred' ||
+        morph === 'S0_lenticular';
+      const rawDustAlloc =
+        !mobileMode && hasDust && rIdx < 64
+          ? rIdx < 2
+            ? 4200
+            : rIdx < 8
+            ? 1200
+            : rIdx < 24
+            ? 360
+            : 120
+          : 0;
+      const dustAlloc = Math.min(rawDustAlloc, Math.max(0, maxDust - plannedDust));
+
+      const galSeed = g.seed ?? hashString32(g.id);
+      const isMajor = isMajorGalaxy(g);
+      const clusters = isMajor ? getMajorGalaxyClusters(g) : [];
+      const hiddenSet = nextHiddenSlotsByGalIdx.get(gIdx);
+
+      nextAllocMap.set(gIdx, {
+        start: plannedStars,
+        count: allocCount,
+        stride,
+        invStride,
+        desiredTotal,
+      });
+
+      const galOverrides: Array<[number, VirtualStarOverrideEntry]> = [];
+      if (this.engine.starOverrides.size > 0) {
+        const prefix = `${g.id}:`;
+        this.engine.starOverrides.forEach((val, key) => {
+          if (key.startsWith(prefix)) {
+            const slotNum = Number(key.slice(prefix.length));
+            if (Number.isInteger(slotNum) && slotNum >= 0) {
+              galOverrides.push([slotNum, val]);
+            }
+          }
+        });
+      }
+
+      jobs.push({
+        gIdx,
+        rIdx,
+        galSeed,
+        isMajor,
+        clusters,
+        desiredTotal,
+        allocCount,
+        stride,
+        invStride,
+        dustAlloc,
+        starOffset: plannedStars,
+        dustOffset: plannedDust,
+        hiddenSlots: hiddenSet ? Array.from(hiddenSet) : [],
+        overrides: galOverrides.length > 0 ? galOverrides : undefined,
+        galaxy: { ...g },
+      });
+
+      plannedStars += allocCount;
+      plannedDust += dustAlloc;
+    }
+
+    this.gpuLastAllocTarget.copy(this.controls.target);
+    this.gpuLastAllocCamDist = camDist;
+    this.gpuLastStreamStartMs = performance.now();
+    this.engine.gpuPoolDirty = false;
+    this.gpuStreamJobs.length = 0;
+
+    if (jobs.length === 0) {
+      this.gpuWorkerBuildGen += 1;
+      this.gpuWorkerPending = 0;
+      this.gpuWorkerResults = [];
+      this.gpuStreamDone = true;
+      this.engine.virtualMaskDirty = false;
+      return;
+    }
+
+    const useWorkers = !this.isSoftwareGl && plannedStars >= 60000;
+    const workers = useWorkers ? this.ensureGpuWorkers() : [];
+
+    if (workers.length === 0) {
+      this.gpuWorkerBuildGen += 1;
+      this.runSyncSinglePassBuild(
+        jobs,
+        nextAllocMap,
+        nextGalIdToIdx,
+        nextMobile3dFade,
+        plannedStars,
+        plannedDust,
+        mobileMode,
+        zoomBucket,
+        allocSignature,
+        heroGalIdx
+      );
+      return;
+    }
+
+    // Dispatch parallel worker build across 2-4 CPU threads while keeping existing GPU scene visible
+    this.gpuWorkerBuildGen += 1;
+    const gen = this.gpuWorkerBuildGen;
+    this.gpuWorkerResults = [];
+    this.gpuPendingJobs = jobs;
+    this.gpuPendingAllocMap = nextAllocMap;
+    this.gpuPendingGalIdToIdx = nextGalIdToIdx;
+    this.gpuPendingMobile3dFade = nextMobile3dFade;
+    this.gpuPendingPlannedStars = plannedStars;
+    this.gpuPendingPlannedDust = plannedDust;
+    this.gpuPendingMobileMode = mobileMode;
+    this.gpuPendingZoomBucket = zoomBucket;
+    this.gpuPendingSignature = allocSignature;
+    this.gpuPendingHeroGalIdx = heroGalIdx;
+    this.gpuStreamDone = false;
+
+    const bucketJobs: WorkerGalaxyJob[][] = Array.from({ length: workers.length }, () => []);
+    const bucketLoads = new Float64Array(workers.length);
+    const sortedJobs = [...jobs].sort((a, b) => b.allocCount - a.allocCount);
+    for (let i = 0; i < sortedJobs.length; i += 1) {
+      const job = sortedJobs[i];
+      let bestW = 0;
+      for (let w = 1; w < workers.length; w += 1) {
+        if (bucketLoads[w] < bucketLoads[bestW]) bestW = w;
+      }
+      bucketJobs[bestW].push(job);
+      bucketLoads[bestW] += job.allocCount + job.dustAlloc * 2;
+    }
+
+    const activeBuckets = bucketJobs.filter((b) => b.length > 0);
+    this.gpuWorkerPending = activeBuckets.length;
+    for (let i = 0; i < activeBuckets.length; i += 1) {
+      const req: WorkerBuildRequest = {
+        gen,
+        jobs: activeBuckets[i],
+        totalStars: plannedStars,
+        totalDust: plannedDust,
+      };
+      workers[i].postMessage(req);
     }
   }
 
   private syncSceneFromEngine(camDist: number, elapsedSec: number): void {
-    // Keep cosmic camera near plane strictly safe (>= 0.04 in hero planet modes) since Hero Planet Pass handles R=1.0 foreground!
+    // Keep camera-centered sky dome pinned to observer so background NEVER clips or Z-fights
+    this.backgroundGroup.position.copy(this.camera.position);
+
+    // Smoothly bound near/far clip planes so far/near ratio stays strictly safe across all zoom scales
     let targetNear: number;
+    let targetFar: number;
     if (this.engine.planetViewMode === 'planet_surface' || this.engine.planetViewMode === 'planet_orbit') {
       targetNear = 0.04;
+      targetFar = 28000;
     } else {
-      targetNear = THREE.MathUtils.clamp(camDist * 0.012, 0.0004, 1.0);
+      targetNear = THREE.MathUtils.clamp(camDist * 0.045, 0.0008, 1.5);
+      // Keep stellar zooms tight (~18,000x ratio) for rock-solid 24-bit depth precision while keeping 38000 far at cosmic scale
+      targetFar = camDist < 4.0
+        ? Math.min(38000, Math.max(900, targetNear * 18000))
+        : 38000;
     }
-    if (Math.abs(this.camera.near - targetNear) / this.camera.near > 0.25) {
-      this.camera.near = targetNear;
+    const nearDelta = Math.abs(this.camera.near - targetNear) / Math.max(1e-5, this.camera.near);
+    const farDelta = Math.abs(this.camera.far - targetFar) / Math.max(1, this.camera.far);
+    if (nearDelta > 0.04 || farDelta > 0.04) {
+      this.camera.near = THREE.MathUtils.lerp(this.camera.near, targetNear, 0.45);
+      this.camera.far = THREE.MathUtils.lerp(this.camera.far, targetFar, 0.45);
       this.camera.updateProjectionMatrix();
     }
 
@@ -2749,8 +4002,6 @@ export class UniverseSceneController {
     this.gpuGalaxyMat.uniforms.uSurfaceSkyMode.value = surfaceSkyVal;
     this.spiralDustMat.uniforms.uWavelengthMask.value = this.wavelengthMask;
     this.spiralDustMat.uniforms.uFalseColorMode.value = falseColorVal;
-    this.mobileImpostorMat.uniforms.uWavelengthMask.value = this.wavelengthMask;
-    this.mobileImpostorMat.uniforms.uFalseColorMode.value = falseColorVal;
     this.bgStarsMat.uniforms.uWavelengthMask.value = this.wavelengthMask;
     this.bgStarsMat.uniforms.uFalseColorMode.value = falseColorVal;
     this.bgStarsMat.uniforms.uSurfaceSkyMode.value = surfaceSkyVal;
@@ -2767,9 +4018,13 @@ export class UniverseSceneController {
       this.syncDesktopAllStarsAndGpuPool(camDist);
     }
 
-    // 2. Cosmic Web Voronoi Filament Guides (boosted in Radio mode!)
-    const radioBoost = (this.wavelengthMask & 16) !== 0 ? 0.24 : 0.13;
-    const filamentAlpha = THREE.MathUtils.smoothstep(camDist, 140, 480) * radioBoost;
+    // 2. Cosmic Web Filament Guides (hidden by default; visible only in Radio mode or explicit Settings toggle)
+    const isRadioActive = (this.wavelengthMask & 16) !== 0;
+    const allowFilaments = this.graphicsConfig.showFilaments || isRadioActive;
+    const radioGain = isRadioActive ? 0.16 : 0.09;
+    const filamentAlpha = allowFilaments
+      ? THREE.MathUtils.smoothstep(camDist, 140, 480) * radioGain
+      : 0;
     this.filamentLines.visible = filamentAlpha > 0.005;
     this.filamentMat.opacity = filamentAlpha;
 
@@ -2820,11 +4075,14 @@ export class UniverseSceneController {
       this.selectionRing.visible = true;
       this.selectionRing.position.set(...inspected.position);
       this.selectionRing.quaternion.copy(this.camera.quaternion);
-      const baseRing =
+      const rawRing =
         inspected.kind === 'galaxy'
-          ? Math.max(8, (inspected.radius ?? 22) * 0.9)
-          : Math.max(0.0022, (inspected.radius ?? 0.0012) * 2.8, camDist * 0.022);
-      this.selectionRing.scale.setScalar(baseRing);
+          ? Math.max(6, (inspected.radius ?? 22) * 0.72)
+          : Math.max(0.0022, (inspected.radius ?? 0.0012) * 2.4, camDist * 0.02);
+      // Cap projected size so the selection ring never blocks the viewport on close approach
+      const distToObj = this.camera.position.distanceTo(this.selectionRing.position);
+      const maxSafeRing = Math.max(0.0025, distToObj * 0.24);
+      this.selectionRing.scale.setScalar(Math.min(rawRing, maxSafeRing));
     } else {
       this.selectionRing.visible = false;
     }
@@ -2832,35 +4090,42 @@ export class UniverseSceneController {
 
   private syncDesktopAllStarsAndGpuPool(camDist: number): void {
     this.syncGpuGalaxyDataTextures();
-    const targetShiftSq = this.controls.target.distanceToSquared(this.gpuLastAllocTarget);
-    const baseShift = Math.max(18, Math.min(180, camDist * 0.25));
-    const topJobGal = this.gpuStreamJobs[0]
-      ? this.engine.galaxies[this.gpuStreamJobs[0].gIdx]
-      : undefined;
-    const insideTopGal = topJobGal
-      ? this.controls.target.distanceTo(_vec3A.set(topJobGal.x, topJobGal.y, topJobGal.z)) <
-        topJobGal.radius * 1.6
-      : false;
-    const shiftThreshold = insideTopGal ? Math.max(baseShift, topJobGal!.radius * 0.45) : baseShift;
-    const zoomShiftRatio =
-      Math.abs(camDist - this.gpuLastAllocCamDist) / Math.max(10, this.gpuLastAllocCamDist);
-    const nowMs = performance.now();
+
+    // Only rebuild when the galaxy catalog changed, initial load is empty, or user flies
+    // deep inside a different major hero galaxy. Never reload or blank stars on pan/zoom.
+    let activeHeroIdx = -1;
+    let bestHeroDist = Infinity;
+    const galaxies = this.engine.galaxies;
+    const tx = this.controls.target.x;
+    const ty = this.controls.target.y;
+    const tz = this.controls.target.z;
+    for (let i = 0; i < galaxies.length && i < MAX_GALAXY_TEXTURES; i += 1) {
+      const g = galaxies[i];
+      if ((g.visualStarCount ?? g.starCount) < 95000) continue;
+      const d = Math.hypot(g.x - tx, g.y - ty, g.z - tz);
+      if (d < g.radius * 2.2 && d < bestHeroDist) {
+        bestHeroDist = d;
+        activeHeroIdx = i;
+      }
+    }
+    const switchedHeroGalaxy =
+      activeHeroIdx >= 0 &&
+      activeHeroIdx !== this.gpuHeroGalIdx &&
+      activeHeroIdx !== this.gpuPendingHeroGalIdx;
+
+    this.camera.getWorldDirection(_vec3A);
+    const turnedFar =
+      this.gpuLastAllocCamDir.dot(_vec3A) < 0.84 &&
+      performance.now() - this.gpuLastFrustumReallocMs > 1800;
 
     if (
       this.engine.gpuPoolDirty ||
-      this.gpuActiveStarDrawCount === 0 ||
-      (this.gpuStreamDone &&
-        (targetShiftSq > shiftThreshold * shiftThreshold || zoomShiftRatio > 0.45) &&
-        nowMs - this.gpuLastStreamStartMs > 450)
+      (this.gpuActiveStarDrawCount === 0 && this.gpuStreamDone) ||
+      (this.gpuStreamDone && (switchedHeroGalaxy || turnedFar))
     ) {
       this.rebuildGpuGalaxyStarPool(camDist, false);
-    } else {
-      if (!this.gpuStreamDone) {
-        this.stepGpuStreamChunk(this.isSoftwareGl ? 16000 : 110000, 1.8);
-      }
-      if (this.engine.virtualMaskDirty && this.gpuStreamDone) {
-        this.syncVirtualGpuMask();
-      }
+    } else if (this.engine.virtualMaskDirty && this.gpuStreamDone) {
+      this.syncVirtualGpuMask();
     }
 
     const stars = this.engine.stars;
@@ -2895,13 +4160,7 @@ export class UniverseSceneController {
         colArr[i * 3] = rgb[0];
         colArr[i * 3 + 1] = rgb[1];
         colArr[i * 3 + 2] = rgb[2];
-        sizeArr[i] = s.isGalaxyCore
-          ? 1.55
-          : s.stage === 'black_hole'
-          ? 0.55
-          : s.stage === 'supernova'
-          ? 2.1
-          : THREE.MathUtils.clamp(0.68 + (s.radius / 0.058) * 0.72, 0.65, 1.48);
+        sizeArr[i] = this.computeStarParitySize(s);
         tempArr[i] = s.temperature;
 
         let kindFlag = 0;
@@ -2963,80 +4222,72 @@ export class UniverseSceneController {
     }
   }
 
+  private computeStarParitySize(s: StarEntity): number {
+    if (s.isGalaxyCore) return 1.55;
+    if (s.stage === 'black_hole') return 0.55;
+    if (s.stage === 'supernova') return 2.1;
+    if (s.stellarComponent === 'halo') {
+      switch (s.spectralClass) {
+        case 'O':
+          return 1.1;
+        case 'B':
+          return 0.95;
+        case 'A':
+          return 0.82;
+        case 'F':
+          return 0.7;
+        case 'G':
+          return 0.63;
+        case 'K':
+          return 0.55;
+        case 'M':
+          return 0.45;
+        default:
+          return 0.33;
+      }
+    }
+    switch (s.spectralClass) {
+      case 'O':
+        return 1.74;
+      case 'B':
+        return 1.48;
+      case 'A':
+        return 1.26;
+      case 'F':
+        return 1.08;
+      case 'G':
+        return 0.96;
+      case 'K':
+        return 0.78;
+      case 'M':
+        return 0.62;
+      case 'BD':
+        return 0.48;
+      default:
+        return 0.82;
+    }
+  }
+
   private syncMobileImpostorAndStars(camDist: number): void {
-    // 1. Mobile 2D/3D Hybrid Tier: allocate up to 56,000 crisp 3D stars for nearby galaxies
+    // Unified individual GPU star rendering on mobile too (2D galaxy impostor atlas completely removed!)
     this.syncGpuGalaxyDataTextures();
-    const targetShiftSq = this.controls.target.distanceToSquared(this.gpuLastAllocTarget);
-    const shiftThreshold = Math.max(16, Math.min(90, camDist * 0.25));
-    const zoomShiftRatio =
-      Math.abs(camDist - this.gpuLastAllocCamDist) / Math.max(10, this.gpuLastAllocCamDist);
-    const nowMs = performance.now();
+
+    this.camera.getWorldDirection(_vec3A);
+    const mobileTurnedFar =
+      this.gpuLastAllocCamDir.dot(_vec3A) < 0.84 &&
+      performance.now() - this.gpuLastFrustumReallocMs > 2200;
 
     if (
       this.engine.gpuPoolDirty ||
-      (camDist < 195 && this.gpuActiveStarDrawCount === 0) ||
-      (this.gpuStreamDone &&
-        (targetShiftSq > shiftThreshold * shiftThreshold || zoomShiftRatio > 0.45) &&
-        nowMs - this.gpuLastStreamStartMs > 340)
+      (this.gpuActiveStarDrawCount === 0 && this.gpuStreamDone) ||
+      (this.gpuStreamDone && mobileTurnedFar)
     ) {
       this.rebuildGpuGalaxyStarPool(camDist, true);
-    } else {
-      if (!this.gpuStreamDone) {
-        this.stepGpuStreamChunk(8000, 1.5);
-      }
-      if (this.engine.virtualMaskDirty && this.gpuStreamDone) {
-        this.syncVirtualGpuMask();
-      }
+    } else if (this.engine.virtualMaskDirty && this.gpuStreamDone) {
+      this.syncVirtualGpuMask();
     }
 
-    this.gpuGalaxyPoints.visible = this.gpuActiveStarDrawCount > 0;
-
-    // 2. High-Density 512x512 Pre-Baked Galaxy Impostors with True 3D Disk Inclination Foreshortening
-    this.camera.updateMatrixWorld();
-    const galaxies = this.engine.galaxies;
-    const gCount = Math.min(galaxies.length, MAX_MOBILE_IMPOSTORS);
-    const gPosAttr = this.mobileImpostorGeo.getAttribute('position') as THREE.BufferAttribute;
-    const gColAttr = this.mobileImpostorGeo.getAttribute('color') as THREE.BufferAttribute;
-    const gParamsAttr = this.mobileImpostorGeo.getAttribute('aGalParams') as THREE.BufferAttribute;
-    const gTiltAttr = this.mobileImpostorGeo.getAttribute('aGalTilt') as THREE.BufferAttribute;
-    const gPosArr = gPosAttr.array as Float32Array;
-    const gColArr = gColAttr.array as Float32Array;
-    const gParamsArr = gParamsAttr.array as Float32Array;
-    const gTiltArr = gTiltAttr.array as Float32Array;
-
-    for (let i = 0; i < gCount; i += 1) {
-      const g = galaxies[i];
-      gPosArr[i * 3] = g.x;
-      gPosArr[i * 3 + 1] = g.y;
-      gPosArr[i * 3 + 2] = g.z;
-      _tmpColor.set(g.colorTint);
-      gColArr[i * 3] = _tmpColor.r;
-      gColArr[i * 3 + 1] = _tmpColor.g;
-      gColArr[i * 3 + 2] = _tmpColor.b;
-
-      const fade3d = this.mobile3dGalFade.get(i) ?? 1.0;
-      const baseBright = g.starCount >= 300 ? 1.25 : 0.95;
-
-      const pOff = i * 4;
-      gParamsArr[pOff] = g.radius;
-      gParamsArr[pOff + 1] = encodeGalaxyMorphCode(resolveGalaxyMorphology(g));
-      gParamsArr[pOff + 2] = (this.engine.galSpinPhase[i] ?? 0) * (LIN_SHU_OMEGA_PATTERN * 0.35);
-      gParamsArr[pOff + 3] = baseBright * fade3d;
-
-      _vec3A
-        .set(g.spinAxis[0], g.spinAxis[1], g.spinAxis[2])
-        .transformDirection(this.camera.matrixWorldInverse);
-      const tOff = i * 3;
-      gTiltArr[tOff] = Math.atan2(-_vec3A.x, -_vec3A.y);
-      gTiltArr[tOff + 1] =
-        g.galaxyType === 'elliptical' ? 0.8 : Math.max(0.24, Math.abs(_vec3A.z));
-      gTiltArr[tOff + 2] = 0;
-    }
-    gPosAttr.needsUpdate = true;
-    gColAttr.needsUpdate = true;
-    gParamsAttr.needsUpdate = true;
-    gTiltAttr.needsUpdate = true;
-    this.mobileImpostorGeo.setDrawRange(0, gCount);
+    this.gpuGalaxyPoints.visible = true;
 
     // 3. Strict Frustum + Distance Budgeted Foreground Stars (max ~6,500)
     _projScreenMatrix.multiplyMatrices(
@@ -3092,13 +4343,7 @@ export class UniverseSceneController {
       colArr[out * 3] = rgb[0];
       colArr[out * 3 + 1] = rgb[1];
       colArr[out * 3 + 2] = rgb[2];
-      sizeArr[out] = s.isGalaxyCore
-        ? 1.55
-        : s.stage === 'black_hole'
-        ? 0.55
-        : s.stage === 'supernova'
-        ? 2.1
-        : THREE.MathUtils.clamp(0.68 + (s.radius / 0.058) * 0.72, 0.65, 1.48);
+      sizeArr[out] = this.computeStarParitySize(s);
       tempArr[out] = s.temperature;
 
       let kindFlag = 0;
@@ -3142,7 +4387,6 @@ export class UniverseSceneController {
     this.allStarsMat.uniforms.uGravLensEnabled.value = lensEnabledVal;
     this.gpuGalaxyMat.uniforms.uGravLensEnabled.value = lensEnabledVal;
     this.spiralDustMat.uniforms.uGravLensEnabled.value = lensEnabledVal;
-    this.mobileImpostorMat.uniforms.uGravLensEnabled.value = lensEnabledVal;
 
     if (!enabled) {
       this.bgStarsMat.uniforms.uGravLensCount.value = 0;
@@ -3150,7 +4394,6 @@ export class UniverseSceneController {
       this.allStarsMat.uniforms.uGravLensCount.value = 0;
       this.gpuGalaxyMat.uniforms.uGravLensCount.value = 0;
       this.spiralDustMat.uniforms.uGravLensCount.value = 0;
-      this.mobileImpostorMat.uniforms.uGravLensCount.value = 0;
       if (this.lensingPass) this.lensingPass.uniforms.uLensCount.value = 0;
       this.mobileLensGroup.visible = false;
       return;
@@ -3173,7 +4416,7 @@ export class UniverseSceneController {
       const g = galaxies[i];
       _vec3A.set(g.x, g.y, g.z).applyMatrix4(this.camera.matrixWorldInverse);
       const dl = -_vec3A.z;
-      if (dl <= 0.5 || dl > Math.max(900, camDist * 2.8)) continue;
+      if (dl <= g.radius * 1.45 || dl > Math.max(900, camDist * 2.8)) continue;
 
       const angX = Math.abs(_vec3A.x) / dl;
       const angY = Math.abs(_vec3A.y) / dl;
@@ -3219,7 +4462,6 @@ export class UniverseSceneController {
     this.allStarsMat.uniforms.uGravLensCount.value = lens3dCount;
     this.gpuGalaxyMat.uniforms.uGravLensCount.value = lens3dCount;
     this.spiralDustMat.uniforms.uGravLensCount.value = lens3dCount;
-    this.mobileImpostorMat.uniforms.uGravLensCount.value = lens3dCount;
 
     // 2. Schwarzschild Black-Hole-Only Post-Processing & Mobile Photon Ring Sprites
     const candidates = this.lensCandidateBuffer;
@@ -3398,6 +4640,8 @@ export class UniverseSceneController {
     const tracked = this.engine.planetViewMode !== 'none' ? this.getTrackedPlanet() : null;
     if (!tracked) {
       this.heroPlanetGroup.visible = false;
+      this.heroHostStarGroup.visible = false;
+      this.heroCompanionStarGroup.visible = false;
       return;
     }
 
@@ -3459,12 +4703,94 @@ export class UniverseSceneController {
     const effectiveBaseColor = resolvePlanetBaseColorHex(planet);
 
     this.heroSunLight.position.copy(_sunDir).multiplyScalar(12);
-    this.heroSunLight.color.set(effectiveSunHex);
+    // Keep hero planetary directional light neutral white so planet albedo stays true
+    this.heroSunLight.color.setHex(0xffffff);
 
+    // Position crisp origin-centered host star beacon + corona in the real orbital light direction
+    const beaconDist = 95;
+    const realSunDirLen = Math.max(
+      0.0005,
+      Math.hypot(star.x - _planetPos.x, star.y - _planetPos.y, star.z - _planetPos.z)
+    );
+    const distAu = Math.max(0.05, realSunDirLen / SCENE_UNITS_PER_AU);
+    const lum1 = Math.max(1e-6, computeStellarLuminositySun(star));
+    const rSolar1 =
+      Math.sqrt(lum1) * Math.pow(5778 / Math.max(700, star.temperature || 5778), 2);
+    const physAng1 = Math.asin(Math.min(0.42, (rSolar1 * 0.00465047) / distAu));
+    const starVisAng1 =
+      star.stage === 'black_hole'
+        ? THREE.MathUtils.clamp(physAng1 * 1.4, 0.026, 0.14)
+        : THREE.MathUtils.clamp(physAng1 * (inSurface ? 1.35 : 1.15), inSurface ? 0.024 : 0.028, 0.22);
+    const starDiskRadius1 = beaconDist * Math.tan(starVisAng1);
+
+    this.heroHostStarGroup.visible = true;
+    this.heroHostStarGroup.position.copy(_sunDir).multiplyScalar(beaconDist);
+    this.heroHostStarMesh.scale.setScalar(starDiskRadius1);
+    this.heroHostStarMat.uniforms.uTime.value = elapsedSec;
+    this.heroHostStarMat.uniforms.uColor.value.set(effectiveSunHex);
+    this.heroHostStarMat.uniforms.uOpacity.value = 1.0;
+    this.heroHostStarMat.uniforms.uIntensity.value = star.stage === 'supernova' ? 2.6 : 1.85;
+    this.heroHostStarMat.uniforms.uTemp.value = star.temperature || 5778;
+    this.heroHostStarMat.uniforms.uWavelengthMask.value = this.wavelengthMask;
+    if (this.heroHostStarMat.uniforms.uIsGiant) {
+      this.heroHostStarMat.uniforms.uIsGiant.value =
+        star.stage === 'red_giant' || star.stage === 'supergiant' ? 1.0 : 0.0;
+    }
+    if (this.heroHostStarMat.uniforms.uIsWhiteDwarf) {
+      this.heroHostStarMat.uniforms.uIsWhiteDwarf.value = star.stage === 'white_dwarf' ? 1.0 : 0.0;
+    }
+    if (this.heroHostStarMat.uniforms.uFalseColorMode) {
+      this.heroHostStarMat.uniforms.uFalseColorMode.value = this.graphicsConfig.falseColorWavelength ? 1.0 : 0.0;
+    }
+    this.heroHostStarCoronaMat.color.set(effectiveSunHex);
+    this.heroHostStarCoronaMat.opacity = star.stage === 'black_hole' ? 0.72 : 0.94;
+    this.heroHostStarCorona.scale.setScalar(
+      starDiskRadius1 * (this.graphicsConfig.bloomEnabled ? 5.8 : 4.2)
+    );
+
+    if (partnerStar && hasSun2) {
+      const d2Scene = Math.max(
+        0.0005,
+        Math.hypot(partnerStar.x - _planetPos.x, partnerStar.y - _planetPos.y, partnerStar.z - _planetPos.z)
+      );
+      const dist2Au = Math.max(0.05, d2Scene / SCENE_UNITS_PER_AU);
+      const lum2 = Math.max(1e-6, computeStellarLuminositySun(partnerStar));
+      const rSolar2 =
+        Math.sqrt(lum2) * Math.pow(5778 / Math.max(700, partnerStar.temperature || 5778), 2);
+      const physAng2 = Math.asin(Math.min(0.42, (rSolar2 * 0.00465047) / dist2Au));
+      const starVisAng2 = THREE.MathUtils.clamp(physAng2 * 1.15, 0.018, 0.16);
+      const starDiskRadius2 = beaconDist * Math.tan(starVisAng2);
+
+      this.heroCompanionStarGroup.visible = true;
+      this.heroCompanionStarGroup.position.copy(_vec3C).multiplyScalar(beaconDist);
+      this.heroCompanionStarMesh.scale.setScalar(starDiskRadius2);
+      this.heroCompanionStarMat.uniforms.uTime.value = elapsedSec;
+      this.heroCompanionStarMat.uniforms.uColor.value.set(partnerStar.colorHex);
+      this.heroCompanionStarMat.uniforms.uOpacity.value = 1.0;
+      this.heroCompanionStarMat.uniforms.uIntensity.value = 1.75;
+      this.heroCompanionStarMat.uniforms.uTemp.value = partnerStar.temperature || 5778;
+      this.heroCompanionStarMat.uniforms.uWavelengthMask.value = this.wavelengthMask;
+      this.heroCompanionStarCoronaMat.color.set(partnerStar.colorHex);
+      this.heroCompanionStarCoronaMat.opacity = 0.86;
+      this.heroCompanionStarCorona.scale.setScalar(
+        starDiskRadius2 * (this.graphicsConfig.bloomEnabled ? 5.2 : 3.8)
+      );
+    } else {
+      this.heroCompanionStarGroup.visible = false;
+    }
+
+    const axialTiltDeg = THREE.MathUtils.clamp(
+      planet.axialTiltDeg ?? getDefaultAxialTiltDeg(planet.planetType),
+      0,
+      180
+    );
+    const axialTiltRad = THREE.MathUtils.degToRad(axialTiltDeg);
     const cloudRotY = spin * 1.08 + elapsedSec * 0.008;
 
     this.heroPlanetGroup.visible = true;
     this.heroPlanetGroup.position.set(0, 0, 0);
+    // Align planet, clouds, and equatorial rings cleanly onto the tilted rotational axis
+    this.heroPlanetTiltPivot.rotation.set(0, 0, -axialTiltRad);
 
     this.heroTerrainMesh.scale.setScalar(1.0);
     this.heroTerrainMesh.rotation.y = spin;
@@ -3499,6 +4825,8 @@ export class UniverseSceneController {
     tUni.uCloudDensity.value = atmo.cloudDensity;
     tUni.uCloudRotY.value = cloudRotY;
     tUni.uCloudShadowEnabled.value = inSurface ? 0.65 : 1.0;
+    tUni.uSeasonShiftNorth.value = atmo.seasonShiftNorth;
+    tUni.uSeasonalTempDelta.value = atmo.seasonalTempDeltaK;
 
     this.heroCloudMesh.visible = atmo.cloudDensity > 0.015 && atmo.totalPressureBar > 0.002;
     this.heroCloudMesh.scale.setScalar(inSurface ? 1.032 : 1.012);
@@ -3579,7 +4907,8 @@ export class UniverseSceneController {
         this.heroRingPresetKey = rSpec.id;
       }
       this.heroRingMesh.scale.setScalar(1.0);
-      this.heroRingMesh.rotation.set(rSpec.tiltXRad, 0, rSpec.tiltZRad);
+      // Keep ring aligned to the planet's equatorial plane inside heroPlanetTiltPivot
+      this.heroRingMesh.rotation.set(Math.PI * 0.5, 0, 0);
       const rUni = this.heroRingMat.uniforms;
       rUni.uPreset.value = rSpec.code;
       rUni.uColorInner.value.set(rSpec.colorInner);
@@ -3613,11 +4942,12 @@ export class UniverseSceneController {
       return;
     }
 
-    // Compute dipole axis in hero space (tilted from rotational +Y by magneticTiltDeg and rotating with spin)
+    // Compute dipole axis in hero space (tilted from rotational axis by magneticTiltDeg and rotating with spin)
     const tiltRad = THREE.MathUtils.degToRad(mag.tiltDeg);
     const spinMag = spin * 0.96 + 0.35;
     this.magDipoleVec
       .set(Math.sin(tiltRad) * Math.cos(spinMag), Math.cos(tiltRad), Math.sin(tiltRad) * Math.sin(spinMag))
+      .applyAxisAngle(_vec3A.set(0, 0, 1), -axialTiltRad)
       .normalize();
 
     const upY = _basisN.set(0, 1, 0);
@@ -4076,7 +5406,7 @@ export class UniverseSceneController {
     const falseColorVal = this.graphicsConfig.falseColorWavelength ? 1.0 : 0.0;
     const inPlanetView = this.engine.planetViewMode !== 'none';
     const inSurface = this.engine.planetViewMode === 'planet_surface';
-    const trackedSurfaceCtx = inSurface ? this.getTrackedPlanet() : null;
+    const trackedCtx = inPlanetView ? this.getTrackedPlanet() : null;
     let planetHighlightPlaced = false;
 
     const activeIds = this.detailActiveIdsScratch;
@@ -4092,10 +5422,12 @@ export class UniverseSceneController {
         const s = this.engine.stars[i];
         const isTrackedHost = s.id === this.trackedPlanetStarId;
         const isTrackedPartner = Boolean(
-          trackedSurfaceCtx?.star.binaryPartnerId && s.id === trackedSurfaceCtx.star.binaryPartnerId
+          trackedCtx?.star.binaryPartnerId && s.id === trackedCtx.star.binaryPartnerId
         );
-        // In planet_surface mode, ONLY the host star (and its binary companion sun) render as 3D disks
-        if (inSurface && !isTrackedHost && !isTrackedPartner) continue;
+        // In planet_orbit / planet_surface mode, the crisp origin-centered heroScene star beacon renders the host star & partner
+        if (inPlanetView && (isTrackedHost || isTrackedPartner)) continue;
+        // In planet_surface mode, hide all other 3D star meshes
+        if (inSurface) continue;
 
         const dx = s.x - tx;
         const dy = s.y - ty;
@@ -4164,33 +5496,7 @@ export class UniverseSceneController {
 
         const hasHighEnergy = (this.wavelengthMask & (8 | 32)) !== 0;
 
-        // Physically scale host star (and its binary partner) apparent disk from planet_surface by angular diameter vs distance
-        let displayRadius = s.radius;
-        const isSurfaceSun =
-          inSurface &&
-          trackedSurfaceCtx &&
-          (isTrackedHost ||
-            (trackedSurfaceCtx.star.binaryPartnerId &&
-              s.id === trackedSurfaceCtx.star.binaryPartnerId));
-        if (isSurfaceSun && trackedSurfaceCtx) {
-          this.computePlanetWorldPos(trackedSurfaceCtx.star, trackedSurfaceCtx.planet, _planetPos);
-          const dScene = Math.max(
-            0.0005,
-            Math.hypot(s.x - _planetPos.x, s.y - _planetPos.y, s.z - _planetPos.z)
-          );
-          const distAu = Math.max(0.02, dScene / SCENE_UNITS_PER_AU);
-          const lumSun = computeStellarLuminositySun(s);
-          const rSolar =
-            Math.sqrt(Math.max(1e-6, lumSun)) *
-            Math.pow(5778 / Math.max(700, s.temperature || 5778), 2);
-          const rAu = rSolar * 0.00465047;
-          const angularRad = THREE.MathUtils.clamp(
-            Math.asin(Math.min(0.42, rAu / distAu)),
-            0.0025,
-            0.36
-          );
-          displayRadius = Math.max(0.00004, dScene * Math.tan(angularRad));
-        }
+        const displayRadius = s.radius;
 
         if (s.stage === 'black_hole') {
           if (s.isGalaxyCore) {
@@ -4231,7 +5537,7 @@ export class UniverseSceneController {
             mat.uniforms.uTime.value = elapsedSec;
             mat.uniforms.uOpacity.value = detailAlpha;
             mat.uniforms.uColor.value.set(s.colorHex);
-            mat.uniforms.uIntensity.value = s.stage === 'supernova' ? 3.5 : 2.35;
+            mat.uniforms.uIntensity.value = s.stage === 'supernova' ? 2.4 : 1.48;
             mat.uniforms.uTemp.value = s.temperature;
             mat.uniforms.uWavelengthMask.value = this.wavelengthMask;
             if (mat.uniforms.uIsGiant) {
@@ -4671,6 +5977,8 @@ export class UniverseSceneController {
 
     this.nebulaMesh.geometry.dispose();
     this.nebulaMat.dispose();
+    this.nebulaBakeTarget?.dispose();
+    this.nebulaBakeTarget = null;
     this.allStarsGeo.dispose();
     this.allStarsMat.dispose();
     this.galTexA.dispose();
@@ -4681,13 +5989,21 @@ export class UniverseSceneController {
     this.gpuGalaxyMat.dispose();
     this.spiralDustGeo.dispose();
     this.spiralDustMat.dispose();
-    this.impostorAtlas.dispose();
-    this.mobileImpostorGeo.dispose();
-    this.mobileImpostorMat.dispose();
     this.filamentGeo.dispose();
     this.filamentMat.dispose();
     this.darkMatterGeo.dispose();
     this.darkMatterMat.dispose();
+
+    if (this.auditTimerHandle !== null) {
+      window.clearTimeout(this.auditTimerHandle);
+      this.auditTimerHandle = null;
+    }
+    for (const w of this.gpuWorkers) {
+      w.terminate();
+    }
+    this.gpuWorkers.length = 0;
+    this.gpuWorkerPending = 0;
+    this.gpuWorkerResults = [];
 
     this.controls.dispose();
     this.composer?.dispose();

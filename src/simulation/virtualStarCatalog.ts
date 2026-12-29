@@ -9,9 +9,12 @@ import {
 } from '../types/universe';
 import {
   DEFAULT_APPROACH_DISTANCE_SCALE,
+  getDefaultGalaxyFormationAgeGyr,
+  getPlanetOccurrenceProbability,
   hexToRgbUnit,
-  PLANET_TYPE_ORDER,
+  pickKeplerPlanetType,
   PLANET_TYPE_PRESETS,
+  sampleTemperatureInClass,
   SCENE_UNITS_PER_AU,
   SPECTRAL_PRESETS,
   temperatureToColorHex,
@@ -130,39 +133,39 @@ export function getMorphologyDefaults(
   const r2 = ((Math.floor(seed / 997) * 2654435761) >>> 0) % 997 / 997;
   switch (morph) {
     case 'SA_grand': {
-      // Spans true Hubble Sa (tightly wound >=1.5 turns, rich bulge) to Sb (1.0..1.5 turns)
+      // Soft natural Sa/Sb trailing curves without rigid 4-arm right-angle cross bends
       const isSa = r2 < 0.58;
       return {
         galaxyType: 'spiral',
-        spiralArms: r1 < 0.4 ? 2 : r1 < 0.78 ? 3 : 4,
-        pitchAngle: isSa ? 5.45 + r1 * 1.95 : 3.65 + r1 * 1.45,
+        spiralArms: r1 < 0.58 ? 2 : r1 < 0.9 ? 3 : 4,
+        pitchAngle: isSa ? 3.55 + r1 * 1.1 : 2.85 + r1 * 0.95,
         barStrength: 0.04,
-        bulgeFraction: isSa ? 0.34 : 0.23,
-        spurStrength: isSa ? 0.48 : 0.68,
+        bulgeFraction: isSa ? 0.34 : 0.24,
+        spurStrength: isSa ? 0.45 : 0.65,
         colorTint: isSa ? '#BAE6FD' : '#7DD3FC',
       };
     }
     case 'SA_flocculent':
-      // True Hubble Sc: loosely wound (<= 1.0 turn), smaller 3D bulge, 4..6 feathered arms
+      // True Hubble Sc: wide multi-arm feathered spirals
       return {
         galaxyType: 'spiral',
-        spiralArms: r1 < 0.42 ? 4 : r1 < 0.76 ? 5 : 6,
-        pitchAngle: 2.25 + r1 * 1.05,
+        spiralArms: r1 < 0.42 ? 3 : r1 < 0.78 ? 5 : 6,
+        pitchAngle: 2.1 + r1 * 0.85,
         barStrength: 0.0,
-        bulgeFraction: 0.12,
+        bulgeFraction: 0.14,
         spurStrength: 0.92,
         colorTint: '#93C5FD',
       };
     case 'SB_barred': {
-      // Hubble SBb / SBa: smooth 3D bar blending seamlessly into 1.0..1.6-turn trailing arms
+      // Hubble SBb / SBa: smooth continuous bar tapering softly into 2-arm dominant spirals (never hooked 4-arm cross)
       const isSBa = r2 < 0.35;
       return {
         galaxyType: 'spiral',
-        spiralArms: r1 < 0.68 ? 2 : 4,
-        pitchAngle: isSBa ? 5.15 + r1 * 1.35 : 3.75 + r1 * 1.3,
-        barStrength: 0.78,
+        spiralArms: r1 < 0.84 ? 2 : 3,
+        pitchAngle: isSBa ? 3.35 + r1 * 0.95 : 2.75 + r1 * 0.9,
+        barStrength: 0.56,
         bulgeFraction: isSBa ? 0.31 : 0.24,
-        spurStrength: 0.64,
+        spurStrength: 0.62,
         colorTint: '#BAE6FD',
       };
     }
@@ -271,7 +274,7 @@ export function getMajorGalaxyClusters(g: GalaxyEntity): MajorGalaxyClusterDef[]
     const rCluster = r3d * cylFactor;
     const yCluster = r3d * Math.cos(phi) * 0.82;
     const angleCluster = uA * Math.PI * 2;
-    const clusterRadius = Math.max(0.75, gRadius * (0.042 + uSize * 0.028));
+    const clusterRadius = Math.max(1.0, gRadius * (0.062 + uSize * 0.042));
     const rFrac = r3d / gRadius;
     const omegaScale = 0.52 * Math.pow(Math.max(0.32, rFrac), -0.52);
 
@@ -453,37 +456,37 @@ export function computeSpiralWaveDisplacement(
   let barCrest = 0;
   let armBlend = 1.0;
   if (isBarred) {
-    const barEndFade = 1.0 - smoothstep(0.18, 0.44, rNorm);
-    const bulgeCoreRound = smoothstep(0.03, 0.15, rNorm); // Keeps innermost bulge spherical (zero bowtie pinch)
+    const barEndFade = 1.0 - smoothstep(0.16, 0.46, rNorm);
+    const bulgeCoreRound = smoothstep(0.03, 0.18, rNorm);
     const barEnv = barEndFade * bulgeCoreRound;
     const barPhase = 2.0 * thetaRot;
-    barPull = -0.36 * barStrength * Math.sin(barPhase) * barEnv * coherence;
-    barStretch = 1.0 + 0.32 * barStrength * Math.cos(barPhase) * barEnv;
-    barCrest = Math.pow(Math.max(0, Math.cos(barPhase)), 2.2) * barEndFade;
-    armBlend = smoothstep(0.18, 0.42, rNorm);
+    barPull = -0.26 * barStrength * Math.sin(barPhase) * barEnv * coherence;
+    barStretch = 1.0 + 0.24 * barStrength * Math.cos(barPhase) * barEnv;
+    barCrest = Math.pow(Math.max(0, Math.cos(barPhase)), 2.0) * barEndFade;
+    armBlend = smoothstep(0.14, 0.46, rNorm);
   }
 
-  // Soft Jacobian compression (< 0.70) produces lush, wide, continuous arms instead of 1px wires
-  const armAmp = isFlocculent ? 0.56 : 0.64;
+  // Softer wide Jacobian compression eliminates sharp skeletal swastika hooks
+  const armAmp = isFlocculent ? 0.44 : 0.52;
   const dThetaMain = -(armAmp / arms) * Math.sin(armPhase) * coherence * armBlend;
-  const mainCrest = Math.pow(Math.max(0, 0.5 + 0.5 * Math.cos(armPhase)), 2.6) * armBlend;
+  const mainCrest = Math.pow(Math.max(0, 0.5 + 0.5 * Math.cos(armPhase)), 2.2) * armBlend;
 
-  // Feathered outer spurs only peel gently off outer arm flanks (never cut across main arm crests)
+  // Feathered outer spurs peel gently off outer arm flanks
   const spurFreq = arms * 2 + 1;
-  const spurPhase = spurFreq * (thetaRot + pitch * 1.24 * uLog) + Math.sin(rNorm * 5.2) * 0.28;
-  const spurGain = isFlocculent ? 0.34 : 0.22;
+  const spurPhase = spurFreq * (thetaRot + pitch * 1.18 * uLog) + Math.sin(rNorm * 5.2) * 0.28;
+  const spurGain = isFlocculent ? 0.32 : 0.20;
   const spurEnv =
-    smoothstep(0.28, 0.68, rNorm) * (1.0 - mainCrest * 0.68) * armBlend;
+    smoothstep(0.26, 0.68, rNorm) * (1.0 - mainCrest * 0.58) * armBlend;
   const dThetaSpur = -(spurGain / spurFreq) * Math.sin(spurPhase) * coherence * spurEnv;
   const spurCrest =
-    Math.pow(Math.max(0, 0.5 + 0.5 * Math.cos(spurPhase)), 3.0) * (spurGain * 1.35) * spurEnv;
+    Math.pow(Math.max(0, 0.5 + 0.5 * Math.cos(spurPhase)), 2.4) * (spurGain * 1.25) * spurEnv;
 
   const radialBunch =
-    1.0 - (0.065 * Math.cos(armPhase) * armBlend + 0.028 * Math.cos(spurPhase) * spurEnv) * coherence;
+    1.0 - (0.045 * Math.cos(armPhase) * armBlend + 0.02 * Math.cos(spurPhase) * spurEnv) * coherence;
 
-  const crestBoost = Math.min(1.0, (mainCrest + spurCrest + barCrest * 0.85) * coherence);
-  // Keep faint disk light visible between arms so galaxies feel cohesive, not hollow skeletons
-  const interArmDim = 0.44 + 0.56 * Math.min(1.0, crestBoost * 1.25);
+  const crestBoost = Math.min(1.0, (mainCrest + spurCrest + barCrest * 0.72) * coherence);
+  // Lingering smooth gradient between arms (keeps subtle glow without dark voids or flat frisbee look)
+  const interArmDim = 0.28 + 0.72 * Math.pow(Math.max(0, crestBoost), 1.15);
 
   return {
     thetaEff: thetaOrb + barPull + dThetaMain + dThetaSpur,
@@ -532,19 +535,20 @@ export function fillVirtualStarGpuScratch(
   let clusterIdx = -1;
   let stellarComponent: StellarComponent = 'disk';
 
-  if (isMajor && clusters.length > 0 && slotIdx % 11 === 0) {
-    // Component 4 (Major Galaxies Only): High-density Halo Globular Clusters (King/Plummer spheres)
+  if (isMajor && clusters.length > 0 && slotIdx % 9 === 0) {
+    // Component 4 (Major Galaxies Only): Rich soft spherical King-profile Halo Globular Clusters
     isGlobular = 1;
     stellarComponent = 'globular';
-    clusterIdx = Math.floor(slotIdx / 11) % clusters.length;
+    clusterIdx = Math.floor(slotIdx / 9) % clusters.length;
     const c = clusters[clusterIdx];
-    const rStar = c.clusterRadius * Math.pow(uR, 1.08);
+    const rKing = Math.pow(uR, 0.72) / (0.58 + 0.42 * uR);
+    const rStar = c.clusterRadius * 0.96 * Math.min(1.0, rKing);
     const phiStar = Math.acos(2 * uY1 - 1);
     const thetaStar = uTheta * Math.PI * 2;
     const sinPhi = Math.sin(phiStar);
 
     const dxStar = rStar * sinPhi * Math.cos(thetaStar);
-    const dyStar = rStar * Math.cos(phiStar) * 0.94;
+    const dyStar = rStar * Math.cos(phiStar) * 0.96;
     const dzStar = rStar * sinPhi * Math.sin(thetaStar);
 
     const sx0 = c.rCluster * Math.cos(c.angleCluster) + dxStar;
@@ -554,14 +558,15 @@ export function fillVirtualStarGpuScratch(
     yLocal = c.yCluster + dyStar;
     omegaScale = c.omegaScale;
     isDisk = 0;
-  } else if (isMajor && slotIdx % 9 === 0) {
-    // Component 3 (Major Galaxies Only): Extended 3D Pop-II Stellar Halo reaching 0.35..1.90 R_gal
+  } else if (isMajor && slotIdx % 6 === 0) {
+    // Component 3 (Major Galaxies Only): Wide, rich 3D Pop-II Stellar Halo envelope
     stellarComponent = 'halo';
-    const rFracHalo = 0.32 + 1.56 * Math.pow(uR, 1.32);
-    rLocal = Math.max(0.4, gRadius * rFracHalo);
+    const uSmooth = Math.min(0.992, uR);
+    const rFracHalo = 0.08 + 1.85 * Math.pow(uSmooth, 1.28);
+    rLocal = Math.max(0.18, gRadius * rFracHalo);
     const phi = Math.acos(2 * uY1 - 1);
-    yLocal = rLocal * Math.cos(phi) * 0.78;
-    omegaScale = 0.42 * Math.pow(Math.max(0.35, rFracHalo), -0.45);
+    yLocal = rLocal * Math.cos(phi) * 0.88;
+    omegaScale = 0.38 * Math.pow(Math.max(0.35, rFracHalo), -0.45);
     isDisk = 0;
   } else {
     const morphDef = getMorphologyDefaults(morph, galSeed);
@@ -624,106 +629,140 @@ export function fillVirtualStarGpuScratch(
       const xB = r3d * barMul * sinP * Math.cos(baseAngle);
       const zB = r3d * barMul * sinP * Math.sin(baseAngle);
       rLocal = Math.max(0.0015 * gRadius, Math.hypot(xB, zB));
-      yLocal = r3d * Math.cos(phi) * (isLenticular ? 0.66 : 0.56);
+      yLocal = r3d * Math.cos(phi) * (isLenticular ? 0.76 : 0.72);
       // Coherent inner bulge/bar rotation reduces radial smearing of triaxial core
       omegaScale = morph === 'SB_barred' ? LIN_SHU_OMEGA_PATTERN * 0.92 : 0.54;
       isDisk = 0;
     } else {
-      // Component 2: Continuous Exponential Axisymmetric Disk with sech^2 vertical flare/taper
+      // Component 2: Continuous Exponential Axisymmetric Disk with gentle outer vertical flare
       // Never pre-clumped into spirals at t=0, so differential rotation NEVER creates concentric rings!
       stellarComponent = 'disk';
       isDisk = 1;
       const rNorm = Math.max(0.02, diskR);
       rLocal = gRadius * rNorm;
-      const baseHz = gRadius * (isLenticular ? 0.036 : 0.02);
-      const edgeTaper = 1.0 - 0.42 * smoothstep(0.65, 1.38, rNorm);
+      const baseHz = gRadius * (isLenticular ? 0.040 : 0.028);
+      const edgeFlare = 1.0 + 0.28 * smoothstep(0.55, 1.35, rNorm);
       const uClamped = Math.max(0.015, Math.min(0.985, uY1));
-      yLocal = baseHz * edgeTaper * 0.5 * Math.log(uClamped / (1.0 - uClamped));
+      yLocal = baseHz * edgeFlare * 0.5 * Math.log(uClamped / (1.0 - uClamped));
       omegaScale = Math.pow(Math.max(0.26, rNorm / 0.52), -0.68);
     }
   }
 
+  const ageGyr = g.formationAgeGyr ?? getDefaultGalaxyFormationAgeGyr(morph, galSeed);
+  const ageNorm = Math.max(0, Math.min(1, ageGyr / 13.5)); // 0 = newborn starburst, 1 = ancient quenched
+  const uTemp = rand01(galSeed, slotIdx, 19);
+
   let spectralClass: SpectralClass = 'M';
-  let temperature = 3050;
   let size = 0.86;
   let kindFlag = 0;
 
   if (isGlobular) {
-    if (uSpec < 0.11) {
+    // Ancient globular cluster: uniform muted sizes, strictly A < F < G < K < M (+ BD), zero O/B
+    if (uSpec < 0.006) {
+      spectralClass = 'A';
+      size = 0.88;
+    } else if (uSpec < 0.032) {
       spectralClass = 'F';
-      temperature = 6650;
-      size = 1.24;
-    } else if (uSpec < 0.38) {
+      size = 0.82;
+    } else if (uSpec < 0.11) {
+      spectralClass = 'G';
+      size = 0.76;
+    } else if (uSpec < 0.28) {
       spectralClass = 'K';
-      temperature = 4350;
-      size = 1.1;
-    } else if (uSpec < 0.88) {
+      size = 0.7;
+    } else if (uSpec < 0.87) {
       spectralClass = 'M';
-      temperature = 3150;
-      size = 0.92;
+      size = 0.62;
     } else {
       spectralClass = 'BD';
-      temperature = 1550;
-      size = 0.68;
+      size = 0.48;
     }
   } else if (!isDisk || isLenticular) {
-    // Bulge / Halo / Elliptical / S0 older yellow-red stellar population
-    if (stellarComponent === 'bulge' && isMajor && uSpec < 0.09) {
-      spectralClass = 'G';
-      temperature = 5680;
-      size = 1.12;
-    } else if (uSpec < 0.045) {
+    // Bulge / Halo / Elliptical / S0: strict Kroupa/Chabrier IMF (O <<< B < A < F < G < K < M, B/O >= 25)
+    const isHaloPop = stellarComponent === 'halo';
+    const popScale = isHaloPop ? 0.72 : 1.0;
+    const youth = isHaloPop ? 0 : Math.max(0, 1 - ageNorm / 0.38);
+    const cO = youth * 0.00018;
+    const cB = cO + youth * 0.0048; // ~26x O
+    const cA = cB + 0.004 + (1 - ageNorm) * 0.018;
+    const cF = cA + 0.018 + (1 - ageNorm) * 0.028;
+    const cG = cF + 0.068 + (1 - ageNorm) * 0.026;
+    const cK = cG + 0.16 + (1 - ageNorm) * 0.015;
+    const cM = cK + 0.63 - (1 - ageNorm) * 0.075;
+    if (uSpec < cO) {
+      spectralClass = 'O';
+      size = 1.62 * popScale;
+      kindFlag = 1;
+    } else if (uSpec < cB) {
+      spectralClass = 'B';
+      size = 1.42 * popScale;
+      kindFlag = 1;
+    } else if (uSpec < cA) {
+      spectralClass = 'A';
+      size = 1.24 * popScale;
+    } else if (uSpec < cF) {
       spectralClass = 'F';
-      temperature = 6400;
-      size = 1.12;
-    } else if (uSpec < 0.26) {
+      size = 1.06 * popScale;
+    } else if (uSpec < cG) {
+      spectralClass = 'G';
+      size = 0.96 * popScale;
+    } else if (uSpec < cK) {
       spectralClass = 'K';
-      temperature = 4350;
-      size = 1.0;
-    } else if (uSpec < 0.83) {
+      size = 0.84 * popScale;
+    } else if (uSpec < cM) {
       spectralClass = 'M';
-      temperature = 3050;
-      size = stellarComponent === 'halo' ? 0.78 : isUltraCompact ? 0.82 : 0.86;
+      size = 0.68 * popScale;
     } else {
       spectralClass = 'BD';
-      temperature = 1450;
-      size = 0.64;
+      size = 0.5 * popScale;
     }
   } else {
-    // Active star-forming disk / irregular starbursts
-    const youngBoost = morph === 'Irr_starburst' ? 1.65 : 1.0;
-    if (uSpec < 0.015 * youngBoost) {
+    // Active disk / irregular starbursts: strict Kroupa/Chabrier IMF (O <<< B < A < F < G < K < M, B/O >= 22)
+    const youngScale = (morph === 'Irr_starburst' ? 1.25 : 1.0) * Math.max(0.0, 1.32 - ageNorm * 1.35);
+    const pO = ageNorm > 0.72 ? 0 : Math.min(0.00028, 0.00018 * youngScale);
+    const pB = ageNorm > 0.78 ? 0 : Math.min(0.0075, Math.max(pO * 24, 0.0048 * youngScale));
+    const pA = 0.016 + (1 - ageNorm) * 0.022;
+    const pF = 0.04 + (1 - ageNorm) * 0.026;
+    const pG = 0.082 + (1 - ageNorm) * 0.024;
+    const pK = 0.16 + (1 - ageNorm) * 0.015;
+    const pM = 0.58 - (1 - ageNorm) * 0.06;
+    const cO = pO;
+    const cB = cO + pB;
+    const cA = cB + pA;
+    const cF = cA + pF;
+    const cG = cF + pG;
+    const cK = cG + pK;
+    const cM = cK + pM;
+    if (uSpec < cO) {
       spectralClass = 'O';
-      temperature = 33000;
-      size = 1.56;
+      size = 1.74;
       kindFlag = 1;
-    } else if (uSpec < 0.068 * youngBoost) {
+    } else if (uSpec < cB) {
       spectralClass = 'B';
-      temperature = 15500;
-      size = 1.34;
+      size = 1.48;
       kindFlag = 1;
-    } else if (uSpec < 0.16) {
+    } else if (uSpec < cA) {
       spectralClass = 'A';
-      temperature = 8400;
-      size = 1.18;
-    } else if (uSpec < 0.27) {
+      size = 1.26;
+    } else if (uSpec < cF) {
+      spectralClass = 'F';
+      size = 1.08;
+    } else if (uSpec < cG) {
       spectralClass = 'G';
-      temperature = 5780;
-      size = 1.02;
-    } else if (uSpec < 0.44) {
+      size = 0.96;
+    } else if (uSpec < cK) {
       spectralClass = 'K';
-      temperature = 4300;
-      size = 0.9;
-    } else if (uSpec < 0.86) {
-      spectralClass = 'M';
-      temperature = 3050;
       size = 0.78;
+    } else if (uSpec < cM) {
+      spectralClass = 'M';
+      size = 0.62;
     } else {
       spectralClass = 'BD';
-      temperature = 1450;
-      size = 0.62;
+      size = 0.48;
     }
   }
+
+  const temperature = sampleTemperatureInClass(spectralClass, uTemp);
 
   out.rLocal = rLocal;
   out.baseAngle = baseAngle;
@@ -960,8 +999,8 @@ export function queryGalaxyVicinitySlots(
 
   const gRadius = Math.max(0.9, g.radius);
   const isMajor = isMajorGalaxy(g);
-  const rMinSearch = Math.max(0, (rTarget - bubbleRadius * 1.15) / gRadius);
-  const rMaxSearch = (rTarget + bubbleRadius * 1.15) / gRadius;
+  const rMinSearch = Math.max(0, (rTarget - bubbleRadius * 1.4) / gRadius);
+  const rMaxSearch = (rTarget + bubbleRadius * 1.4) / gRadius;
   const bubbleSq = bubbleRadius * bubbleRadius;
 
   const results: VicinityCandidate[] = [];
@@ -1036,9 +1075,9 @@ export function queryGalaxyVicinitySlots(
         : Math.pow(Math.max(0.26, rMidNorm / 0.52), -0.68);
 
     const angHalfWidth =
-      rTarget <= bubbleRadius * 1.45
+      rTarget <= bubbleRadius * 2.2
         ? Math.PI + 0.1
-        : Math.min(Math.PI, Math.asin(Math.min(1, (bubbleRadius * 1.45) / Math.max(0.5, rMid))) + 0.72);
+        : Math.min(Math.PI, Math.asin(Math.min(1, (bubbleRadius * 2.0) / Math.max(0.5, rMid))) + 0.95);
 
     const invCenterTheta0 = thetaTarget - spinPhase * omegaEst;
 
@@ -1063,9 +1102,9 @@ export function queryGalaxyVicinitySlots(
   if (isMajor && rMaxSearch >= 0.42 && rMinSearch <= 1.92) {
     const omegaHaloEst = 0.48;
     const angHalfWidth =
-      rTarget <= bubbleRadius * 1.35
+      rTarget <= bubbleRadius * 1.8
         ? Math.PI + 0.1
-        : Math.min(Math.PI, Math.asin(Math.min(1, (bubbleRadius * 1.35) / Math.max(1.0, rTarget))) + 0.36);
+        : Math.min(Math.PI, Math.asin(Math.min(1, (bubbleRadius * 1.8) / Math.max(1.0, rTarget))) + 0.65);
     const invHaloTheta0 = thetaTarget - spinPhase * omegaHaloEst;
 
     for (let sector = 0; sector < VIRTUAL_SECTORS; sector += 1) {
@@ -1313,23 +1352,40 @@ export function buildCompactDeterministicPlanets(
   starRadius: number,
   spectralClass: SpectralClass
 ): PlanetOrbit[] {
-  if (spectralClass === 'BH' || spectralClass === 'NS') return [];
+  const occurrenceProb = getPlanetOccurrenceProbability(spectralClass);
+  if (occurrenceProb <= 0) return [];
   const pRoll = rand01(galSeed, slotIdx, 19);
-  if (pRoll > 0.18) return [];
+  if (pRoll >= occurrenceProb) return [];
 
-  const count = 1 + (hashSlot32(galSeed, slotIdx, 23) % 3);
+  const starMass = SPECTRAL_PRESETS[spectralClass]?.mass ?? 1.0;
+  // Low-mass M/K/G dwarfs frequently host compact multi-planet systems (1..4); massive stars mostly 1..2
+  const maxCount =
+    spectralClass === 'M' || spectralClass === 'K' || spectralClass === 'G'
+      ? 4
+      : spectralClass === 'F' || spectralClass === 'BD'
+      ? 3
+      : 2;
+  const count = 1 + (hashSlot32(galSeed, slotIdx, 23) % maxCount);
   const letters = 'bcdefgh';
   const planets: PlanetOrbit[] = [];
-  let cursorAxis = Math.max(starRadius * 2.8, 0.45 * SCENE_UNITS_PER_AU);
+  // Kepler inner-edge scaling: proportional to M_*^(1/3)
+  const innerAu = Math.max(0.18, 0.36 * Math.pow(Math.max(0.08, starMass), 1 / 3));
+  let cursorAxis = Math.max(starRadius * 3.0, innerAu * SCENE_UNITS_PER_AU);
 
   for (let i = 0; i < count; i += 1) {
-    const rType = hashSlot32(galSeed, slotIdx, 30 + i) % PLANET_TYPE_ORDER.length;
-    const pType: PlanetType = PLANET_TYPE_ORDER[rType];
+    const pType: PlanetType = pickKeplerPlanetType(
+      spectralClass,
+      rand01(galSeed, slotIdx, 30 + i),
+      i
+    );
     const spec = PLANET_TYPE_PRESETS[pType];
-    const semiMajorAxis = Number(cursorAxis.toFixed(5));
-    cursorAxis += (0.28 + rand01(galSeed, slotIdx, 40 + i) * 0.34) * SCENE_UNITS_PER_AU;
+    const semiMajorAxis = Number(Math.min(0.38, cursorAxis).toFixed(5));
+    const stepAu =
+      pType === 'gas_giant' || pType === 'ice_giant'
+        ? 0.55 + rand01(galSeed, slotIdx, 40 + i) * 0.72
+        : 0.24 + rand01(galSeed, slotIdx, 40 + i) * 0.34;
+    cursorAxis += stepAu * SCENE_UNITS_PER_AU;
     const angle = rand01(galSeed, slotIdx, 50 + i) * Math.PI * 2;
-    const starMass = SPECTRAL_PRESETS[spectralClass]?.mass ?? 1.0;
 
     planets.push({
       id: `vpl_${galSeed.toString(36)}_${slotIdx}_${i}`,
@@ -1367,12 +1423,17 @@ export function createMaterializedStarEntity(
   const galSeed = g.seed ?? hashString32(g.id);
   const starName = `${g.name} #${String(sample.slotIdx + 1).padStart(5, '0')}`;
 
-  // Apply spiral density wave shock excitation if passing through an arm crest
+  // Apply spiral density wave shock excitation modulated by host galaxy epoch (syncs with GPU shader 45000K cap)
+  const ageGyr =
+    g.formationAgeGyr ??
+    getDefaultGalaxyFormationAgeGyr(resolveGalaxyMorphology(g), galSeed);
+  const ageNorm = Math.max(0, Math.min(1, ageGyr / 13.5));
+  const youngGain = Math.max(0, 1.15 - ageNorm * 1.45);
   let temp = sample.temperature;
   let cls = sample.spectralClass;
   let colHex = sample.colorHex;
-  if (crestBoost > 0.65 && sample.isDisk > 0.5 && sample.kindFlag > 0.5) {
-    temp = Math.min(36000, temp * 1.12);
+  if (crestBoost > 0.65 && sample.isDisk > 0.5 && sample.kindFlag > 0.5 && youngGain > 0.1) {
+    temp = Math.min(45000, temp * (1.0 + 0.18 * youngGain));
     cls = temperatureToSpectralClass(temp);
     colHex = temperatureToColorHex(temp);
   }

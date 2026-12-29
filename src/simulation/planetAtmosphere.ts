@@ -5,7 +5,7 @@ import {
   PlanetOrbit,
   PlanetType,
 } from '../types/universe';
-import { SCENE_UNITS_PER_AU } from './universeConstants';
+import { getDefaultAxialTiltDeg, SCENE_UNITS_PER_AU } from './universeConstants';
 
 export const PLANET_GAS_CATALOG: PlanetGasSpec[] = [
   // Primary 5 gases shown in basic quick-slider mode
@@ -1058,6 +1058,48 @@ export function solvePlanetAtmosphere(
     biomeLabel = '건조 분지 · 계절성 호수';
   }
 
+  // Axial tilt & orbital seasonal cycle (aligned 1:1 with heroPlanetTiltPivot rotation.z = -tiltRad)
+  const axialTiltDeg = Math.max(
+    0,
+    Math.min(180, planet.axialTiltDeg ?? getDefaultAxialTiltDeg(pType))
+  );
+  const tiltRad = (axialTiltDeg * Math.PI) / 180;
+  const effObliquityDeg = Math.min(axialTiltDeg, 180 - axialTiltDeg);
+  const orbitInc = planet.inclination ?? 0;
+  const sx = -Math.cos(planet.angle);
+  const sy = -Math.sin(planet.angle) * Math.sin(orbitInc);
+  const sz = -Math.sin(planet.angle);
+  const sLen = Math.max(1e-6, Math.hypot(sx, sy, sz));
+  const subsolarSin = Math.max(
+    -1,
+    Math.min(1, (Math.sin(tiltRad) * sx + Math.cos(tiltRad) * sy) / sLen)
+  );
+  const subsolarLatitudeDeg = (Math.asin(subsolarSin) * 180) / Math.PI;
+  // Orbital derivative of subsolar latitude tells whether the northern hemisphere is warming or cooling
+  const subsolarVel = Math.sin(tiltRad) * Math.sin(planet.angle) - Math.cos(tiltRad) * Math.cos(planet.angle) * Math.sin(orbitInc);
+  const maxSubSin = Math.max(0.001, Math.sin((effObliquityDeg * Math.PI) / 180));
+  const seasonShiftNorth =
+    effObliquityDeg < 0.8 ? 0 : Math.max(-1, Math.min(1, subsolarSin / maxSubSin));
+
+  const formatSeason = (shift: number, warming: boolean): string => {
+    if (effObliquityDeg < 2.0) return '계절 없음';
+    if (shift >= 0.42) return effObliquityDeg > 60 ? '극한 여름' : '여름';
+    if (shift <= -0.42) return effObliquityDeg > 60 ? '극한 겨울' : '겨울';
+    return warming ? '봄' : '가을';
+  };
+
+  const seasonNorthKo = formatSeason(seasonShiftNorth, subsolarVel >= 0);
+  const seasonSouthKo = formatSeason(-seasonShiftNorth, subsolarVel < 0);
+  const seasonSummaryKo =
+    effObliquityDeg < 2.0
+      ? '연중 일정 (기울기 미미)'
+      : `북반구 ${seasonNorthKo} · 남반구 ${seasonSouthKo}`;
+
+  // Hemispheric seasonal temperature swing (modulated moderately on ocean-buffered worlds)
+  const thermalInertiaFactor = pType === 'ocean' ? 0.68 : pType === 'gas_giant' || pType === 'ice_giant' ? 0.35 : 1.0;
+  const maxSeasonalSwingK = Math.min(48, effObliquityDeg * 0.56 * thermalInertiaFactor);
+  const seasonalTempDeltaK = Math.round(maxSeasonalSwingK * Math.abs(seasonShiftNorth) * 10) / 10;
+
   return {
     totalPressureBar,
     surfaceTempK,
@@ -1084,6 +1126,13 @@ export function solvePlanetAtmosphere(
     moistureLevel,
     habitabilityScore,
     biomeLabel,
+    axialTiltDeg,
+    subsolarLatitudeDeg,
+    seasonNorthKo,
+    seasonSouthKo,
+    seasonSummaryKo,
+    seasonalTempDeltaK,
+    seasonShiftNorth,
   };
 }
 

@@ -6,10 +6,12 @@ import {
   Sliders,
   Smartphone,
   Sparkles,
+  Sun,
   X,
 } from 'lucide-react';
 import { graphicsPresetPatch, WAVELENGTH_BANDS } from '../simulation/universeConstants';
 import {
+  CrossValidationReport,
   GraphicsConfig,
   GraphicsQualityPreset,
   MobileModeSetting,
@@ -23,6 +25,8 @@ interface SettingsModalProps {
   autoStarFormation: boolean;
   graphicsConfig: GraphicsConfig;
   isMobileActive: boolean;
+  crossValidation?: CrossValidationReport;
+  onRunCrossValidation?: () => void;
   onToggleWavelength: (band: WavelengthBand) => void;
   onToggleDarkMatter: () => void;
   onToggleAutoStarFormation: () => void;
@@ -46,6 +50,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   autoStarFormation,
   graphicsConfig,
   isMobileActive,
+  crossValidation,
+  onRunCrossValidation,
   onToggleWavelength,
   onToggleDarkMatter,
   onToggleAutoStarFormation,
@@ -245,7 +251,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <div className="flex items-center justify-between">
                 <span className="font-semibold text-slate-200 flex items-center gap-1.5">
                   <Smartphone className="w-3.5 h-3.5 text-teal-400" />
-                  <span>모바일 최적화 모드 (무GPU 수백만 항성 아틀라스)</span>
+                  <span>모바일 최적화 모드 (경량 GPU 개별 항성 풀)</span>
                 </span>
                 <span className="text-[11px] font-mono-tabular text-teal-300">
                   {isMobileActive ? '모바일 경로 활성' : 'GPU 하이브리드 활성'}
@@ -274,7 +280,44 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 ))}
               </div>
               <p className="text-[11px] text-slate-400 leading-relaxed">
-                모바일 모드에서는 고성능 GPU 없이도 사전 베이킹된 다중 은하 임포스터 아틀라스와 절두체 컬링으로 수백만 개 규모 항성을 매끄럽게 표시합니다. (데스크톱 GPU 최적화는 변경되지 않습니다)
+                모바일 모드에서도 2D 임포스터 없이 실제 개별 GPU 항성(최대 60만 정점 풀)과 절두체 우선 할당으로 모든 은하를 쾌적하게 렌더링합니다. (데스크톱은 최대 400만 정점 풀, 35B/정점 무손실 정밀도)
+              </p>
+            </div>
+
+            {/* Global Screen Brightness (Tone Mapping Exposure) */}
+            <div className="p-3 rounded-lg bg-slate-900/80 border border-slate-800 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-semibold text-slate-200 flex items-center gap-1.5">
+                  <Sun className="w-3.5 h-3.5 text-amber-400" />
+                  <span>전체 화면 밝기 (노출)</span>
+                </span>
+                <div className="flex items-center gap-2 shrink-0">
+                  <span className="font-mono-tabular text-amber-300">
+                    {(graphicsConfig.exposure ?? 1.1).toFixed(2)}×
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => onUpdateGraphics({ exposure: 1.1 })}
+                    className="px-2 py-0.5 rounded text-[10px] border border-slate-700 text-slate-300 hover:text-white hover:bg-slate-800 transition-colors cursor-pointer"
+                  >
+                    초기화
+                  </button>
+                </div>
+              </div>
+              <input
+                type="range"
+                min={0.35}
+                max={2.4}
+                step={0.05}
+                value={graphicsConfig.exposure ?? 1.1}
+                onChange={(e) =>
+                  onUpdateGraphics({ exposure: parseFloat(e.target.value) })
+                }
+                aria-label="전체 화면 밝기 (노출)"
+                className="cosmos-slider amber w-full"
+              />
+              <p className="text-[11px] text-slate-400 leading-relaxed">
+                항성·은하·행성의 색온도 비율을 유지하면서 전체 장면의 노출 밝기만 조절합니다. (기본값 1.10×)
               </p>
             </div>
 
@@ -418,6 +461,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     key: 'chromaticAberration',
                     label: '광학 색수차 · 비네팅',
                   },
+                  {
+                    key: 'showFilaments',
+                    label: '우주망 필라멘트 선 (기본 OFF)',
+                  },
                 ] as const
               ).map((item) => {
                 const active = graphicsConfig[item.key];
@@ -436,6 +483,116 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </button>
                 );
               })}
+              <button
+                type="button"
+                onClick={() =>
+                  onUpdateGraphics({
+                    dynamicResolution: graphicsConfig.dynamicResolution === false,
+                  })
+                }
+                className={`px-2.5 py-2 rounded-lg text-[11px] font-medium border transition-colors text-left cursor-pointer ${
+                  graphicsConfig.dynamicResolution !== false
+                    ? 'bg-sky-500/20 text-sky-200 border-sky-400/45 font-semibold'
+                    : 'bg-slate-900 text-slate-400 border-slate-800 hover:text-slate-200'
+                }`}
+              >
+                동적 해상도 자동 조절: {graphicsConfig.dynamicResolution !== false ? 'ON' : 'OFF'}
+              </button>
+            </div>
+
+            {/* Unified GPU↔CPU Cross-Validation & Tiered IMF / Planet Diagnostics */}
+            <div className="pt-3 border-t border-slate-800/80 space-y-2.5 text-[11px]">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <div className="font-semibold text-slate-200">
+                    통합 GPU↔CPU 교차검증 · IMF 진단
+                  </div>
+                  <p className="text-[11px] text-slate-400">
+                    모든 항성을 단일 GPU 셰이더로 연산하고 병렬 CPU 워커가 전수 검증·자동 보정합니다.
+                  </p>
+                </div>
+                {onRunCrossValidation && (
+                  <button
+                    type="button"
+                    onClick={onRunCrossValidation}
+                    className="px-2.5 py-1.5 rounded-lg border border-slate-700 bg-slate-900 hover:bg-slate-800 text-slate-200 font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer"
+                  >
+                    전수 교차검증 재실행
+                  </button>
+                )}
+              </div>
+
+              {crossValidation ? (
+                <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-2.5 space-y-1.5 font-mono-tabular text-slate-300">
+                  <div className="flex items-center justify-between">
+                    <span className="text-slate-400">권한 모드</span>
+                    <span className="text-slate-100">
+                      {crossValidation.mode === 'gpu-lead'
+                        ? 'GPU 주도'
+                        : crossValidation.mode === 'balanced'
+                        ? '균형 병렬'
+                        : 'CPU 검증 집중'}
+                      {crossValidation.freeWorldStarCount > 0
+                        ? ` · 자유좌표 ${crossValidation.freeWorldStarCount}`
+                        : ''}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <span className="text-slate-400">전수 검증</span>
+                    <span className="text-sky-300">
+                      {crossValidation.auditedSlots.toLocaleString()} /{' '}
+                      {crossValidation.totalSlots.toLocaleString()} ({crossValidation.progressPct}%)
+                      · {crossValidation.lastSweepMs}ms
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <span className="text-slate-400">자동 보정 (NaN / 좌표 / IMF)</span>
+                    <span className="text-slate-200">
+                      {crossValidation.nanFixed} / {crossValidation.posFixed} /{' '}
+                      {crossValidation.imfFixed}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <span className="text-slate-400">전역 IMF · B/O 비율</span>
+                    <span
+                      className={
+                        crossValidation.imfGlobalOk ? 'text-emerald-300' : 'text-amber-300'
+                      }
+                    >
+                      {crossValidation.imfGlobalOk ? '통과' : '점검 필요'} · B/O{' '}
+                      {crossValidation.bToORatio}:1
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between text-[10px] text-slate-400 pt-1 border-t border-slate-800/70">
+                    <span>
+                      대형 은하 {crossValidation.largeGalaxiesOk}/
+                      {crossValidation.largeGalaxiesChecked} · 소형/고령 예외{' '}
+                      {crossValidation.smallOrOldExceptions}
+                    </span>
+                    <span>
+                      행성 감지{' '}
+                      {crossValidation.planetChecked > 0
+                        ? `${Math.round(
+                            (crossValidation.planetsDetected / crossValidation.planetChecked) * 100
+                          )}%`
+                        : '-'}
+                    </span>
+                  </div>
+                  <div className="text-[10px] text-slate-400 pt-0.5 leading-relaxed">
+                    O:{crossValidation.imfCounts.O.toLocaleString()} · B:
+                    {crossValidation.imfCounts.B.toLocaleString()} · A:
+                    {crossValidation.imfCounts.A.toLocaleString()} · F:
+                    {crossValidation.imfCounts.F.toLocaleString()} · G:
+                    {crossValidation.imfCounts.G.toLocaleString()} · K:
+                    {crossValidation.imfCounts.K.toLocaleString()} · M:
+                    {crossValidation.imfCounts.M.toLocaleString()}
+                  </div>
+                </div>
+              ) : (
+                <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-2.5 text-slate-400">
+                  첫 번째 CPU 전수 교차검증을 대기 중입니다.
+                </div>
+              )}
             </div>
           </div>
         )}

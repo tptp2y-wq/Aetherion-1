@@ -1,6 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import {
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   ChevronUp,
   Compass,
   Crosshair,
@@ -47,8 +49,10 @@ import {
 } from '../simulation/binaryPresets';
 import {
   DEFAULT_APPROACH_DISTANCE_SCALE,
+  describeGalaxyEpoch,
   EARTH_RADIUS_SCENE_UNITS,
   GALAXY_MORPHOLOGY_LABELS,
+  getDefaultAxialTiltDeg,
   MAX_PLANET_ANGULAR_SPEED,
   MAX_PLANET_RADIUS,
   MAX_PLANET_SEMI_MAJOR,
@@ -80,6 +84,8 @@ interface InspectorPanelProps {
   selectedPlanetId: string | null;
   activeTab: 'star' | 'planets';
   isMobileActive: boolean;
+  collapsed: boolean;
+  onToggleCollapse: () => void;
   planetViewMode: PlanetViewMode;
   trackedPlanetId?: string | null;
   onChangeTab: (tab: 'star' | 'planets') => void;
@@ -276,6 +282,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   selectedPlanetId,
   activeTab,
   isMobileActive,
+  collapsed,
+  onToggleCollapse,
   planetViewMode,
   trackedPlanetId,
   onChangeTab,
@@ -399,6 +407,37 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
     ? 'fixed inset-x-0 bottom-0 z-30 max-h-[62vh] overflow-y-auto cosmos-scroll rounded-t-2xl bg-[#0B0F19]/96 border-t border-slate-700/90 px-4 pt-2.5 pb-5 shadow-2xl'
     : 'fixed top-20 left-5 z-20 w-80 max-h-[calc(100vh-14.5rem)] overflow-y-auto cosmos-scroll rounded-xl bg-[#0B0F19]/95 border border-slate-800/90 p-4 shadow-2xl';
 
+  if (collapsed) {
+    return (
+      <div
+        className={
+          isMobileActive
+            ? 'fixed bottom-16 left-1/2 -translate-x-1/2 z-30'
+            : 'fixed top-20 left-5 z-20'
+        }
+      >
+        <button
+          type="button"
+          onClick={onToggleCollapse}
+          aria-label="정보 패널 펼치기"
+          className={`flex items-center gap-1.5 ${
+            isMobileActive ? 'px-3.5 min-h-[40px]' : 'px-3 py-2'
+          } rounded-xl bg-[#0B0F19]/94 border border-slate-800/90 text-xs font-medium text-slate-100 hover:border-slate-700 hover:text-white shadow-xl transition-colors whitespace-nowrap cursor-pointer`}
+        >
+          <span className="truncate max-w-[160px] font-display font-bold">
+            {inspected.name}
+          </span>
+          <span className="text-[11px] text-slate-400">펼치기</span>
+          {isMobileActive ? (
+            <ChevronUp className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+          ) : (
+            <ChevronRight className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+          )}
+        </button>
+      </div>
+    );
+  }
+
   return (
     <aside className={containerClass}>
       {isMobileActive && (
@@ -429,16 +468,33 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             {inspected.kind === 'star' && inspected.groupName ? ` · ${inspected.groupName}` : ''}
           </p>
         </div>
-        <button
-          type="button"
-          onClick={onClose}
-          aria-label="인스펙터 닫기"
-          className={`${
-            isMobileActive ? 'min-w-[44px] min-h-[44px]' : 'p-1'
-          } flex items-center justify-center rounded text-slate-400 hover:text-white hover:bg-slate-800 transition-colors cursor-pointer shrink-0`}
-        >
-          <X className="w-4 h-4" />
-        </button>
+        <div className="flex items-center gap-0.5 shrink-0">
+          <button
+            type="button"
+            onClick={onToggleCollapse}
+            aria-label="정보 패널 접기"
+            title="정보 패널 접기"
+            className={`${
+              isMobileActive ? 'min-w-[40px] min-h-[40px]' : 'p-1'
+            } flex items-center justify-center rounded text-slate-400 hover:text-white hover:bg-slate-800 transition-colors cursor-pointer shrink-0`}
+          >
+            {isMobileActive ? (
+              <ChevronDown className="w-4 h-4" />
+            ) : (
+              <ChevronLeft className="w-4 h-4" />
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="인스펙터 닫기"
+            className={`${
+              isMobileActive ? 'min-w-[40px] min-h-[40px]' : 'p-1'
+            } flex items-center justify-center rounded text-slate-400 hover:text-white hover:bg-slate-800 transition-colors cursor-pointer shrink-0`}
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
       </div>
 
       {/* Star / Planet Mode Tabs */}
@@ -1313,6 +1369,89 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     />
                   </div>
 
+                  {/* 3b. Axial Tilt (Obliquity) & Automatic Season Simulation */}
+                  <div className="p-2.5 rounded-lg bg-slate-950/90 border border-slate-800/90 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-semibold text-slate-200">
+                        자전축 기울기 · 자동 계절
+                      </span>
+                      <span className="font-mono-tabular text-[11px] text-amber-300 font-semibold">
+                        {(
+                          activePlanet.axialTiltDeg ??
+                          getDefaultAxialTiltDeg(activePlanet.planetType)
+                        ).toFixed(1)}°
+                      </span>
+                    </div>
+
+                    <input
+                      type="range"
+                      min={0}
+                      max={180}
+                      step={0.5}
+                      value={
+                        activePlanet.axialTiltDeg ??
+                        getDefaultAxialTiltDeg(activePlanet.planetType)
+                      }
+                      onChange={(e) =>
+                        onUpdatePlanet(inspected.id, activePlanet.id, {
+                          axialTiltDeg: parseFloat(e.target.value),
+                        })
+                      }
+                      aria-label="자전축 기울기 (도)"
+                      className="cosmos-slider amber w-full"
+                    />
+
+                    <div className="grid grid-cols-4 gap-1">
+                      {[
+                        { label: '수직 0°', val: 0 },
+                        { label: '지구 23.4°', val: 23.4 },
+                        { label: '화성 25.2°', val: 25.2 },
+                        { label: '천왕성 97.8°', val: 97.8 },
+                      ].map((preset) => {
+                        const cur =
+                          activePlanet.axialTiltDeg ??
+                          getDefaultAxialTiltDeg(activePlanet.planetType);
+                        const active = Math.abs(cur - preset.val) < 0.3;
+                        return (
+                          <button
+                            key={preset.label}
+                            type="button"
+                            onClick={() =>
+                              onUpdatePlanet(inspected.id, activePlanet.id, {
+                                axialTiltDeg: preset.val,
+                              })
+                            }
+                            className={`py-1 rounded text-[10px] border transition-colors cursor-pointer whitespace-nowrap ${
+                              active
+                                ? 'bg-amber-500/20 text-amber-200 border-amber-500/45 font-semibold'
+                                : 'bg-slate-900 text-slate-400 border-slate-800 hover:text-slate-200'
+                            }`}
+                          >
+                            {preset.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {atmoTelemetry && (
+                      <div className="pt-1 border-t border-slate-800/80 space-y-0.5 text-[10px]">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-slate-400">현재 계절</span>
+                          <span className="text-amber-300 font-medium">
+                            {atmoTelemetry.seasonSummaryKo}
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between gap-2 font-mono-tabular text-slate-400">
+                          <span>
+                            태양 직사 위도 {atmoTelemetry.subsolarLatitudeDeg >= 0 ? '+' : ''}
+                            {atmoTelemetry.subsolarLatitudeDeg.toFixed(1)}°
+                          </span>
+                          <span>계절 편차 ±{atmoTelemetry.seasonalTempDeltaK.toFixed(1)} K</span>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
                   {/* 4. Orbital Angular Speed (Symmetric Signed Weak-Log Slider + Input + Kepler Sync) */}
                   <div>
                     <div className="flex items-center justify-between gap-1.5 mb-0.5">
@@ -2036,7 +2175,11 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 </span>
               </div>
             )}
-            {(inspected.spiralArms ?? 0) > 0 && (
+            {(inspected.spiralArms ?? 0) > 0 &&
+              (inspected.morphology === 'SA_grand' ||
+                inspected.morphology === 'SA_flocculent' ||
+                inspected.morphology === 'SB_barred' ||
+                (!inspected.morphology && inspected.galaxyType === 'spiral')) && (
               <div className="flex items-center justify-between">
                 <span className="text-slate-400">나선팔 구조</span>
                 <span className="font-mono-tabular text-slate-200">
@@ -2064,6 +2207,69 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               </span>
             </div>
           </div>
+
+          {(() => {
+            const ageGyr = Number((inspected.formationAgeGyr ?? 6.2).toFixed(1));
+            const epoch = describeGalaxyEpoch(ageGyr);
+            return (
+              <div className="pt-2.5 border-t border-slate-800/70 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-slate-400">형성 시기 (은하 나이)</span>
+                  <span className="font-mono-tabular text-slate-100 flex items-center gap-1.5">
+                    <span
+                      className="inline-block w-2 h-2 rounded-full border border-white/20 shrink-0"
+                      style={{ backgroundColor: epoch.colorHex }}
+                    />
+                    {ageGyr.toFixed(1)} Gyr
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-2 text-[11px]">
+                  <span className="text-slate-200 font-medium truncate">{epoch.label}</span>
+                  <span className="text-slate-400 truncate text-right">{epoch.popSummary}</span>
+                </div>
+                <input
+                  type="range"
+                  min={0.2}
+                  max={13.5}
+                  step={0.1}
+                  value={ageGyr}
+                  onChange={(e) => {
+                    const val = parseFloat(e.target.value);
+                    if (!Number.isNaN(val)) {
+                      onUpdateGalaxy(inspected.id, { formationAgeGyr: val });
+                    }
+                  }}
+                  aria-label="은하 형성 시기 조절"
+                  className="w-full accent-sky-400 cursor-pointer"
+                />
+                <div className="grid grid-cols-3 gap-1.5">
+                  {[
+                    { label: '초기 적색', value: 11.5 },
+                    { label: '중기 황백', value: 6.2 },
+                    { label: '최근 청보라', value: 1.4 },
+                  ].map((preset) => {
+                    const active = Math.abs(ageGyr - preset.value) <= 0.6;
+                    return (
+                      <button
+                        key={preset.label}
+                        type="button"
+                        onClick={() =>
+                          onUpdateGalaxy(inspected.id, { formationAgeGyr: preset.value })
+                        }
+                        className={`py-1 px-1.5 rounded border text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                          active
+                            ? 'bg-sky-500/20 text-sky-200 border-sky-400/60'
+                            : 'bg-slate-900 text-slate-300 border-slate-800 hover:border-slate-600'
+                        }`}
+                      >
+                        {preset.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            );
+          })()}
 
           <button
             type="button"

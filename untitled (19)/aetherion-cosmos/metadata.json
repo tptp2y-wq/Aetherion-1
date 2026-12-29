@@ -1,0 +1,6 @@
+{
+  "name": "Aetherion Cosmos",
+  "description": "Interactive 3D astrophysics universe simulator spanning stellar evolution, galaxy mergers, and cosmic web structure with dark energy expansion and timeline scrubbing.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

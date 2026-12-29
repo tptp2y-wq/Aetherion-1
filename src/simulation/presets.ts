@@ -1,6 +1,96 @@
 import { GalaxyMorphology, UniversePresetId } from '../types/universe';
-import { GLOBULAR_CLUSTER_NAMES, pickRandomSpectralClass } from './universeConstants';
+import {
+  getDefaultGalaxyFormationAgeGyr,
+  GLOBULAR_CLUSTER_NAMES,
+  hexToRgbUnit,
+  pickRandomSpectralClass,
+  sampleTemperatureInClass,
+  SPECTRAL_PRESETS,
+  temperatureToColorHex,
+} from './universeConstants';
 import { UniverseEngine } from './UniverseEngine';
+
+const PRESERVED_REFERENCE_PREFIXES = [
+  'Betelgeuse-Ref',
+  'Procyon-WD',
+  'Alpha-Tatooine',
+  'Sirius-Pair',
+  'Rigel-Alpha',
+  'Helios-Prime',
+  'Albireo-Binary',
+];
+
+function deterministicUnit(idx: number, salt: number): number {
+  const x = Math.sin((idx + 1) * 12.9898 + salt * 78.233) * 43758.5453123;
+  return x - Math.floor(x);
+}
+
+/**
+ * Deterministically redistributes preset main-sequence/giant/dwarf stars to match the
+ * real IMF ordering (O <<< B < A < F < G < K < M + BD) modulated by host galaxy age,
+ * while preserving named reference stars, galaxy cores, black holes, and neutron stars.
+ */
+function redistributePresetStarsToIMF(engine: UniverseEngine): void {
+  const galaxyById = new Map(engine.galaxies.map((g) => [g.id, g]));
+  for (let i = 0; i < engine.stars.length; i += 1) {
+    const st = engine.stars[i];
+    if (
+      st.isGalaxyCore ||
+      st.stage === 'black_hole' ||
+      st.stage === 'neutron_star' ||
+      st.spectralClass === 'BH' ||
+      st.spectralClass === 'NS'
+    ) {
+      continue;
+    }
+    if (PRESERVED_REFERENCE_PREFIXES.some((prefix) => st.name.startsWith(prefix))) {
+      continue;
+    }
+
+    const host = st.galaxyId ? galaxyById.get(st.galaxyId) : undefined;
+    let bias: 'young' | 'old' | 'balanced' = 'balanced';
+    if (host) {
+      const ageGyr =
+        host.formationAgeGyr ??
+        getDefaultGalaxyFormationAgeGyr(host.morphology ?? 'SA_grand', host.seed ?? 1);
+      if (st.stellarComponent !== 'disk' || host.morphology === 'S0_lenticular' || ageGyr >= 8.5) {
+        bias = 'old';
+      } else if (ageGyr <= 4.2) {
+        bias = 'young';
+      }
+    }
+
+    const uCls = deterministicUnit(i, 17);
+    const uTemp = deterministicUnit(i, 53);
+    const cls = pickRandomSpectralClass(bias, uCls);
+    const preset = SPECTRAL_PRESETS[cls];
+    st.spectralClass = cls;
+    st.mass = preset.mass;
+    st.baseRadius = preset.radius;
+    st.lifespan = preset.lifespan;
+    st.isNewlyFormed = cls === 'O' || cls === 'B';
+
+    if (st.stage === 'red_giant') {
+      st.temperature = Math.round(2800 + uTemp * 850);
+      st.radius = Math.min(0.011, Math.max(0.0024, preset.radius * 2.5));
+    } else if (st.stage === 'supergiant') {
+      st.temperature =
+        cls === 'O' || cls === 'B' || cls === 'A'
+          ? Math.round(11500 + uTemp * 18000)
+          : Math.round(3100 + uTemp * 1200);
+      st.radius = Math.min(0.018, Math.max(0.0045, preset.radius * 3.8));
+    } else if (st.stage === 'white_dwarf') {
+      st.temperature = Math.round(14000 + uTemp * 28000);
+      st.radius = Math.max(0.00028, preset.radius * 0.36);
+    } else {
+      st.temperature = sampleTemperatureInClass(cls, uTemp);
+      st.radius = preset.radius;
+    }
+
+    st.colorHex = temperatureToColorHex(st.temperature);
+    st.rgbCache = hexToRgbUnit(st.colorHex);
+  }
+}
 
 /**
  * Generates an ultra-dense 3D Cosmic Web of 3,000+ galaxies using 64-seed Voronoi Void Ridges
@@ -187,12 +277,12 @@ function seedVoronoiZeldovichCosmicWeb(
         : 12.5 + Math.random() * 4.5;
 
     const cpuStars = c.isKnot
-      ? Math.max(16, Math.round(starsPerWebGalaxy * 1.35))
+      ? Math.max(4, Math.round(starsPerWebGalaxy * 1.4))
       : morph === 'dSph_ultracompact'
-      ? Math.max(10, Math.round(starsPerWebGalaxy * 0.55))
+      ? Math.max(2, Math.round(starsPerWebGalaxy * 0.5))
       : galType === 'dwarf'
-      ? Math.max(12, Math.round(starsPerWebGalaxy * 0.72))
-      : starsPerWebGalaxy;
+      ? Math.max(2, Math.round(starsPerWebGalaxy * 0.7))
+      : Math.max(3, starsPerWebGalaxy);
 
     const visualStarCount = c.isKnot
       ? Math.round(90000 + Math.random() * 45000)
@@ -262,7 +352,7 @@ function seedVoronoiZeldovichCosmicWeb(
         (Math.random() - 0.5) * 0.03,
       ],
       radius: morph === 'dSph_ultracompact' ? 1.8 : morph === 'dIrr_dwarf' ? 8.2 : 11.5,
-      starCount: Math.max(11, Math.round(starsPerWebGalaxy * 0.68)),
+      starCount: Math.max(2, Math.round(starsPerWebGalaxy * 0.6)),
       visualStarCount:
         morph === 'dSph_ultracompact'
           ? Math.round(4500 + Math.random() * 4000)
@@ -299,7 +389,6 @@ export function loadUniversePreset(engine: UniverseEngine, presetId: UniversePre
       gasReserve: 340,
       dispersion: 0.22,
       tiltEuler: [0.38, 0, -0.22],
-      colorTint: '#7DD3FC',
       spiralArms: 4,
       pitchAngle: 5.85,
       bulgeFraction: 0.34,
@@ -318,7 +407,6 @@ export function loadUniversePreset(engine: UniverseEngine, presetId: UniversePre
       gasReserve: 210,
       dispersion: 0.28,
       tiltEuler: [-0.62, 0, 0.42],
-      colorTint: '#A5F3FC',
       spiralArms: 3,
     });
 
@@ -385,7 +473,7 @@ export function loadUniversePreset(engine: UniverseEngine, presetId: UniversePre
     });
 
     // Surrounding dense 3,000+ galaxy Cosmic Web filaments + voids
-    seedVoronoiZeldovichCosmicWeb(engine, 2650, 360, 15, 200);
+    seedVoronoiZeldovichCosmicWeb(engine, 2650, 360, 3, 200);
 
     // Seed notable local binary star systems & evolved stellar stages near Andromeda-Prime for immediate discovery
     engine.addBinaryStarSystem({
@@ -432,6 +520,7 @@ export function loadUniversePreset(engine: UniverseEngine, presetId: UniversePre
     wd.temperature = 26000;
     wd.radius = 0.00032;
 
+    redistributePresetStarsToIMF(engine);
     engine.cameraTarget = [4, 2, 2];
     engine.cameraDistance = 94;
     engine.rebuildIndices();
@@ -529,7 +618,8 @@ export function loadUniversePreset(engine: UniverseEngine, presetId: UniversePre
       }
     }
 
-    seedVoronoiZeldovichCosmicWeb(engine, 2600, 350, 14, 185);
+    seedVoronoiZeldovichCosmicWeb(engine, 2600, 350, 3, 185);
+    redistributePresetStarsToIMF(engine);
     engine.cameraTarget = [0, 0, 0];
     engine.cameraDistance = 19;
     engine.rebuildIndices();
@@ -566,7 +656,8 @@ export function loadUniversePreset(engine: UniverseEngine, presetId: UniversePre
     coreMass: 14,
     tiltEuler: [0.4, 0, -0.25],
   });
-  seedVoronoiZeldovichCosmicWeb(engine, 2800, 380, 15, 165);
+  seedVoronoiZeldovichCosmicWeb(engine, 2800, 380, 3, 165);
+  redistributePresetStarsToIMF(engine);
 
   engine.cameraTarget = [0, 0, 0];
   engine.cameraDistance = 1850;

@@ -1,5 +1,15 @@
 import React from 'react';
-import { Bookmark, HelpCircle, Settings, Smartphone, Sparkles } from 'lucide-react';
+import {
+  Bookmark,
+  ChevronDown,
+  ChevronUp,
+  EyeOff,
+  Film,
+  HelpCircle,
+  Settings,
+  Smartphone,
+  Sparkles,
+} from 'lucide-react';
 import {
   formatCosmicTimeSpan,
   formatLargeStarCount,
@@ -15,9 +25,13 @@ interface TopTelemetryBarProps {
   showDarkMatter: boolean;
   gravitationalLensing: boolean;
   isMobileActive: boolean;
+  collapsed: boolean;
+  onToggleCollapse: () => void;
+  onHideAllUi: () => void;
   onToggleMobileQuick: () => void;
   onOpenSaveModal: () => void;
   onOpenPresets: () => void;
+  onStartAdMode: () => void;
   onOpenSettings: () => void;
   onToggleHelp: () => void;
 }
@@ -36,9 +50,13 @@ export const TopTelemetryBar: React.FC<TopTelemetryBarProps> = ({
   showDarkMatter,
   gravitationalLensing,
   isMobileActive,
+  collapsed,
+  onToggleCollapse,
+  onHideAllUi,
   onToggleMobileQuick,
   onOpenSaveModal,
   onOpenPresets,
+  onStartAdMode,
   onOpenSettings,
   onToggleHelp,
 }) => {
@@ -55,6 +73,42 @@ export const TopTelemetryBar: React.FC<TopTelemetryBarProps> = ({
   const totalStarLabel = formatLargeStarCount(
     Math.max(telemetry.starCount, telemetry.visualStarCount)
   );
+
+  if (collapsed) {
+    return (
+      <header
+        className={`pointer-events-none fixed top-0 left-0 right-0 z-20 flex items-center justify-between gap-2 ${
+          isMobileActive ? 'px-2.5 py-2' : 'px-5 py-3.5'
+        }`}
+      >
+        <button
+          type="button"
+          onClick={onToggleCollapse}
+          aria-label="상단 바 펼치기"
+          title="상단 바 펼치기"
+          className={`pointer-events-auto flex items-center gap-1.5 ${
+            isMobileActive ? 'px-3 min-h-[40px]' : 'px-3 py-1.5'
+          } rounded-lg bg-[#0B0F19]/92 border border-slate-800/90 text-xs font-display font-bold text-slate-100 hover:border-slate-700 hover:text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer`}
+        >
+          <span>Aetherion</span>
+          <ChevronDown className="w-3.5 h-3.5 text-sky-400" />
+        </button>
+
+        <button
+          type="button"
+          onClick={onHideAllUi}
+          aria-label="전체 UI 숨기기"
+          title="전체 UI 숨기기 (H)"
+          className={`pointer-events-auto flex items-center gap-1.5 ${
+            isMobileActive ? 'px-2.5 min-h-[40px]' : 'px-2.5 py-1.5'
+          } rounded-lg bg-[#0B0F19]/92 border border-slate-800/90 text-xs font-medium text-slate-300 hover:text-white hover:border-slate-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer`}
+        >
+          <EyeOff className="w-3.5 h-3.5 text-slate-400" />
+          <span className="hidden sm:inline">UI 숨김</span>
+        </button>
+      </header>
+    );
+  }
 
   return (
     <header
@@ -87,8 +141,9 @@ export const TopTelemetryBar: React.FC<TopTelemetryBarProps> = ({
             ·
           </span>
           <span className="hidden md:inline text-slate-300">
-            은하 {telemetry.galaxyCount.toLocaleString()} · 항성 {totalStarLabel} (물리{' '}
-            {telemetry.starCount.toLocaleString()})
+            은하 {telemetry.galaxyCount.toLocaleString()} · 실렌더{' '}
+            {formatLargeStarCount(telemetry.renderedGpuStarCount ?? 0)} / 카탈로그 {totalStarLabel}{' '}
+            (편집 {telemetry.starCount.toLocaleString()})
           </span>
           <span className="text-slate-600 hidden lg:inline" aria-hidden="true">
             ·
@@ -124,6 +179,18 @@ export const TopTelemetryBar: React.FC<TopTelemetryBarProps> = ({
         >
           <Smartphone className="w-3.5 h-3.5 text-teal-400" />
           <span className="hidden sm:inline">모바일</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={onStartAdMode}
+          title="자동 카메라 광고 영상 재생"
+          className={`flex items-center gap-1.5 ${
+            isMobileActive ? 'px-2.5 min-h-[40px]' : 'px-3 py-2'
+          } rounded-lg text-xs font-medium bg-sky-500/15 border border-sky-400/40 text-sky-200 hover:bg-sky-500/25 hover:text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer`}
+        >
+          <Film className="w-3.5 h-3.5 text-sky-300" />
+          <span>광고 영상</span>
         </button>
 
         <button
@@ -170,6 +237,30 @@ export const TopTelemetryBar: React.FC<TopTelemetryBarProps> = ({
           } rounded-lg bg-[#0B0F19]/92 border border-slate-800/90 text-slate-300 hover:text-white hover:border-slate-700 transition-colors shrink-0 cursor-pointer`}
         >
           <HelpCircle className="w-4 h-4" />
+        </button>
+
+        <button
+          type="button"
+          onClick={onHideAllUi}
+          aria-label="전체 UI 숨기기"
+          title="전체 UI 숨기기 (H)"
+          className={`flex items-center justify-center ${
+            isMobileActive ? 'w-10 h-10' : 'w-8 h-8'
+          } rounded-lg bg-[#0B0F19]/92 border border-slate-800/90 text-slate-300 hover:text-white hover:border-slate-700 transition-colors shrink-0 cursor-pointer`}
+        >
+          <EyeOff className="w-4 h-4" />
+        </button>
+
+        <button
+          type="button"
+          onClick={onToggleCollapse}
+          aria-label="상단 바 접기"
+          title="상단 바 접기"
+          className={`flex items-center justify-center ${
+            isMobileActive ? 'w-10 h-10' : 'w-8 h-8'
+          } rounded-lg bg-[#0B0F19]/92 border border-slate-800/90 text-slate-300 hover:text-white hover:border-slate-700 transition-colors shrink-0 cursor-pointer`}
+        >
+          <ChevronUp className="w-4 h-4" />
         </button>
       </div>
     </header>

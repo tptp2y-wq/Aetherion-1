@@ -11,8 +11,8 @@ import {
 } from '../types/universe';
 
 export const MAX_TOTAL_STARS = 110000;
-export const MAX_GPU_GALAXY_STARS = 2000000;
-export const MAX_MOBILE_GPU_STARS = 56000;
+export const MAX_GPU_GALAXY_STARS = 4000000;
+export const MAX_MOBILE_GPU_STARS = 600000;
 export const MAX_GALAXY_TEXTURES = 4096; // 64x64 RGBA32F DataTexture
 export const MAX_ACTIVE_NBODY_STARS = 450;
 export const MAX_TRAIL_POINTS = 26;
@@ -118,13 +118,30 @@ export const DEFAULT_GRAPHICS_CONFIG: GraphicsConfig = {
   gravitationalLensing: true,
   lensingStrength: 1.15,
   bloomEnabled: true,
-  bloomStrength: 0.85,
+  bloomStrength: 1.12,
   dustLanesEnabled: true,
   diffractionSpikes: true,
   nebulaBackdrop: true,
   chromaticAberration: false,
   falseColorWavelength: true,
+  showFilaments: false,
+  exposure: 1.1,
+  dynamicResolution: true,
 };
+
+export function getQualityDprCap(preset: GraphicsQualityPreset): number {
+  if (preset === 'performance') return 1.0;
+  if (preset === 'cinematic') return 2.0;
+  return 1.25;
+}
+
+export function getDefaultAxialTiltDeg(planetType?: PlanetType): number {
+  if (planetType === 'ocean') return 20.5;
+  if (planetType === 'desert') return 25.2;
+  if (planetType === 'gas_giant') return 12.0;
+  if (planetType === 'ice_giant') return 28.3;
+  return 23.4;
+}
 
 export function graphicsPresetPatch(preset: GraphicsQualityPreset): Partial<GraphicsConfig> {
   if (preset === 'performance') {
@@ -144,7 +161,7 @@ export function graphicsPresetPatch(preset: GraphicsQualityPreset): Partial<Grap
       gravitationalLensing: true,
       lensingStrength: 1.35,
       bloomEnabled: true,
-      bloomStrength: 1.18,
+      bloomStrength: 1.35,
       dustLanesEnabled: true,
       diffractionSpikes: true,
       nebulaBackdrop: true,
@@ -156,7 +173,7 @@ export function graphicsPresetPatch(preset: GraphicsQualityPreset): Partial<Grap
     gravitationalLensing: true,
     lensingStrength: 1.15,
     bloomEnabled: true,
-    bloomStrength: 0.85,
+    bloomStrength: 1.12,
     dustLanesEnabled: true,
     diffractionSpikes: true,
     nebulaBackdrop: true,
@@ -292,30 +309,30 @@ export interface SpectralPreset {
 export const SPECTRAL_PRESETS: Record<SpectralClass, SpectralPreset> = {
   O: {
     spectralClass: 'O',
-    label: 'O형 청색 초거성',
+    label: 'O형 청보라 초거성',
     mass: 28.0,
     radius: 0.0032,
     temperature: 41000,
     lifespan: 12,
-    colorHex: '#6BA4FF',
+    colorHex: '#7A54FF',
   },
   B: {
     spectralClass: 'B',
-    label: 'B형 청백색 주계열성',
+    label: 'B형 청색 주계열성',
     mass: 11.5,
     radius: 0.0024,
     temperature: 19500,
     lifespan: 45,
-    colorHex: '#9AC0FF',
+    colorHex: '#5B8DFF',
   },
   A: {
     spectralClass: 'A',
-    label: 'A형 백색 주계열성',
+    label: 'A형 청백색 주계열성',
     mass: 2.3,
     radius: 0.0018,
     temperature: 9100,
     lifespan: 380,
-    colorHex: '#E5EEFF',
+    colorHex: '#B8D4FF',
   },
   F: {
     spectralClass: 'F',
@@ -324,7 +341,7 @@ export const SPECTRAL_PRESETS: Record<SpectralClass, SpectralPreset> = {
     radius: 0.0014,
     temperature: 6700,
     lifespan: 2200,
-    colorHex: '#FFF5DC',
+    colorHex: '#FFF2CC',
   },
   G: {
     spectralClass: 'G',
@@ -333,7 +350,7 @@ export const SPECTRAL_PRESETS: Record<SpectralClass, SpectralPreset> = {
     radius: 0.0011,
     temperature: 5780,
     lifespan: 10000,
-    colorHex: '#FFDD99',
+    colorHex: '#FFD27A',
   },
   K: {
     spectralClass: 'K',
@@ -342,7 +359,7 @@ export const SPECTRAL_PRESETS: Record<SpectralClass, SpectralPreset> = {
     radius: 0.00085,
     temperature: 4350,
     lifespan: 35000,
-    colorHex: '#FFA454',
+    colorHex: '#FF8633',
   },
   M: {
     spectralClass: 'M',
@@ -351,7 +368,7 @@ export const SPECTRAL_PRESETS: Record<SpectralClass, SpectralPreset> = {
     radius: 0.0006,
     temperature: 3050,
     lifespan: 120000,
-    colorHex: '#FF5C38',
+    colorHex: '#EC2E1E',
   },
   BD: {
     spectralClass: 'BD',
@@ -360,7 +377,7 @@ export const SPECTRAL_PRESETS: Record<SpectralClass, SpectralPreset> = {
     radius: 0.00048,
     temperature: 1450,
     lifespan: 999999,
-    colorHex: '#8E2B3A',
+    colorHex: '#8C1022',
   },
   NS: {
     spectralClass: 'NS',
@@ -459,21 +476,22 @@ export function temperatureToSpectralClass(kelvin: number): SpectralClass {
   return 'BD';
 }
 
-// Continuous Planckian blackbody color ramp (chroma-preserved for ACES Filmic + bloom)
+// Extended chroma-rich Planckian ramp: deep crimson (700K) -> fiery orange -> gold -> white -> sapphire -> blue-violet (45000K)
 const BLACKBODY_STOPS: Array<[number, number, number, number]> = [
-  [700, 108, 22, 28],
-  [1400, 178, 44, 24],
-  [2300, 255, 76, 36],
-  [3000, 255, 106, 48],
-  [3800, 255, 146, 68],
-  [4800, 255, 190, 104],
-  [5800, 255, 228, 162],
-  [6800, 255, 248, 224],
-  [8200, 232, 242, 255],
-  [11000, 182, 212, 255],
-  [17000, 128, 178, 255],
-  [28000, 88, 148, 255],
-  [45000, 62, 122, 255],
+  [700, 123, 10, 22],
+  [1450, 184, 24, 26],
+  [2300, 232, 42, 24],
+  [3050, 255, 62, 28],
+  [3750, 255, 108, 36],
+  [4600, 255, 162, 62],
+  [5750, 255, 214, 122],
+  [6800, 250, 244, 226],
+  [8500, 198, 224, 255],
+  [12500, 134, 182, 255],
+  [19500, 91, 141, 255],
+  [29000, 92, 88, 255],
+  [38000, 123, 77, 255],
+  [45000, 146, 78, 255],
 ];
 
 export function temperatureToRgbBytes(kelvin: number): [number, number, number] {
@@ -561,36 +579,206 @@ export function formatPlanetTimeSpeed(secPerSec: number): string {
   return `${(s / 31536000).toFixed(2).replace(/\.?0+$/, '')}년/s`;
 }
 
+/**
+ * Real NASA/Kepler/Gaia exoplanet occurrence probability (fraction of stars hosting >= 1 planet).
+ * Low-mass M/K/G dwarfs dominate small rocky/sub-Neptune occurrence; massive O/B/A stars are
+ * rare hosts favoring distant gas giants; BH hosts zero primordial bound planets.
+ */
+export function getPlanetOccurrenceProbability(spectralClass: SpectralClass): number {
+  switch (spectralClass) {
+    case 'M':
+      return 0.88;
+    case 'K':
+      return 0.82;
+    case 'G':
+      return 0.72;
+    case 'F':
+      return 0.54;
+    case 'A':
+      return 0.32;
+    case 'B':
+      return 0.12;
+    case 'O':
+      return 0.02;
+    case 'BD':
+      return 0.28;
+    case 'NS':
+      return 0.005;
+    case 'BH':
+    default:
+      return 0.0;
+  }
+}
+
+export function pickKeplerPlanetType(
+  spectralClass: SpectralClass,
+  roll: number,
+  orbitIndex: number
+): PlanetType {
+  const r = Math.max(0, Math.min(0.999999, roll));
+  const isOuter = orbitIndex >= 2;
+  if (spectralClass === 'O' || spectralClass === 'B' || spectralClass === 'A') {
+    if (r < 0.62) return 'gas_giant';
+    if (r < 0.88) return 'ice_giant';
+    return 'desert';
+  }
+  if (spectralClass === 'F') {
+    if (isOuter) {
+      if (r < 0.45) return 'gas_giant';
+      if (r < 0.78) return 'ice_giant';
+      return 'rocky';
+    }
+    if (r < 0.36) return 'rocky';
+    if (r < 0.56) return 'desert';
+    if (r < 0.72) return 'ocean';
+    return 'gas_giant';
+  }
+  if (spectralClass === 'G' || spectralClass === 'K') {
+    if (isOuter) {
+      if (r < 0.38) return 'gas_giant';
+      if (r < 0.74) return 'ice_giant';
+      return 'rocky';
+    }
+    if (r < 0.34) return 'rocky';
+    if (r < 0.58) return 'ocean';
+    if (r < 0.78) return 'desert';
+    if (r < 0.90) return 'ice_giant';
+    return 'gas_giant';
+  }
+  if (spectralClass === 'BD' || spectralClass === 'NS') {
+    if (r < 0.52) return 'rocky';
+    if (r < 0.84) return 'ice_giant';
+    return 'desert';
+  }
+  // M dwarfs: rocky, ocean/sub-Neptune, desert dominate
+  if (isOuter) {
+    if (r < 0.44) return 'ice_giant';
+    if (r < 0.72) return 'rocky';
+    if (r < 0.88) return 'ocean';
+    return 'gas_giant';
+  }
+  if (r < 0.42) return 'rocky';
+  if (r < 0.68) return 'desert';
+  if (r < 0.88) return 'ocean';
+  return 'ice_giant';
+}
+
 export function pickRandomSpectralClass(
-  bias: 'young' | 'old' | 'balanced' = 'balanced'
+  bias: 'young' | 'old' | 'balanced' = 'balanced',
+  uRoll?: number
 ): SpectralClass {
-  const r = Math.random();
+  const r = uRoll !== undefined ? Math.max(0, Math.min(0.999999, uRoll)) : Math.random();
+  // Strict Kroupa/Chabrier IMF ordering: O <<< B < A < F < G < K < M (B/O >= 25 even in young populations)
   if (bias === 'young') {
-    if (r < 0.008) return 'O';
-    if (r < 0.028) return 'B';
-    if (r < 0.068) return 'A';
-    if (r < 0.138) return 'F';
-    if (r < 0.238) return 'G';
-    if (r < 0.388) return 'K';
-    if (r < 0.858) return 'M';
-    return 'BD';
+    if (r < 0.00025) return 'O'; // 0.025%
+    if (r < 0.00675) return 'B'; // 0.65% (26x O)
+    if (r < 0.03075) return 'A'; // 2.4%
+    if (r < 0.07875) return 'F'; // 4.8%
+    if (r < 0.17075) return 'G'; // 9.2%
+    if (r < 0.33575) return 'K'; // 16.5%
+    if (r < 0.91) return 'M'; // 57.425%
+    return 'BD'; // 9.0%
   }
   if (bias === 'old') {
-    if (r < 0.005) return 'A';
-    if (r < 0.025) return 'F';
-    if (r < 0.08) return 'G';
-    if (r < 0.21) return 'K';
-    if (r < 0.81) return 'M';
-    return 'BD';
+    // O/B virtually extinct in ancient quenched populations; strictly A < F < G < K < M
+    if (r < 0.004) return 'A'; // 0.4%
+    if (r < 0.022) return 'F'; // 1.8%
+    if (r < 0.09) return 'G'; // 6.8%
+    if (r < 0.25) return 'K'; // 16.0%
+    if (r < 0.88) return 'M'; // 63.0%
+    return 'BD'; // 12.0%
   }
-  if (r < 0.002) return 'O';
-  if (r < 0.008) return 'B';
-  if (r < 0.024) return 'A';
-  if (r < 0.064) return 'F';
-  if (r < 0.14) return 'G';
-  if (r < 0.27) return 'K';
-  if (r < 0.84) return 'M';
-  return 'BD';
+  if (r < 0.00015) return 'O'; // 0.015%
+  if (r < 0.00465) return 'B'; // 0.45% (30x O)
+  if (r < 0.02265) return 'A'; // 1.8%
+  if (r < 0.06465) return 'F'; // 4.2%
+  if (r < 0.14965) return 'G'; // 8.5%
+  if (r < 0.31465) return 'K'; // 16.5%
+  if (r < 0.9) return 'M'; // 58.535%
+  return 'BD'; // 10.0%
+}
+
+export function getDefaultGalaxyFormationAgeGyr(
+  morph: GalaxyMorphology,
+  seed = 1
+): number {
+  const jitter = ((Math.abs(Math.sin(seed * 0.00173)) * 1000) % 1) - 0.5;
+  switch (morph) {
+    case 'E_giant':
+      return Number(Math.max(9.2, Math.min(13.2, 11.4 + jitter * 2.8)).toFixed(1));
+    case 'S0_lenticular':
+      return Number(Math.max(8.2, Math.min(12.2, 10.2 + jitter * 2.4)).toFixed(1));
+    case 'dSph_ultracompact':
+      return Number(Math.max(9.8, Math.min(13.4, 11.8 + jitter * 2.2)).toFixed(1));
+    case 'SA_grand':
+      return Number(Math.max(4.5, Math.min(8.8, 6.4 + jitter * 2.6)).toFixed(1));
+    case 'SB_barred':
+      return Number(Math.max(4.2, Math.min(8.5, 6.0 + jitter * 2.4)).toFixed(1));
+    case 'SA_flocculent':
+      return Number(Math.max(2.6, Math.min(6.4, 4.3 + jitter * 2.2)).toFixed(1));
+    case 'Irr_starburst':
+      return Number(Math.max(0.4, Math.min(2.8, 1.4 + jitter * 1.4)).toFixed(1));
+    case 'dIrr_dwarf':
+    default:
+      return Number(Math.max(1.2, Math.min(4.8, 2.8 + jitter * 2.0)).toFixed(1));
+  }
+}
+
+export function describeGalaxyEpoch(ageGyr: number): {
+  label: string;
+  colorHex: string;
+  popSummary: string;
+} {
+  if (ageGyr >= 9.5) {
+    return {
+      label: '초기 우주 · 고령 적색',
+      colorHex: '#E06B3E',
+      popSummary: '적색·주황 항성종족 II 우세',
+    };
+  }
+  if (ageGyr >= 6.8) {
+    return {
+      label: '성숙기 · 황백 혼합',
+      colorHex: '#F0B663',
+      popSummary: '황색 팽대부 · 중간 원반 혼합',
+    };
+  }
+  if (ageGyr >= 3.5) {
+    return {
+      label: '중기 활동 · 청백 나선',
+      colorHex: '#89B8FF',
+      popSummary: '젊은 청색 별과 노년 팽대부 공존',
+    };
+  }
+  return {
+    label: '최근 형성 · 청보라 폭발',
+    colorHex: '#8F6CFF',
+    popSummary: '고온 O·B형 청보라 별 생성 활발',
+  };
+}
+
+export function sampleTemperatureInClass(cls: SpectralClass, u: number): number {
+  const t = Math.max(0, Math.min(1, u));
+  switch (cls) {
+    case 'O':
+      return Math.round(30000 + t * 15000);
+    case 'B':
+      return Math.round(10500 + t * 18500);
+    case 'A':
+      return Math.round(7500 + t * 2500);
+    case 'F':
+      return Math.round(6000 + t * 1450);
+    case 'G':
+      return Math.round(5200 + t * 750);
+    case 'K':
+      return Math.round(3700 + t * 1450);
+    case 'M':
+      return Math.round(2300 + t * 1350);
+    case 'BD':
+      return Math.round(800 + t * 1400);
+    default:
+      return SPECTRAL_PRESETS[cls].temperature;
+  }
 }
 
 export const STAR_PREFIXES = [

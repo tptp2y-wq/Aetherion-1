@@ -1,5 +1,18 @@
 import React from 'react';
-import { Compass, Globe, LogOut, Magnet, Orbit, Pause, Play, Sparkles, Sun, Wind } from 'lucide-react';
+import {
+  ChevronDown,
+  ChevronUp,
+  Compass,
+  Globe,
+  LogOut,
+  Magnet,
+  Orbit,
+  Pause,
+  Play,
+  Sparkles,
+  Sun,
+  Wind,
+} from 'lucide-react';
 import { solvePlanetAtmosphere } from '../simulation/planetAtmosphere';
 import { solvePlanetMagnetosphere } from '../simulation/planetMagnetosphere';
 import { formatPlanetTimeSpeed } from '../simulation/universeConstants';
@@ -10,6 +23,8 @@ interface SurfaceSkyHudProps {
   hostStar: StarEntity;
   planet: PlanetOrbit;
   isMobileActive: boolean;
+  collapsed: boolean;
+  onToggleCollapse: () => void;
   onSwitchToSurface: () => void;
   onSwitchToOrbit: () => void;
   onExit: () => void;
@@ -29,6 +44,8 @@ export const SurfaceSkyHud: React.FC<SurfaceSkyHudProps> = ({
   hostStar,
   planet,
   isMobileActive,
+  collapsed,
+  onToggleCollapse,
   onSwitchToSurface,
   onSwitchToOrbit,
   onExit,
@@ -53,6 +70,48 @@ export const SurfaceSkyHud: React.FC<SurfaceSkyHudProps> = ({
     : !atmo.isAboveTriplePoint
     ? '삼중점 미만'
     : `비등점 ${Math.round(atmo.waterBoilingTempK ?? 373)} K`;
+
+  if (collapsed) {
+    return (
+      <div
+        className={`pointer-events-auto fixed z-20 rounded-xl bg-[#0B0F19]/95 border border-slate-800/90 shadow-2xl ${
+          isMobileActive
+            ? 'inset-x-2.5 top-12 px-3 py-2'
+            : 'top-16 right-5 px-3 py-2'
+        }`}
+      >
+        <div className="flex items-center justify-between gap-2.5">
+          <button
+            type="button"
+            onClick={onToggleCollapse}
+            aria-label="행성 HUD 펼치기"
+            className="flex items-center gap-1.5 text-xs font-display font-bold text-slate-100 hover:text-white cursor-pointer min-w-0"
+          >
+            {isSurface ? (
+              <Compass className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+            ) : (
+              <Orbit className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+            )}
+            <span className="truncate">{planet.name ?? '행성'}</span>
+            <span className="text-[10px] font-sans font-normal text-amber-300/90 hidden sm:inline truncate">
+              · {atmo.seasonSummaryKo}
+            </span>
+            <ChevronDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+          </button>
+
+          <button
+            type="button"
+            onClick={onExit}
+            title="우주 탐색으로 돌아가기 (Esc)"
+            className="flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-semibold bg-amber-500/20 border border-amber-500/45 text-amber-200 hover:bg-amber-500/30 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+          >
+            <LogOut className="w-3 h-3" />
+            <span>이륙</span>
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div
@@ -97,8 +156,10 @@ export const SurfaceSkyHud: React.FC<SurfaceSkyHudProps> = ({
           <div className="mt-0.5 flex flex-wrap items-center gap-x-2 text-[10px] text-slate-400">
             <span className="text-emerald-300/90 font-medium">{atmo.biomeLabel}</span>
             <span className="text-slate-600">·</span>
+            <span className="text-amber-300/95 font-medium">{atmo.seasonSummaryKo}</span>
+            <span className="text-slate-600">·</span>
             <span className="font-mono-tabular">
-              식생 {Math.round(atmo.vegetationCoverage * 100)}% · 거주성 {atmo.habitabilityScore}
+              기울기 {atmo.axialTiltDeg.toFixed(1)}° · 거주성 {atmo.habitabilityScore}
             </span>
           </div>
         </div>
@@ -130,6 +191,16 @@ export const SurfaceSkyHud: React.FC<SurfaceSkyHudProps> = ({
           >
             <LogOut className="w-3.5 h-3.5" />
             <span>이륙</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onToggleCollapse}
+            aria-label="행성 HUD 접기"
+            title="행성 HUD 접기"
+            className="flex items-center justify-center w-7 h-7 rounded-lg bg-slate-900 border border-slate-800 text-slate-400 hover:text-white hover:border-slate-700 transition-colors cursor-pointer shrink-0"
+          >
+            <ChevronUp className="w-3.5 h-3.5" />
           </button>
         </div>
       </div>
