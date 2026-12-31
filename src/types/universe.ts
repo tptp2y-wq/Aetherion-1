@@ -343,7 +343,8 @@ export interface TimelineState {
 export type UniversePresetId =
   | 'spiral_dwarf_merger'
   | 'stellar_nursery'
-  | 'cosmic_web_filaments';
+  | 'cosmic_web_filaments'
+  | 'virgo_supercluster';
 
 export interface InspectedStarSummary {
   id: string;
@@ -384,6 +385,7 @@ export interface InspectedObject {
   radius?: number;
   starCount?: number;
   visualStarCount?: number;
+  seed?: number;
   mergedCount?: number;
   darkMatterMass?: number;
   haloRadius?: number;
@@ -485,6 +487,8 @@ export interface TelemetrySnapshot {
   isMobileActive: boolean;
   timeline: TimelineState;
   inspected: InspectedObject | null;
+  universeSeed: number;
+  activePresetId: UniversePresetId;
   crossValidation?: CrossValidationReport;
 }
 
@@ -506,6 +510,8 @@ export interface SerializedUniverseState {
   stars: StarEntity[];
   cameraTarget: [number, number, number];
   cameraDistance: number;
+  universeSeed?: number;
+  activePresetId?: UniversePresetId;
 }
 
 export interface VirtualStarOverrideEntry {
@@ -561,4 +567,6 @@ export interface CompactSerializedUniverseState {
   deletedVirtualKeys?: string[];
   galSpinPhases?: number[];
   starOverrides?: Record<string, VirtualStarOverrideEntry>;
+  universeSeed?: number;
+  activePresetId?: UniversePresetId;
 }

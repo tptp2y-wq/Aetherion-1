@@ -20,6 +20,7 @@ import {
   StarUpdatePatch,
   StellarComponent,
   TelemetrySnapshot,
+  UniversePresetId,
   VirtualStarOverrideEntry,
 } from '../types/universe';
 import {
@@ -306,6 +307,10 @@ export class UniverseEngine {
   public autoStarFormation = true;
   private starFormationCooldownMyr = 0;
   private starFormationSeq = 1;
+
+  // Active universe seed & preset id for deterministic full-universe regeneration
+  public universeSeed = 421337;
+  public activePresetId: UniversePresetId = 'spiral_dwarf_merger';
 
   // Cosmology & expansion state
   public cosmology: CosmologyConfig = {
@@ -3184,7 +3189,7 @@ export class UniverseEngine {
     const basis = buildDiskBasis(spinAxis);
 
     const galaxyId = nextId('gal');
-    const galSeed = hashString32(galaxyId + galName + seq);
+    const galSeed = hashString32(`${this.universeSeed}:${galName}:${seq}`);
     const morph: GalaxyMorphology =
       opts.morphology ??
       (opts.type === 'elliptical'
@@ -3854,6 +3859,61 @@ export class UniverseEngine {
     return star;
   }
 
+  public materializeVirtualStarByInput(
+    galaxyId: string,
+    rawInput: string | number
+  ): { star: StarEntity; slotIdx: number } | null {
+    const gIdx = this.galaxyIndexById.get(galaxyId);
+    if (gIdx === undefined) return null;
+    const g = this.galaxies[gIdx];
+    if (!g) return null;
+
+    const totalSlots = Math.max(1, Math.min(240000, g.visualStarCount ?? g.starCount ?? 1));
+    let slotIdx: number;
+    if (typeof rawInput === 'number' && Number.isFinite(rawInput)) {
+      slotIdx = ((Math.trunc(rawInput) % totalSlots) + totalSlots) % totalSlots;
+    } else {
+      const trimmed = String(rawInput).trim();
+      if (!trimmed) return null;
+      if (/^-?\d+$/.test(trimmed)) {
+        const parsed = parseInt(trimmed, 10);
+        if (!Number.isFinite(parsed)) return null;
+        slotIdx = ((parsed % totalSlots) + totalSlots) % totalSlots;
+      } else {
+        slotIdx = (hashString32(trimmed) >>> 0) % totalSlots;
+      }
+    }
+
+    const key = makeVirtualKey(galaxyId, slotIdx);
+    if (this.deletedVirtualKeys.has(key)) {
+      this.deletedVirtualKeys.delete(key);
+      this.virtualMaskDirty = true;
+    }
+
+    const star = this.promoteVirtualStar(galaxyId, slotIdx, true);
+    if (!star) return null;
+
+    this.inspectedKind = 'star';
+    this.inspectedId = star.id;
+    this.selectedPlanetId = null;
+    this.topologyDirty = true;
+    this.renderDirty = true;
+    return { star, slotIdx };
+  }
+
+  public materializeRandomVirtualStar(
+    galaxyId: string
+  ): { star: StarEntity; slotIdx: number } | null {
+    const gIdx = this.galaxyIndexById.get(galaxyId);
+    if (gIdx === undefined) return null;
+    const g = this.galaxies[gIdx];
+    if (!g) return null;
+
+    const totalSlots = Math.max(1, Math.min(240000, g.visualStarCount ?? g.starCount ?? 1));
+    const slotIdx = Math.floor(Math.random() * totalSlots);
+    return this.materializeVirtualStarByInput(galaxyId, slotIdx);
+  }
+
   public syncCameraVicinityMaterialization(_force = false): void {
     // 100% GPU galaxy rendering: automatic vicinity materialization is disabled to eliminate
     // bright CPU/GPU mismatch splatters. Individual stars are materialized strictly on
@@ -4395,6 +4455,7 @@ export class UniverseEngine {
       radius: g.radius,
       starCount: memberIndices.length,
       visualStarCount: repStars,
+      seed: g.seed,
       mergedCount: g.mergedCount,
       darkMatterMass: g.darkMatterMass,
       haloRadius: g.haloRadius,
@@ -4462,6 +4523,8 @@ export class UniverseEngine {
         speed: this.speed,
       },
       inspected: this.getInspectedObject(),
+      universeSeed: this.universeSeed,
+      activePresetId: this.activePresetId,
       crossValidation: this.crossValidationReport ?? undefined,
     };
   }
@@ -4529,6 +4592,8 @@ export class UniverseEngine {
       deletedVirtualKeys: Array.from(this.deletedVirtualKeys),
       galSpinPhases: this.galaxies.map((_, idx) => r3(this.galSpinPhase[idx] ?? 0)),
       starOverrides: Object.keys(starOverridesObj).length > 0 ? starOverridesObj : undefined,
+      universeSeed: this.universeSeed,
+      activePresetId: this.activePresetId,
     };
   }
 
@@ -4541,6 +4606,8 @@ export class UniverseEngine {
       stars: cloneStars(this.stars.filter((s) => !s.virtualKey || s.isPersistentEdit)),
       cameraTarget: [...this.cameraTarget] as [number, number, number],
       cameraDistance: this.cameraDistance,
+      universeSeed: this.universeSeed,
+      activePresetId: this.activePresetId,
     };
   }
 
@@ -4548,6 +4615,17 @@ export class UniverseEngine {
     data: SerializedUniverseState | CompactSerializedUniverseState
   ): void {
     this.clearAll();
+    if (typeof data.universeSeed === 'number' && Number.isFinite(data.universeSeed)) {
+      this.universeSeed = Math.abs(Math.trunc(data.universeSeed)) >>> 0;
+    }
+    if (
+      data.activePresetId === 'spiral_dwarf_merger' ||
+      data.activePresetId === 'stellar_nursery' ||
+      data.activePresetId === 'cosmic_web_filaments' ||
+      data.activePresetId === 'virgo_supercluster'
+    ) {
+      this.activePresetId = data.activePresetId;
+    }
     this.cosmology = { ...data.cosmology };
     this.galaxies = cloneGalaxies(data.galaxies).map((g) => {
       const seed = g.seed ?? hashString32(g.id + g.name);

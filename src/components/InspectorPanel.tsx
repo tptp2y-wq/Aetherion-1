@@ -6,6 +6,7 @@ import {
   ChevronUp,
   Compass,
   Crosshair,
+  Dices,
   Flame,
   Globe,
   LogOut,
@@ -126,6 +127,8 @@ interface InspectorPanelProps {
   onUpdateGalaxy: (id: string, patch: GalaxyUpdatePatch) => void;
   onTriggerStarFormation: (galaxyId: string) => void;
   onSelectStarFromGalaxy: (starId: string) => void;
+  onMaterializeVirtualStar: (galaxyId: string, query: string) => void;
+  onMaterializeRandomVirtualStar: (galaxyId: string) => void;
   onAddCompanionStar?: (
     starId: string,
     opts?: {
@@ -330,6 +333,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   onUpdateGalaxy,
   onTriggerStarFormation,
   onSelectStarFromGalaxy,
+  onMaterializeVirtualStar,
+  onMaterializeRandomVirtualStar,
   onAddCompanionStar,
   onUpdateBinarySystem,
   onSeparateBinaryStar,
@@ -350,6 +355,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   const [companionEccDraft, setCompanionEccDraft] = useState(0.08);
   const [selectedMoonId, setSelectedMoonId] = useState<string | null>(null);
   const [moonNameDraft, setMoonNameDraft] = useState('');
+  const [virtualStarQuery, setVirtualStarQuery] = useState('');
 
   useEffect(() => {
     if (inspected) {
@@ -2870,6 +2876,57 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             <Sparkles className="w-3.5 h-3.5" />
             <span>은하 내부 별 생성 촉발 (+24 신생 항성)</span>
           </button>
+
+          {(() => {
+            const totalSlots = Math.max(
+              1,
+              Math.min(240000, inspected.visualStarCount ?? inspected.starCount ?? 1)
+            );
+            const submitLookup = (e: React.FormEvent) => {
+              e.preventDefault();
+              const q = virtualStarQuery.trim();
+              if (!q) return;
+              onMaterializeVirtualStar(inspected.id, q);
+            };
+            return (
+              <div className="p-2.5 rounded-lg bg-slate-900/75 border border-slate-800 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-semibold text-sky-300 flex items-center gap-1">
+                    <Search className="w-3 h-3" />
+                    미렌더링 항성 번호 · 시드 편집
+                  </span>
+                  <span className="text-[10px] font-mono-tabular text-slate-400">
+                    0 ~ {(totalSlots - 1).toLocaleString()}
+                  </span>
+                </div>
+                <form onSubmit={submitLookup} className="flex items-center gap-1.5">
+                  <input
+                    type="text"
+                    value={virtualStarQuery}
+                    onChange={(e) => setVirtualStarQuery(e.target.value)}
+                    placeholder={`번호(0~${totalSlots - 1}) 또는 시드 문자`}
+                    aria-label="은하 항성 번호 또는 시드 입력"
+                    className="flex-1 min-w-0 px-2 py-1.5 rounded bg-slate-950/90 border border-slate-700/80 text-[11px] font-mono-tabular text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-sky-400"
+                  />
+                  <button
+                    type="submit"
+                    disabled={!virtualStarQuery.trim()}
+                    className="px-2.5 py-1.5 rounded bg-sky-500/20 border border-sky-400/50 text-sky-200 hover:bg-sky-500/30 disabled:opacity-45 text-[11px] font-semibold whitespace-nowrap cursor-pointer"
+                  >
+                    찾아 편집
+                  </button>
+                </form>
+                <button
+                  type="button"
+                  onClick={() => onMaterializeRandomVirtualStar(inspected.id)}
+                  className="w-full flex items-center justify-center gap-1.5 py-1.5 px-2.5 rounded bg-slate-800/80 border border-slate-700 hover:border-emerald-400/50 hover:text-emerald-200 text-[11px] font-medium text-slate-200 transition-colors cursor-pointer"
+                >
+                  <Dices className="w-3.5 h-3.5 text-emerald-300" />
+                  <span>무작위 항성 실체화해 편집</span>
+                </button>
+              </div>
+            );
+          })()}
 
           <div>
             <span className="text-slate-400 block mb-1.5">암흑 물질 헤일로 질량 조절</span>

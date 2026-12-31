@@ -221,6 +221,8 @@ export default function App() {
       speed: 1,
     },
     inspected: null,
+    universeSeed: 421337,
+    activePresetId: 'spiral_dwarf_merger',
   });
 
   useEffect(() => {
@@ -458,6 +460,32 @@ export default function App() {
     ctrl.emitTelemetryNow();
   }, []);
 
+  const handleChangeUniverseSeed = useCallback((nextSeed: number) => {
+    const engine = engineRef.current;
+    const ctrl = controllerRef.current;
+    if (!engine || !ctrl) return;
+    const normalized = (Math.abs(Math.trunc(nextSeed)) >>> 0) % 1000000000;
+    loadUniversePreset(engine, engine.activePresetId, normalized);
+    setInspectorTab('star');
+    setExpansionEnabled(engine.cosmology.expansionEnabled);
+    setDarkEnergyDensity(engine.cosmology.darkEnergyDensity);
+    ctrl.syncCameraFromEngine();
+    ctrl.emitTelemetryNow();
+  }, []);
+
+  const handleRandomizeUniverseSeed = useCallback(() => {
+    const engine = engineRef.current;
+    const ctrl = controllerRef.current;
+    if (!engine || !ctrl) return;
+    const randomSeed = Math.floor(Math.random() * 999999999) + 1;
+    loadUniversePreset(engine, engine.activePresetId, randomSeed);
+    setInspectorTab('star');
+    setExpansionEnabled(engine.cosmology.expansionEnabled);
+    setDarkEnergyDensity(engine.cosmology.darkEnergyDensity);
+    ctrl.syncCameraFromEngine();
+    ctrl.emitTelemetryNow();
+  }, []);
+
   const handleClearUniverse = useCallback(() => {
     const engine = engineRef.current;
     const ctrl = controllerRef.current;
@@ -537,6 +565,28 @@ export default function App() {
     }
     setInspectorTab('star');
     controllerRef.current?.selectAndFocusById('star', starId);
+  }, []);
+
+  const handleMaterializeVirtualStar = useCallback((galaxyId: string, query: string) => {
+    const engine = engineRef.current;
+    const ctrl = controllerRef.current;
+    if (!engine || !ctrl) return;
+    const res = engine.materializeVirtualStarByInput(galaxyId, query);
+    if (!res) return;
+    setInspectorTab('star');
+    ctrl.selectAndFocusById('star', res.star.id);
+    ctrl.emitTelemetryNow();
+  }, []);
+
+  const handleMaterializeRandomVirtualStar = useCallback((galaxyId: string) => {
+    const engine = engineRef.current;
+    const ctrl = controllerRef.current;
+    if (!engine || !ctrl) return;
+    const res = engine.materializeRandomVirtualStar(galaxyId);
+    if (!res) return;
+    setInspectorTab('star');
+    ctrl.selectAndFocusById('star', res.star.id);
+    ctrl.emitTelemetryNow();
   }, []);
 
   const handleAddCompanionStar = useCallback(
@@ -1678,6 +1728,8 @@ export default function App() {
           }}
           onOpenSettings={() => setSettingsOpen(true)}
           onToggleHelp={() => setModalMode('help')}
+          onChangeUniverseSeed={handleChangeUniverseSeed}
+          onRandomizeUniverseSeed={handleRandomizeUniverseSeed}
         />
       )}
 
@@ -1766,6 +1818,8 @@ export default function App() {
           onUpdateGalaxy={handleUpdateGalaxy}
           onTriggerStarFormation={handleTriggerStarFormation}
           onSelectStarFromGalaxy={handleSelectStarFromGalaxy}
+          onMaterializeVirtualStar={handleMaterializeVirtualStar}
+          onMaterializeRandomVirtualStar={handleMaterializeRandomVirtualStar}
           onAddCompanionStar={handleAddCompanionStar}
           onUpdateBinarySystem={handleUpdateBinarySystem}
           onSeparateBinaryStar={handleSeparateBinaryStar}

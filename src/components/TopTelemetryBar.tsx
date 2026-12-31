@@ -1,8 +1,9 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Bookmark,
   ChevronDown,
   ChevronUp,
+  Dices,
   EyeOff,
   Film,
   HelpCircle,
@@ -34,6 +35,8 @@ interface TopTelemetryBarProps {
   onStartAdMode: () => void;
   onOpenSettings: () => void;
   onToggleHelp: () => void;
+  onChangeUniverseSeed: (seed: number) => void;
+  onRandomizeUniverseSeed: () => void;
 }
 
 const SCALE_LABELS: Record<CosmicScale, string> = {
@@ -59,7 +62,33 @@ export const TopTelemetryBar: React.FC<TopTelemetryBarProps> = ({
   onStartAdMode,
   onOpenSettings,
   onToggleHelp,
+  onChangeUniverseSeed,
+  onRandomizeUniverseSeed,
 }) => {
+  const [seedDraft, setSeedDraft] = useState(String(telemetry.universeSeed ?? 421337));
+
+  useEffect(() => {
+    setSeedDraft(String(telemetry.universeSeed ?? 421337));
+  }, [telemetry.universeSeed]);
+
+  const commitSeed = () => {
+    const cleaned = seedDraft.replace(/[^\d]/g, '');
+    if (!cleaned) {
+      setSeedDraft(String(telemetry.universeSeed ?? 421337));
+      return;
+    }
+    const parsed = parseInt(cleaned, 10);
+    if (!Number.isFinite(parsed)) {
+      setSeedDraft(String(telemetry.universeSeed ?? 421337));
+      return;
+    }
+    const nextSeed = (Math.abs(Math.trunc(parsed)) >>> 0) % 1000000000;
+    setSeedDraft(String(nextSeed));
+    if (nextSeed !== telemetry.universeSeed) {
+      onChangeUniverseSeed(nextSeed);
+    }
+  };
+
   const activeLabels = WAVELENGTH_BANDS.filter((w) => wavelengthBands.includes(w.id)).map(
     (w) => w.shortLabel
   );
@@ -192,6 +221,47 @@ export const TopTelemetryBar: React.FC<TopTelemetryBarProps> = ({
           <Film className="w-3.5 h-3.5 text-sky-300" />
           <span>광고 영상</span>
         </button>
+
+        <div
+          className={`flex items-center rounded-lg bg-[#0B0F19]/92 border border-slate-800/90 overflow-hidden shrink-0 ${
+            isMobileActive ? 'h-[40px]' : 'h-[34px]'
+          }`}
+          title="전체 우주 시드 (은하·항성·행성 전체 재생성)"
+        >
+          <span className="hidden xl:inline pl-2.5 pr-1 text-[10px] font-medium text-slate-400 whitespace-nowrap select-none">
+            시드
+          </span>
+          <input
+            type="text"
+            inputMode="numeric"
+            value={seedDraft}
+            onChange={(e) => setSeedDraft(e.target.value.replace(/[^\d]/g, '').slice(0, 9))}
+            onBlur={commitSeed}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                (e.currentTarget as HTMLInputElement).blur();
+              } else if (e.key === 'Escape') {
+                setSeedDraft(String(telemetry.universeSeed ?? 421337));
+                (e.currentTarget as HTMLInputElement).blur();
+              }
+            }}
+            aria-label="전체 우주 시드 번호"
+            className={`${
+              isMobileActive ? 'w-[62px] text-[11px] px-1.5' : 'w-[76px] text-xs px-2'
+            } h-full bg-transparent text-slate-100 font-mono-tabular text-right focus:outline-none focus:bg-slate-900/90`}
+          />
+          <button
+            type="button"
+            onClick={onRandomizeUniverseSeed}
+            aria-label="전체 우주 시드 무작위 변경"
+            title="전체 우주 시드 무작위 변경"
+            className={`${
+              isMobileActive ? 'px-2 h-full' : 'px-2 h-full'
+            } border-l border-slate-800/90 text-emerald-300 hover:bg-emerald-500/20 hover:text-emerald-200 transition-colors flex items-center justify-center cursor-pointer`}
+          >
+            <Dices className="w-3.5 h-3.5" />
+          </button>
+        </div>
 
         <button
           type="button"
