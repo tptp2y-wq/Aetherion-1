@@ -42,6 +42,20 @@ import {
   resolveEffectiveRingPreset,
 } from '../simulation/planetRings';
 import {
+  buildMoonAsVirtualPlanet,
+  computeMoonKeplerAngularSpeed,
+  computeRocheLimitRp,
+  MAX_MOON_ANGULAR_SPEED,
+  MAX_MOON_RADIUS_RP,
+  MAX_MOON_SEMI_MAJOR_RP,
+  MIN_MOON_ANGULAR_SPEED,
+  MIN_MOON_RADIUS_RP,
+  MIN_MOON_SEMI_MAJOR_RP,
+  MOON_ATMOSPHERE_PRESETS,
+  MOON_TYPE_META,
+  resolveMoonBaseColorHex,
+} from '../simulation/planetMoons';
+import {
   BINARY_ARCHETYPES,
   BINARY_SEPARATION_LABELS,
   BINARY_SEPARATION_VALUES,
@@ -72,6 +86,7 @@ import {
   EvolutionStage,
   GalaxyUpdatePatch,
   InspectedObject,
+  MoonOrbit,
   PlanetOrbit,
   PlanetType,
   PlanetViewMode,
@@ -88,13 +103,24 @@ interface InspectorPanelProps {
   onToggleCollapse: () => void;
   planetViewMode: PlanetViewMode;
   trackedPlanetId?: string | null;
+  trackedMoonId?: string | null;
   onChangeTab: (tab: 'star' | 'planets') => void;
   onSelectPlanet: (planetId: string) => void;
   onAddPlanet: (starId: string, planetType: PlanetType) => void;
   onUpdatePlanet: (starId: string, planetId: string, patch: Partial<PlanetOrbit>) => void;
   onRemovePlanet: (starId: string, planetId: string) => void;
+  onAddMoon?: (starId: string, planetId: string, moonType: PlanetType) => void;
+  onUpdateMoon?: (
+    starId: string,
+    planetId: string,
+    moonId: string,
+    patch: Partial<MoonOrbit>
+  ) => void;
+  onRemoveMoon?: (starId: string, planetId: string, moonId: string) => void;
   onEnterPlanetOrbit: (starId: string, planetId: string) => void;
   onEnterPlanetSurface: (starId: string, planetId: string) => void;
+  onEnterMoonOrbit?: (starId: string, planetId: string, moonId: string) => void;
+  onEnterMoonSurface?: (starId: string, planetId: string, moonId: string) => void;
   onExitPlanetView: () => void;
   onUpdateStar: (id: string, patch: StarUpdatePatch) => void;
   onUpdateGalaxy: (id: string, patch: GalaxyUpdatePatch) => void;
@@ -286,13 +312,19 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   onToggleCollapse,
   planetViewMode,
   trackedPlanetId,
+  trackedMoonId,
   onChangeTab,
   onSelectPlanet,
   onAddPlanet,
   onUpdatePlanet,
   onRemovePlanet,
+  onAddMoon,
+  onUpdateMoon,
+  onRemoveMoon,
   onEnterPlanetOrbit,
   onEnterPlanetSurface,
+  onEnterMoonOrbit,
+  onEnterMoonSurface,
   onExitPlanetView,
   onUpdateStar,
   onUpdateGalaxy,
@@ -316,6 +348,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
     useState<EvolutionStage>('main_sequence');
   const [companionSepTier, setCompanionSepTier] = useState<BinarySeparationTier>('normal');
   const [companionEccDraft, setCompanionEccDraft] = useState(0.08);
+  const [selectedMoonId, setSelectedMoonId] = useState<string | null>(null);
+  const [moonNameDraft, setMoonNameDraft] = useState('');
 
   useEffect(() => {
     if (inspected) {
@@ -332,6 +366,20 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
       setPlanetNameDraft(activePlanet.name ?? '');
     }
   }, [activePlanet?.id, activePlanet?.name]);
+
+  const moons = activePlanet?.moons ?? [];
+  const activeMoon =
+    moons.find((m) => m.id === selectedMoonId) ?? moons[0] ?? null;
+
+  useEffect(() => {
+    if (activeMoon) {
+      setSelectedMoonId(activeMoon.id);
+      setMoonNameDraft(activeMoon.name ?? '');
+    } else if (selectedMoonId !== null) {
+      setSelectedMoonId(null);
+      setMoonNameDraft('');
+    }
+  }, [activePlanet?.id, activeMoon?.id, activeMoon?.name]);
 
   if (!inspected) return null;
 
@@ -1799,6 +1847,549 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                       </div>
                     )}
                   </div>
+
+                  {/* NATURAL MOONS SECTION */}
+                  {onAddMoon && onUpdateMoon && onRemoveMoon && (
+                    <div className="pt-2.5 border-t border-slate-800/80 space-y-2.5">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[11px] font-semibold text-slate-200 flex items-center gap-1.5">
+                          <Orbit className="w-3.5 h-3.5 text-sky-400" />
+                          위성 ({moons.length}/10)
+                        </span>
+                        <span className="text-[10px] text-slate-400">
+                          위상 · 일식 · 로슈 한계
+                        </span>
+                      </div>
+
+                      <div className="grid grid-cols-5 gap-1">
+                        {PLANET_TYPE_ORDER.map((mType) => (
+                          <button
+                            key={mType}
+                            type="button"
+                            disabled={moons.length >= 10}
+                            onClick={() => onAddMoon(inspected.id, activePlanet.id, mType)}
+                            className="py-1 px-1 rounded bg-slate-900 hover:bg-slate-800 border border-slate-800 hover:border-sky-500/40 text-[10px] text-slate-200 disabled:opacity-40 transition-colors cursor-pointer"
+                            title={`${MOON_TYPE_META[mType].label} 위성 추가`}
+                          >
+                            +{MOON_TYPE_META[mType].label}
+                          </button>
+                        ))}
+                      </div>
+
+                      {moons.length === 0 ? (
+                        <div className="p-2 rounded-lg bg-slate-950/60 border border-dashed border-slate-800 text-[10px] text-slate-400 text-center">
+                          추가된 위성이 없습니다. 위 유형 버튼을 눌러 자연 위성을 추가하세요.
+                        </div>
+                      ) : (
+                        <>
+                          <div className="flex flex-wrap gap-1">
+                            {moons.map((m) => {
+                              const rInfo = computeRocheLimitRp(activePlanet, m);
+                              const isSel = activeMoon?.id === m.id;
+                              const dotColor =
+                                rInfo.status === 'danger'
+                                  ? 'bg-rose-400'
+                                  : rInfo.status === 'caution'
+                                  ? 'bg-amber-400'
+                                  : 'bg-emerald-400';
+                              return (
+                                <button
+                                  key={m.id}
+                                  type="button"
+                                  onClick={() => setSelectedMoonId(m.id)}
+                                  className={`px-2 py-1 rounded text-[10px] border flex items-center gap-1.5 transition-colors cursor-pointer ${
+                                    isSel
+                                      ? 'bg-sky-500/20 text-sky-100 border-sky-500/60 font-semibold'
+                                      : 'bg-slate-900 text-slate-300 border-slate-800 hover:border-slate-700'
+                                  }`}
+                                >
+                                  <span className={`w-1.5 h-1.5 rounded-full ${dotColor}`} />
+                                  <span className="truncate max-w-[90px]">{m.name ?? '위성'}</span>
+                                </button>
+                              );
+                            })}
+                          </div>
+
+                          {activeMoon &&
+                            (() => {
+                              const mRoche = computeRocheLimitRp(activePlanet, activeMoon);
+                              const mType = activeMoon.moonType ?? 'rocky';
+                              const mGases = activeMoon.atmosphereGases ?? {};
+                              const mVirtual = buildMoonAsVirtualPlanet(activePlanet, activeMoon);
+                              const mHostStar = {
+                                temperature: inspected.temperature ?? 5778,
+                                mass: inspected.mass ?? 1,
+                                stage: inspected.stage ?? 'main_sequence',
+                                colorHex: '#FFF7E6',
+                              };
+                              const mAtmo = solvePlanetAtmosphere(mVirtual, mHostStar);
+                              const mBaseColor = resolveMoonBaseColorHex(activeMoon);
+                              const rocheBorder =
+                                mRoche.status === 'danger'
+                                  ? 'border-rose-500/60 bg-rose-950/35 text-rose-200'
+                                  : mRoche.status === 'caution'
+                                  ? 'border-amber-500/50 bg-amber-950/30 text-amber-200'
+                                  : 'border-emerald-500/35 bg-emerald-950/20 text-emerald-200';
+                              const moonGasIds = ['N2', 'O2', 'CO2', 'CH4', 'H2O', 'SO2'];
+                              const updateMoonGas = (gasId: string, val: number) => {
+                                const nextGases = { ...mGases };
+                                if (val <= 0.0005) delete nextGases[gasId];
+                                else nextGases[gasId] = val;
+                                onUpdateMoon(inspected.id, activePlanet.id, activeMoon.id, {
+                                  atmosphereGases: nextGases,
+                                });
+                              };
+                              const skyHex = `rgb(${Math.round(mAtmo.skyScatterRgb[0] * 255)}, ${Math.round(mAtmo.skyScatterRgb[1] * 255)}, ${Math.round(mAtmo.skyScatterRgb[2] * 255)})`;
+
+                              return (
+                                <div className="p-2.5 rounded-lg bg-slate-950/85 border border-slate-800 space-y-2.5">
+                                  {/* Name & Delete */}
+                                  <div className="flex items-center gap-1.5">
+                                    <input
+                                      type="text"
+                                      value={moonNameDraft}
+                                      onChange={(e) => setMoonNameDraft(e.target.value)}
+                                      onBlur={() => {
+                                        const trimmed = moonNameDraft.trim();
+                                        if (trimmed && trimmed !== activeMoon.name) {
+                                          onUpdateMoon(
+                                            inspected.id,
+                                            activePlanet.id,
+                                            activeMoon.id,
+                                            { name: trimmed }
+                                          );
+                                        }
+                                      }}
+                                      onKeyDown={(e) => {
+                                        if (e.key === 'Enter') {
+                                          (e.target as HTMLInputElement).blur();
+                                        }
+                                      }}
+                                      className="flex-1 min-w-0 px-2 py-1 rounded bg-slate-900 border border-slate-800 focus:border-sky-500 text-[11px] text-slate-100 focus:outline-none"
+                                      aria-label="위성 이름"
+                                    />
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        onRemoveMoon(inspected.id, activePlanet.id, activeMoon.id)
+                                      }
+                                      className="p-1.5 rounded bg-rose-950/50 hover:bg-rose-900/60 border border-rose-800/50 text-rose-300 cursor-pointer"
+                                      title="위성 삭제"
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5" />
+                                    </button>
+                                  </div>
+
+                                  {/* Moon Orbit & Surface Landing Buttons */}
+                                  {onEnterMoonOrbit && onEnterMoonSurface && (
+                                    <div className="grid grid-cols-2 gap-1.5">
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          trackedMoonId === activeMoon.id &&
+                                          planetViewMode === 'planet_orbit'
+                                            ? onExitPlanetView()
+                                            : onEnterMoonOrbit(
+                                                inspected.id,
+                                                activePlanet.id,
+                                                activeMoon.id
+                                              )
+                                        }
+                                        className={`py-1.5 px-2 rounded-lg text-[10px] font-semibold border flex items-center justify-center gap-1 transition-colors cursor-pointer ${
+                                          trackedMoonId === activeMoon.id &&
+                                          planetViewMode === 'planet_orbit'
+                                            ? 'bg-sky-500/25 border-sky-400/70 text-sky-100'
+                                            : 'bg-slate-900 hover:bg-slate-800 border-slate-700 hover:border-sky-500/50 text-slate-200'
+                                        }`}
+                                      >
+                                        <Orbit className="w-3 h-3 text-sky-400" />
+                                        <span>
+                                          {trackedMoonId === activeMoon.id &&
+                                          planetViewMode === 'planet_orbit'
+                                            ? '궤도 이탈'
+                                            : '위성 궤도'}
+                                        </span>
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          trackedMoonId === activeMoon.id &&
+                                          planetViewMode === 'planet_surface'
+                                            ? onExitPlanetView()
+                                            : onEnterMoonSurface(
+                                                inspected.id,
+                                                activePlanet.id,
+                                                activeMoon.id
+                                              )
+                                        }
+                                        className={`py-1.5 px-2 rounded-lg text-[10px] font-semibold border flex items-center justify-center gap-1 transition-colors cursor-pointer ${
+                                          trackedMoonId === activeMoon.id &&
+                                          planetViewMode === 'planet_surface'
+                                            ? 'bg-amber-500/25 border-amber-400/70 text-amber-100'
+                                            : 'bg-slate-900 hover:bg-slate-800 border-slate-700 hover:border-amber-500/50 text-slate-200'
+                                        }`}
+                                      >
+                                        <Compass className="w-3 h-3 text-amber-400" />
+                                        <span>
+                                          {trackedMoonId === activeMoon.id &&
+                                          planetViewMode === 'planet_surface'
+                                            ? '표면 이륙'
+                                            : '위성 표면'}
+                                        </span>
+                                      </button>
+                                    </div>
+                                  )}
+
+                                  {/* Roche Limit Guidance Card */}
+                                  <div className={`p-2 rounded border text-[10px] space-y-1 ${rocheBorder}`}>
+                                    <div className="flex items-center justify-between font-semibold">
+                                      <span>{mRoche.label}</span>
+                                      <span className="font-mono-tabular">
+                                        {activeMoon.semiMajorAxis.toFixed(2)} Rp
+                                      </span>
+                                    </div>
+                                    <div className="flex items-center justify-between opacity-90">
+                                      <span>
+                                        강체 {mRoche.rigidRp}Rp · 유체 {mRoche.fluidRp}Rp
+                                      </span>
+                                      {mRoche.status !== 'safe' && (
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            onUpdateMoon(
+                                              inspected.id,
+                                              activePlanet.id,
+                                              activeMoon.id,
+                                              {
+                                                semiMajorAxis: mRoche.safeMinRp,
+                                                angularSpeed: computeMoonKeplerAngularSpeed(
+                                                  activePlanet,
+                                                  mRoche.safeMinRp
+                                                ),
+                                              }
+                                            )
+                                          }
+                                          className="px-1.5 py-0.5 rounded bg-slate-950/70 hover:bg-slate-900 border border-current text-[10px] cursor-pointer"
+                                        >
+                                          안전 궤도로 이동
+                                        </button>
+                                      )}
+                                    </div>
+                                  </div>
+
+                                  {/* Moon Type */}
+                                  <div className="grid grid-cols-5 gap-1">
+                                    {PLANET_TYPE_ORDER.map((t) => (
+                                      <button
+                                        key={t}
+                                        type="button"
+                                        onClick={() =>
+                                          onUpdateMoon(
+                                            inspected.id,
+                                            activePlanet.id,
+                                            activeMoon.id,
+                                            { moonType: t }
+                                          )
+                                        }
+                                        className={`py-1 rounded text-[10px] border cursor-pointer ${
+                                          mType === t
+                                            ? 'bg-sky-500/20 text-sky-200 border-sky-500/50 font-semibold'
+                                            : 'bg-slate-900 text-slate-400 border-slate-800 hover:text-slate-200'
+                                        }`}
+                                      >
+                                        {MOON_TYPE_META[t].label}
+                                      </button>
+                                    ))}
+                                  </div>
+
+                                  {/* Orbit & Size Sliders */}
+                                  <div className="space-y-2">
+                                    <div>
+                                      <div className="flex items-center justify-between text-[10px] mb-0.5">
+                                        <span className="text-slate-400">궤도 반지름</span>
+                                        <span className="font-mono-tabular text-slate-200">
+                                          {activeMoon.semiMajorAxis.toFixed(2)} Rp
+                                        </span>
+                                      </div>
+                                      <input
+                                        type="range"
+                                        min={MIN_MOON_SEMI_MAJOR_RP}
+                                        max={MAX_MOON_SEMI_MAJOR_RP}
+                                        step={0.05}
+                                        value={activeMoon.semiMajorAxis}
+                                        onChange={(e) =>
+                                          onUpdateMoon(
+                                            inspected.id,
+                                            activePlanet.id,
+                                            activeMoon.id,
+                                            { semiMajorAxis: parseFloat(e.target.value) }
+                                          )
+                                        }
+                                        className="cosmos-slider w-full"
+                                      />
+                                    </div>
+
+                                    <div>
+                                      <div className="flex items-center justify-between text-[10px] mb-0.5">
+                                        <span className="text-slate-400">위성 크기</span>
+                                        <span className="font-mono-tabular text-slate-200">
+                                          {activeMoon.radius.toFixed(2)} Rp
+                                        </span>
+                                      </div>
+                                      <input
+                                        type="range"
+                                        min={MIN_MOON_RADIUS_RP}
+                                        max={MAX_MOON_RADIUS_RP}
+                                        step={0.01}
+                                        value={activeMoon.radius}
+                                        onChange={(e) =>
+                                          onUpdateMoon(
+                                            inspected.id,
+                                            activePlanet.id,
+                                            activeMoon.id,
+                                            { radius: parseFloat(e.target.value) }
+                                          )
+                                        }
+                                        className="cosmos-slider w-full"
+                                      />
+                                    </div>
+
+                                    <div>
+                                      <div className="flex items-center justify-between text-[10px] mb-0.5">
+                                        <span className="text-slate-400">궤도 경사각</span>
+                                        <span className="font-mono-tabular text-slate-200">
+                                          {((activeMoon.inclination * 180) / Math.PI).toFixed(1)}°
+                                        </span>
+                                      </div>
+                                      <input
+                                        type="range"
+                                        min={-0.75}
+                                        max={0.75}
+                                        step={0.01}
+                                        value={activeMoon.inclination}
+                                        onChange={(e) =>
+                                          onUpdateMoon(
+                                            inspected.id,
+                                            activePlanet.id,
+                                            activeMoon.id,
+                                            { inclination: parseFloat(e.target.value) }
+                                          )
+                                        }
+                                        className="cosmos-slider w-full"
+                                      />
+                                    </div>
+
+                                    <div>
+                                      <div className="flex items-center justify-between text-[10px] mb-0.5">
+                                        <span className="text-slate-400">공전 각속도 (음수: 역행)</span>
+                                        <div className="flex items-center gap-1.5">
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              onUpdateMoon(
+                                                inspected.id,
+                                                activePlanet.id,
+                                                activeMoon.id,
+                                                {
+                                                  angularSpeed: computeMoonKeplerAngularSpeed(
+                                                    activePlanet,
+                                                    activeMoon.semiMajorAxis
+                                                  ),
+                                                }
+                                              )
+                                            }
+                                            className="px-1.5 py-0.5 rounded bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/40 text-sky-300 text-[9px] cursor-pointer"
+                                          >
+                                            케플러 자동
+                                          </button>
+                                          <span className="font-mono-tabular text-slate-200">
+                                            {activeMoon.angularSpeed.toFixed(1)} rad/yr
+                                          </span>
+                                        </div>
+                                      </div>
+                                      <input
+                                        type="range"
+                                        min={Math.max(-45, MIN_MOON_ANGULAR_SPEED)}
+                                        max={Math.min(45, MAX_MOON_ANGULAR_SPEED)}
+                                        step={0.2}
+                                        value={Math.max(-45, Math.min(45, activeMoon.angularSpeed))}
+                                        onChange={(e) =>
+                                          onUpdateMoon(
+                                            inspected.id,
+                                            activePlanet.id,
+                                            activeMoon.id,
+                                            { angularSpeed: parseFloat(e.target.value) }
+                                          )
+                                        }
+                                        className="cosmos-slider w-full"
+                                      />
+                                    </div>
+                                  </div>
+
+                                  {/* Tidal Lock & Rotation */}
+                                  <div className="p-2 rounded bg-slate-900/80 border border-slate-800/80 space-y-1.5">
+                                    <label className="flex items-center justify-between text-[10px] cursor-pointer">
+                                      <span className="text-slate-300">조석 고정 (항상 같은 면)</span>
+                                      <input
+                                        type="checkbox"
+                                        checked={Boolean(activeMoon.tidallyLocked)}
+                                        onChange={(e) =>
+                                          onUpdateMoon(
+                                            inspected.id,
+                                            activePlanet.id,
+                                            activeMoon.id,
+                                            { tidallyLocked: e.target.checked }
+                                          )
+                                        }
+                                        className="accent-sky-500"
+                                      />
+                                    </label>
+                                    {!activeMoon.tidallyLocked && (
+                                      <div>
+                                        <div className="flex items-center justify-between text-[10px] mb-0.5">
+                                          <span className="text-slate-400">자전 주기</span>
+                                          <span className="font-mono-tabular text-slate-200">
+                                            {(activeMoon.axialRotationPeriodHours ?? 28).toFixed(0)} h
+                                          </span>
+                                        </div>
+                                        <input
+                                          type="range"
+                                          min={4}
+                                          max={240}
+                                          step={1}
+                                          value={Math.abs(activeMoon.axialRotationPeriodHours ?? 28)}
+                                          onChange={(e) =>
+                                            onUpdateMoon(
+                                              inspected.id,
+                                              activePlanet.id,
+                                              activeMoon.id,
+                                              {
+                                                axialRotationPeriodHours: parseFloat(
+                                                  e.target.value
+                                                ),
+                                              }
+                                            )
+                                          }
+                                          className="cosmos-slider w-full"
+                                        />
+                                      </div>
+                                    )}
+                                  </div>
+
+                                  {/* Surface Color */}
+                                  <div className="flex items-center justify-between gap-2 text-[10px]">
+                                    <span className="text-slate-400">표면 색상</span>
+                                    <div className="flex items-center gap-2">
+                                      <label className="flex items-center gap-1 text-slate-300 cursor-pointer">
+                                        <input
+                                          type="checkbox"
+                                          checked={Boolean(activeMoon.surfaceColorAuto)}
+                                          onChange={(e) =>
+                                            onUpdateMoon(
+                                              inspected.id,
+                                              activePlanet.id,
+                                              activeMoon.id,
+                                              { surfaceColorAuto: e.target.checked }
+                                            )
+                                          }
+                                          className="accent-sky-500"
+                                        />
+                                        광물 자동
+                                      </label>
+                                      <input
+                                        type="color"
+                                        value={mBaseColor}
+                                        disabled={Boolean(activeMoon.surfaceColorAuto)}
+                                        onChange={(e) =>
+                                          onUpdateMoon(
+                                            inspected.id,
+                                            activePlanet.id,
+                                            activeMoon.id,
+                                            { surfaceColorAuto: false, color: e.target.value }
+                                          )
+                                        }
+                                        className="w-6 h-5 rounded border border-slate-700 bg-transparent cursor-pointer disabled:opacity-40"
+                                      />
+                                    </div>
+                                  </div>
+
+                                  {/* Atmosphere & Clouds Editor */}
+                                  <div className="pt-2 border-t border-slate-800/80 space-y-2">
+                                    <div className="flex items-center justify-between text-[10px]">
+                                      <span className="font-semibold text-slate-200 flex items-center gap-1.5">
+                                        <span
+                                          className="w-2.5 h-2.5 rounded-full border border-white/20"
+                                          style={{ backgroundColor: skyHex }}
+                                        />
+                                        위성 대기 · 구름
+                                      </span>
+                                      <span className="font-mono-tabular text-slate-400">
+                                        {formatBarShort(mAtmo.totalPressureBar)} bar · 구름{' '}
+                                        {Math.round(mAtmo.cloudDensity * 100)}%
+                                      </span>
+                                    </div>
+
+                                    <div className="grid grid-cols-5 gap-1">
+                                      {MOON_ATMOSPHERE_PRESETS.map((preset) => (
+                                        <button
+                                          key={preset.id}
+                                          type="button"
+                                          onClick={() =>
+                                            onUpdateMoon(
+                                              inspected.id,
+                                              activePlanet.id,
+                                              activeMoon.id,
+                                              { atmosphereGases: { ...preset.gases } }
+                                            )
+                                          }
+                                          className="py-1 rounded bg-slate-900 hover:bg-slate-800 border border-slate-800 text-[9px] text-slate-300 cursor-pointer"
+                                        >
+                                          {preset.label}
+                                        </button>
+                                      ))}
+                                    </div>
+
+                                    <div className="space-y-1.5">
+                                      {moonGasIds.map((gid) => {
+                                        const gMeta = PLANET_GAS_BY_ID[gid];
+                                        if (!gMeta) return null;
+                                        const curBar = mGases[gid] ?? 0;
+                                        return (
+                                          <div key={gid}>
+                                            <div className="flex items-center justify-between text-[10px]">
+                                              <span className="text-slate-400">
+                                                {gMeta.formula} ({gMeta.nameKo})
+                                              </span>
+                                              <span className="font-mono-tabular text-slate-200">
+                                                {formatBarShort(curBar)} bar
+                                              </span>
+                                            </div>
+                                            <input
+                                              type="range"
+                                              min={0}
+                                              max={1}
+                                              step={0.01}
+                                              value={pressureToSlider(curBar)}
+                                              onChange={(e) =>
+                                                updateMoonGas(
+                                                  gid,
+                                                  sliderToPressure(parseFloat(e.target.value))
+                                                )
+                                              }
+                                              className="cosmos-slider w-full"
+                                            />
+                                          </div>
+                                        );
+                                      })}
+                                    </div>
+                                  </div>
+                                </div>
+                              );
+                            })()}
+                        </>
+                      )}
+                    </div>
+                  )}
                 </div>
               )}
             </>

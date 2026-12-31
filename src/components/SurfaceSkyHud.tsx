@@ -22,6 +22,8 @@ interface SurfaceSkyHudProps {
   telemetry: TelemetrySnapshot;
   hostStar: StarEntity;
   planet: PlanetOrbit;
+  parentPlanetName?: string | null;
+  onReturnToPlanet?: () => void;
   isMobileActive: boolean;
   collapsed: boolean;
   onToggleCollapse: () => void;
@@ -43,6 +45,8 @@ export const SurfaceSkyHud: React.FC<SurfaceSkyHudProps> = ({
   telemetry,
   hostStar,
   planet,
+  parentPlanetName,
+  onReturnToPlanet,
   isMobileActive,
   collapsed,
   onToggleCollapse,
@@ -130,6 +134,11 @@ export const SurfaceSkyHud: React.FC<SurfaceSkyHudProps> = ({
               <Orbit className="w-3.5 h-3.5 text-sky-400 shrink-0" />
             )}
             <span className="truncate">{planet.name ?? '행성'}</span>
+            {parentPlanetName && (
+              <span className="text-[10px] font-sans font-medium text-sky-300/85 shrink-0">
+                ({parentPlanetName} 위성)
+              </span>
+            )}
             <span className="text-slate-600">·</span>
             <span className="text-[11px] font-medium text-sky-300 shrink-0">
               {isSurface ? '지표면 천구 관측' : '궤도 관측 모드'}
@@ -182,6 +191,18 @@ export const SurfaceSkyHud: React.FC<SurfaceSkyHudProps> = ({
               </>
             )}
           </button>
+
+          {parentPlanetName && onReturnToPlanet && (
+            <button
+              type="button"
+              onClick={onReturnToPlanet}
+              title={`${parentPlanetName} 궤도로 돌아가기`}
+              className="flex items-center gap-1 px-2 py-1.5 rounded-lg text-[11px] font-semibold bg-sky-500/15 border border-sky-500/45 text-sky-200 hover:bg-sky-500/25 transition-colors cursor-pointer whitespace-nowrap"
+            >
+              <Globe className="w-3.5 h-3.5" />
+              <span>모행성</span>
+            </button>
+          )}
 
           <button
             type="button"

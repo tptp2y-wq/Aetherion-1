@@ -246,12 +246,22 @@ const MULTI_BAND_STAR_FRAG_FN = `
     bool useFalse = falseColorMode > 0.5;
     float effT = max(700.0, temp);
 
-    // Real Planck spectral flux ratios per star relative to visual (0.55 um)
-    float fOpt = max(1e-6, planckRelative(effT, 0.55));
-    float fIR = planckRelative(effT, 2.20);
-    float fUV = planckRelative(effT, 0.16);
-    float irExcess = clamp(log(1.0 + (fIR / fOpt) * 0.85) / 3.4, 0.0, 1.0);
-    float uvExcess = clamp(log(1.0 + (fUV / fOpt) * 2.2) / 3.0, 0.0, 1.0);
+    // Compute Planck IR/UV spectral flux ratios ONLY when IR or UV bands are enabled (saves 3 exp() + 2 log() per pixel in optical mode)
+    float irExcess = 0.0;
+    float uvExcess = 0.0;
+    bool needIR = hasBand(wavelengthMask, 2.0);
+    bool needUV = hasBand(wavelengthMask, 4.0);
+    if (needIR || needUV) {
+      float fOpt = max(1e-6, planckRelative(effT, 0.55));
+      if (needIR) {
+        float fIR = planckRelative(effT, 2.20);
+        irExcess = clamp(log(1.0 + (fIR / fOpt) * 0.85) / 3.4, 0.0, 1.0);
+      }
+      if (needUV) {
+        float fUV = planckRelative(effT, 0.16);
+        uvExcess = clamp(log(1.0 + (fUV / fOpt) * 2.2) / 3.0, 0.0, 1.0);
+      }
+    }
 
     vec3 accumCol = vec3(0.0);
     float accumAlpha = 0.0;
@@ -266,7 +276,7 @@ const MULTI_BAND_STAR_FRAG_FN = `
     }
 
     // 2. Infrared (2.2 um K-band): Planck IR excess + dusty YSOs (BD & M dwarfs dominate; hot O/B fade sharply)
-    if (hasBand(wavelengthMask, 2.0)) {
+    if (needIR) {
       float coolBoost = 1.0 - smoothstep(4200.0, 11500.0, effT);
       float irSignal = isStellarBH
         ? 0.05
@@ -278,7 +288,7 @@ const MULTI_BAND_STAR_FRAG_FN = `
     }
 
     // 3. Ultraviolet (0.16 um FUV): Strict Wien cutoff eliminates cool M/K/BD orange/yellow stars; O/B/WD/SN blaze
-    if (hasBand(wavelengthMask, 4.0)) {
+    if (needUV) {
       float hotFactor = smoothstep(4800.0, 14000.0, effT);
       float uvSignal = isCompactHE
         ? (isSN ? 1.0 : isNS ? 0.94 : isCoreBH ? 0.76 : 0.12)
@@ -2690,6 +2700,8 @@ export function createPlanetTerrainMaterial(): THREE.ShaderMaterial {
       uCloudShadowEnabled: { value: 1.0 },
       uSeasonShiftNorth: { value: 0.0 },
       uSeasonalTempDelta: { value: 0.0 },
+      uEclipseDim: { value: 1.0 },
+      uLunarEclipse: { value: 0.0 },
     },
     vertexShader: `
       uniform float uSeed;
@@ -2761,6 +2773,8 @@ export function createPlanetTerrainMaterial(): THREE.ShaderMaterial {
       uniform float uCloudShadowEnabled;
       uniform float uSeasonShiftNorth;
       uniform float uSeasonalTempDelta;
+      uniform float uEclipseDim;
+      uniform float uLunarEclipse;
 
       varying vec3 vUnitPos;
       varying vec3 vWorldUnitPos;
@@ -2959,8 +2973,8 @@ export function createPlanetTerrainMaterial(): THREE.ShaderMaterial {
 
         // Keep planetary surface albedo true under neutral white starlight; star tint lives in atmosphere scattering & sky
         vec3 ambient = albedo * (0.056 + 0.042 * clamp(uTotalPressure * 0.4, 0.0, 1.0));
-        vec3 lit = ambient + albedo * diffuse * 1.18 * cloudShadow + vec3(spec);
-        lit += albedo * uHorizonColor * twilight * 0.22;
+        vec3 lit = ambient + albedo * diffuse * 1.18 * cloudShadow * uEclipseDim + vec3(spec) * uEclipseDim;
+        lit += albedo * uHorizonColor * twilight * 0.22 * uEclipseDim;
 
         // Secondary binary companion sun contribution (neutral intensity on surface albedo)
         if (uSunWeight2 > 0.005) {
@@ -2972,9 +2986,15 @@ export function createPlanetTerrainMaterial(): THREE.ShaderMaterial {
           lit += (albedo * diff2 * 1.05 + vec3(spec2) + albedo * uHorizonColor * twi2 * 0.16) * uSunWeight2;
         }
 
+        if (uLunarEclipse > 0.001) {
+          float blood = clamp(uLunarEclipse, 0.0, 1.0);
+          vec3 umbraTint = albedo * vec3(0.58, 0.16, 0.07) * (0.28 + 0.65 * diffuse);
+          lit = mix(lit, umbraTint, blood * 0.88);
+        }
+
         float ndotv = max(0.0, dot(N, V));
         float atmoScale = smoothstep(0.0, 0.3, uTotalPressure) * clamp(0.42 + 0.30 * log(1.0 + uTotalPressure), 0.32, 0.95);
-        float fresnel = pow(1.0 - ndotv, 3.0) * atmoScale * smoothstep(-0.22, 0.45, max(ndotl, uSunWeight2 > 0.05 ? dot(N, L2) : -1.0));
+        float fresnel = pow(1.0 - ndotv, 3.0) * atmoScale * smoothstep(-0.22, 0.45, max(ndotl, uSunWeight2 > 0.05 ? dot(N, L2) : -1.0)) * uEclipseDim * (1.0 - clamp(uLunarEclipse, 0.0, 1.0) * 0.82);
         vec3 finalCol = mix(lit, uScatterColor * 1.12, clamp(fresnel * 0.44, 0.0, 0.44)) + emissive;
 
         gl_FragColor = vec4(finalCol, 1.0);
@@ -3001,6 +3021,8 @@ export function createPlanetCloudMaterial(): THREE.ShaderMaterial {
       uCloudColor: { value: new THREE.Color('#F1F5F9') },
       uHorizonColor: { value: new THREE.Color('#F59E0B') },
       uInsideSurface: { value: 0.0 },
+      uEclipseDim: { value: 1.0 },
+      uLunarEclipse: { value: 0.0 },
     },
     vertexShader: `
       varying vec3 vUnitPos;
@@ -3028,6 +3050,8 @@ export function createPlanetCloudMaterial(): THREE.ShaderMaterial {
       uniform vec3 uCloudColor;
       uniform vec3 uHorizonColor;
       uniform float uInsideSurface;
+      uniform float uEclipseDim;
+      uniform float uLunarEclipse;
 
       varying vec3 vUnitPos;
       varying vec3 vWorldPos;
@@ -3055,13 +3079,17 @@ export function createPlanetCloudMaterial(): THREE.ShaderMaterial {
 
         float combinedDay = dayLit;
         // Neutral white illumination preserves true cloud deck color under colored stars
-        vec3 col = uCloudColor * (0.045 + 0.98 * dayLit) + uHorizonColor * twilight * 0.28;
+        vec3 col = uCloudColor * (0.045 + 0.98 * dayLit * uEclipseDim) + uHorizonColor * twilight * 0.28 * uEclipseDim;
         if (uSunWeight2 > 0.005) {
           float ndotl2 = dot(N, normalize(uSunDir2));
           float day2 = smoothstep(-0.18, 0.45, ndotl2);
           float twi2 = exp(-pow((ndotl2 + 0.04) * 5.0, 2.0));
           col += (uCloudColor * day2 * 0.85 + uHorizonColor * twi2 * 0.18) * uSunWeight2;
           combinedDay = max(combinedDay, day2 * uSunWeight2);
+        }
+        if (uLunarEclipse > 0.001) {
+          float blood = clamp(uLunarEclipse, 0.0, 1.0);
+          col = mix(col, uCloudColor * vec3(0.55, 0.18, 0.09) * (0.28 + 0.52 * dayLit), blood * 0.86);
         }
 
         float nightAlphaFade = uInsideSurface > 0.5 ? mix(0.16, 1.0, combinedDay) : mix(0.32, 1.0, combinedDay);
@@ -3090,6 +3118,7 @@ export function createPlanetAtmosphereDomeMaterial(isInnerSky: boolean): THREE.S
       uHorizonColor: { value: new THREE.Color('#F59E0B') },
       uTotalPressure: { value: 1.0 },
       uHazeDensity: { value: 0.15 },
+      uEclipseDim: { value: 1.0 },
     },
     vertexShader: `
       varying vec3 vWorldPos;
@@ -3113,6 +3142,7 @@ export function createPlanetAtmosphereDomeMaterial(isInnerSky: boolean): THREE.S
         uniform vec3 uHorizonColor;
         uniform float uTotalPressure;
         uniform float uHazeDensity;
+        uniform float uEclipseDim;
 
         varying vec3 vWorldPos;
         varying vec3 vWorldNormal;
@@ -3155,8 +3185,12 @@ export function createPlanetAtmosphereDomeMaterial(isInnerSky: boolean): THREE.S
             maxTwi = max(maxTwi, t2 * uSunWeight2);
           }
 
+          float eclDim = clamp(uEclipseDim, 0.0, 1.0);
+          skyCol *= mix(0.08, 1.0, eclDim);
+          skyCol += uHorizonColor * (1.0 - eclDim) * horizonBand * 0.34 * maxDay;
+
           float zenithClear = mix(0.38, 0.82, clamp(uTotalPressure * 0.55 + uHazeDensity * 0.5, 0.0, 1.0));
-          float skyAlpha = mix(zenithClear, 0.95, horizonBand) * (0.04 + 0.96 * max(maxDay, maxTwi * 0.72)) * pVis;
+          float skyAlpha = mix(zenithClear, 0.95, horizonBand) * (0.04 + 0.96 * max(maxDay, maxTwi * 0.72)) * pVis * mix(0.24, 1.0, eclDim);
           if (skyAlpha < 0.01) discard;
 
           gl_FragColor = vec4(skyCol, clamp(skyAlpha, 0.0, 0.94));
@@ -3173,6 +3207,7 @@ export function createPlanetAtmosphereDomeMaterial(isInnerSky: boolean): THREE.S
         uniform vec3 uHorizonColor;
         uniform float uTotalPressure;
         uniform float uHazeDensity;
+        uniform float uEclipseDim;
 
         varying vec3 vWorldPos;
         varying vec3 vWorldNormal;
@@ -3202,7 +3237,7 @@ export function createPlanetAtmosphereDomeMaterial(isInnerSky: boolean): THREE.S
             litWeight = max(litWeight, (d2 * 0.65 + t2 * 0.35) * uSunWeight2);
           }
 
-          float alpha = limb * litWeight * pVis * thickBoost;
+          float alpha = limb * litWeight * pVis * thickBoost * clamp(uEclipseDim, 0.06, 1.0);
           if (alpha < 0.008) discard;
 
           gl_FragColor = vec4(col, clamp(alpha, 0.0, 0.92));

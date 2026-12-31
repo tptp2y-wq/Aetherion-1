@@ -54,6 +54,7 @@ import {
   detectMobileViewport,
 } from './simulation/universeConstants';
 import { DEFAULT_BINARY_CONFIG } from './simulation/binaryPresets';
+import { buildMoonAsVirtualPlanet } from './simulation/planetMoons';
 import { UniverseEngine } from './simulation/UniverseEngine';
 import {
   CosmicScale,
@@ -61,6 +62,7 @@ import {
   GalaxyUpdatePatch,
   GraphicsConfig,
   InteractionTool,
+  MoonOrbit,
   PenConfig,
   PickFilter,
   PlanetOrbit,
@@ -607,6 +609,36 @@ export default function App() {
     controllerRef.current?.emitTelemetryNow();
   }, []);
 
+  const handleAddMoon = useCallback(
+    (starId: string, planetId: string, moonType: PlanetType) => {
+      const engine = engineRef.current;
+      if (!engine) return;
+      engine.addMoon(starId, planetId, moonType);
+      controllerRef.current?.emitTelemetryNow();
+    },
+    []
+  );
+
+  const handleUpdateMoon = useCallback(
+    (starId: string, planetId: string, moonId: string, patch: Partial<MoonOrbit>) => {
+      const engine = engineRef.current;
+      if (!engine) return;
+      engine.updateMoon(starId, planetId, moonId, patch);
+      controllerRef.current?.emitTelemetryNow();
+    },
+    []
+  );
+
+  const handleRemoveMoon = useCallback(
+    (starId: string, planetId: string, moonId: string) => {
+      const engine = engineRef.current;
+      if (!engine) return;
+      engine.removeMoon(starId, planetId, moonId);
+      controllerRef.current?.emitTelemetryNow();
+    },
+    []
+  );
+
   const handleEnterPlanetOrbit = useCallback((starId: string, planetId: string) => {
     controllerRef.current?.enterPlanetOrbit(starId, planetId);
   }, []);
@@ -614,6 +646,20 @@ export default function App() {
   const handleEnterPlanetSurface = useCallback((starId: string, planetId: string) => {
     controllerRef.current?.enterPlanetSurface(starId, planetId);
   }, []);
+
+  const handleEnterMoonOrbit = useCallback(
+    (starId: string, planetId: string, moonId: string) => {
+      controllerRef.current?.enterMoonOrbit(starId, planetId, moonId);
+    },
+    []
+  );
+
+  const handleEnterMoonSurface = useCallback(
+    (starId: string, planetId: string, moonId: string) => {
+      controllerRef.current?.enterMoonSurface(starId, planetId, moonId);
+    },
+    []
+  );
 
   const handleExitPlanetView = useCallback(() => {
     controllerRef.current?.exitPlanetView(true);
@@ -1476,6 +1522,10 @@ export default function App() {
     !adModeActive && telemetry.planetViewMode !== 'none'
       ? controllerRef.current?.getTrackedPlanetContext() ?? null
       : null;
+  const trackedMoonContext =
+    !adModeActive && telemetry.planetViewMode !== 'none'
+      ? controllerRef.current?.getTrackedMoonContext() ?? null
+      : null;
   const activeAdVariant = getAdVariantSpec(adVariantId);
   const activeAdScene = activeAdVariant.scenes[adSceneIndex] ?? activeAdVariant.scenes[0];
   const activeAdVeilAlpha = adModeActive
@@ -1631,20 +1681,52 @@ export default function App() {
         />
       )}
 
-      {/* Planetary Close-Orbit & Surface Sky HUD */}
+      {/* Planetary / Moon Close-Orbit & Surface Sky HUD */}
       {!adModeActive && !allUiHidden && trackedPlanetContext && (
         <SurfaceSkyHud
           telemetry={telemetry}
           hostStar={trackedPlanetContext.star}
-          planet={trackedPlanetContext.planet}
+          planet={
+            trackedMoonContext
+              ? buildMoonAsVirtualPlanet(trackedMoonContext.planet, trackedMoonContext.moon)
+              : trackedPlanetContext.planet
+          }
+          parentPlanetName={trackedMoonContext ? trackedMoonContext.planet.name ?? '행성' : null}
+          onReturnToPlanet={
+            trackedMoonContext
+              ? () =>
+                  handleEnterPlanetOrbit(
+                    trackedMoonContext.star.id,
+                    trackedMoonContext.planet.id
+                  )
+              : undefined
+          }
           isMobileActive={telemetry.isMobileActive}
           collapsed={surfaceHudCollapsed}
           onToggleCollapse={() => setSurfaceHudCollapsed((prev) => !prev)}
           onSwitchToSurface={() =>
-            handleEnterPlanetSurface(trackedPlanetContext.star.id, trackedPlanetContext.planet.id)
+            trackedMoonContext
+              ? handleEnterMoonSurface(
+                  trackedMoonContext.star.id,
+                  trackedMoonContext.planet.id,
+                  trackedMoonContext.moon.id
+                )
+              : handleEnterPlanetSurface(
+                  trackedPlanetContext.star.id,
+                  trackedPlanetContext.planet.id
+                )
           }
           onSwitchToOrbit={() =>
-            handleEnterPlanetOrbit(trackedPlanetContext.star.id, trackedPlanetContext.planet.id)
+            trackedMoonContext
+              ? handleEnterMoonOrbit(
+                  trackedMoonContext.star.id,
+                  trackedMoonContext.planet.id,
+                  trackedMoonContext.moon.id
+                )
+              : handleEnterPlanetOrbit(
+                  trackedPlanetContext.star.id,
+                  trackedPlanetContext.planet.id
+                )
           }
           onExit={handleExitPlanetView}
           onToggleOrbitalAutoTour={handleToggleOrbitalAutoTour}
@@ -1666,13 +1748,19 @@ export default function App() {
           onToggleCollapse={() => setInspectorCollapsed((prev) => !prev)}
           planetViewMode={telemetry.planetViewMode}
           trackedPlanetId={trackedPlanetContext?.planet.id ?? null}
+          trackedMoonId={trackedMoonContext?.moon.id ?? null}
           onChangeTab={setInspectorTab}
           onSelectPlanet={handleSelectPlanet}
           onAddPlanet={handleAddPlanet}
           onUpdatePlanet={handleUpdatePlanet}
           onRemovePlanet={handleRemovePlanet}
+          onAddMoon={handleAddMoon}
+          onUpdateMoon={handleUpdateMoon}
+          onRemoveMoon={handleRemoveMoon}
           onEnterPlanetOrbit={handleEnterPlanetOrbit}
           onEnterPlanetSurface={handleEnterPlanetSurface}
+          onEnterMoonOrbit={handleEnterMoonOrbit}
+          onEnterMoonSurface={handleEnterMoonSurface}
           onExitPlanetView={handleExitPlanetView}
           onUpdateStar={handleUpdateStar}
           onUpdateGalaxy={handleUpdateGalaxy}

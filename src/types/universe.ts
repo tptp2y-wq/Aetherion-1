@@ -178,6 +178,24 @@ export interface PlanetMagnetosphereTelemetry {
   statusLabel: string;
 }
 
+export interface MoonOrbit {
+  id: string;
+  name?: string;
+  moonType?: PlanetType;
+  semiMajorAxis: number; // multiples of host planet radius (Rp)
+  angle: number;
+  angularSpeed: number; // rad/yr around host planet
+  radius: number; // fraction of host planet radius (Rp)
+  color: string;
+  inclination: number; // radians
+  atmosphereGases?: Record<string, number>;
+  surfaceMinerals?: Record<string, number>;
+  surfaceColorAuto?: boolean;
+  axialSpinAngle?: number;
+  axialRotationPeriodHours?: number;
+  tidallyLocked?: boolean;
+}
+
 export interface PlanetOrbit {
   id: string;
   name?: string;
@@ -201,6 +219,7 @@ export interface PlanetOrbit {
   magneticFieldAuto?: boolean;
   magneticFieldStrengthGauss?: number;
   magneticTiltDeg?: number;
+  moons?: MoonOrbit[];
 }
 
 export interface StarEntity {

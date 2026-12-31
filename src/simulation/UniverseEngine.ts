@@ -8,6 +8,7 @@ import {
   GalaxyMorphology,
   GalaxyUpdatePatch,
   InspectedObject,
+  MoonOrbit,
   PenConfig,
   PlanetOrbit,
   PlanetType,
@@ -73,6 +74,18 @@ import {
   getDefaultMineralsForPlanet,
   resolvePlanetBaseColorHex,
 } from './planetMinerals';
+import {
+  computeMoonKeplerAngularSpeed,
+  createDefaultMoon,
+  MAX_MOON_ANGULAR_SPEED,
+  MAX_MOON_RADIUS_RP,
+  MAX_MOON_SEMI_MAJOR_RP,
+  MIN_MOON_ANGULAR_SPEED,
+  MIN_MOON_RADIUS_RP,
+  MIN_MOON_SEMI_MAJOR_RP,
+  normalizeMoonOrbit,
+  resolveMoonBaseColorHex,
+} from './planetMoons';
 import {
   BULGE_RING_EDGES,
   computeSpiralLogCoord,
@@ -152,11 +165,28 @@ function nextId(prefix: string): string {
   return `${prefix}_${Date.now().toString(36)}_${idCounter}`;
 }
 
+function cloneMoon(m: MoonOrbit): MoonOrbit {
+  return {
+    ...m,
+    atmosphereGases: m.atmosphereGases ? { ...m.atmosphereGases } : undefined,
+    surfaceMinerals: m.surfaceMinerals ? { ...m.surfaceMinerals } : undefined,
+  };
+}
+
+function clonePlanet(p: PlanetOrbit): PlanetOrbit {
+  return {
+    ...p,
+    atmosphereGases: p.atmosphereGases ? { ...p.atmosphereGases } : undefined,
+    surfaceMinerals: p.surfaceMinerals ? { ...p.surfaceMinerals } : undefined,
+    moons: p.moons ? p.moons.map(cloneMoon) : undefined,
+  };
+}
+
 function cloneStars(stars: StarEntity[]): StarEntity[] {
   return stars.map((s) => ({
     ...s,
     rgbCache: s.rgbCache ? ([s.rgbCache[0], s.rgbCache[1], s.rgbCache[2]] as [number, number, number]) : undefined,
-    planets: s.planets.map((p) => ({ ...p })),
+    planets: s.planets.map(clonePlanet),
     trail: s.trail.slice(),
   }));
 }
@@ -401,7 +431,7 @@ export class UniverseEngine {
       temperature: s.temperature,
       spectralClass: s.spectralClass,
       colorHex: s.colorHex,
-      planets: s.planets.map((p) => ({ ...p })),
+      planets: s.planets.map(clonePlanet),
     };
 
     if (posChanged) {
@@ -1044,6 +1074,28 @@ export class UniverseEngine {
             p.axialSpinAngle =
               (((p.axialSpinAngle ?? 0) + spinDelta) % (Math.PI * 2) + Math.PI * 2) %
               (Math.PI * 2);
+          }
+          if (p.moons && p.moons.length > 0) {
+            for (let mIdx = 0; mIdx < p.moons.length; mIdx += 1) {
+              const m = p.moons[mIdx];
+              m.angle += m.angularSpeed * 6.0 * dtYears;
+              if (m.tidallyLocked) {
+                m.axialSpinAngle = (((-m.angle) % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2);
+              } else {
+                const rawMRot = m.axialRotationPeriodHours ?? 28;
+                const mSign = rawMRot < 0 ? -1 : 1;
+                const mRotHours =
+                  mSign *
+                  Math.max(
+                    MIN_ROTATION_PERIOD_HOURS,
+                    Math.min(MAX_ROTATION_PERIOD_HOURS, Math.abs(rawMRot))
+                  );
+                const mSpinDelta = (dtRealSec / (mRotHours * 3600)) * Math.PI * 2;
+                m.axialSpinAngle =
+                  (((m.axialSpinAngle ?? 0) + mSpinDelta) % (Math.PI * 2) + Math.PI * 2) %
+                  (Math.PI * 2);
+              }
+            }
           }
         }
       }
@@ -1828,6 +1880,27 @@ export class UniverseEngine {
               (((planet.axialSpinAngle ?? 0) + visualPlanetDt * rateScale * 2.2) % (Math.PI * 2) +
                 Math.PI * 2) %
               (Math.PI * 2);
+          }
+          if (planet.moons && planet.moons.length > 0) {
+            for (let mIdx = 0; mIdx < planet.moons.length; mIdx += 1) {
+              const m = planet.moons[mIdx];
+              m.angle += m.angularSpeed * visualPlanetDt;
+              if (m.tidallyLocked) {
+                m.axialSpinAngle = (((-m.angle) % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2);
+              } else {
+                const rawMRot = m.axialRotationPeriodHours ?? 28;
+                const mSign = rawMRot < 0 ? -1 : 1;
+                const mAbsRot = Math.max(
+                  MIN_ROTATION_PERIOD_HOURS,
+                  Math.min(MAX_ROTATION_PERIOD_HOURS, Math.abs(rawMRot))
+                );
+                const mRate = 24 / (mSign * mAbsRot);
+                m.axialSpinAngle =
+                  (((m.axialSpinAngle ?? 0) + visualPlanetDt * mRate * 2.2) % (Math.PI * 2) +
+                    Math.PI * 2) %
+                  (Math.PI * 2);
+              }
+            }
           }
         }
       }
@@ -3739,7 +3812,7 @@ export class UniverseEngine {
         star.rgbCache = hexToRgbUnit(ov.colorHex);
       }
       if (Array.isArray(ov.planets)) {
-        star.planets = ov.planets.map((p) => ({ ...p }));
+        star.planets = ov.planets.map(clonePlanet);
       }
       if (ov.freeWorldPos) {
         star.x = ov.freeWorldPos[0];
@@ -4115,6 +4188,148 @@ export class UniverseEngine {
     return true;
   }
 
+  public addMoon(
+    starId: string,
+    planetId: string,
+    moonType: PlanetType = 'rocky',
+    custom?: Partial<MoonOrbit>
+  ): MoonOrbit | null {
+    const idx = this.starIndexById.get(starId);
+    if (idx === undefined) return null;
+    const s = this.stars[idx];
+    const p = s?.planets.find((item) => item.id === planetId);
+    if (!s || !p) return null;
+    if (!Array.isArray(p.moons)) p.moons = [];
+    if (p.moons.length >= 10) return null;
+
+    const base = createDefaultMoon(p, moonType, p.moons.length, nextId('mn'));
+    const next = normalizeMoonOrbit({ ...base, ...custom, id: base.id }, p);
+    p.moons.push(next);
+
+    if (s.virtualKey) {
+      s.isPersistentEdit = true;
+      this.persistentVirtualKeys.add(s.virtualKey);
+      this.activeVirtualStarByKey.delete(s.virtualKey);
+      this.virtualMaskDirty = true;
+      this.syncVirtualStarOverride(s, false);
+    }
+    this.planetDirtyStarIds.add(s.id);
+    this.topologyDirty = true;
+    this.renderDirty = true;
+    return next;
+  }
+
+  public updateMoon(
+    starId: string,
+    planetId: string,
+    moonId: string,
+    patch: Partial<MoonOrbit>
+  ): boolean {
+    const idx = this.starIndexById.get(starId);
+    if (idx === undefined) return false;
+    const s = this.stars[idx];
+    const p = s?.planets.find((item) => item.id === planetId);
+    const m = p?.moons?.find((item) => item.id === moonId);
+    if (!s || !p || !m) return false;
+
+    if (patch.name !== undefined) {
+      const trimmed = patch.name.trim();
+      if (trimmed) m.name = trimmed.slice(0, 32);
+    }
+    if (patch.moonType !== undefined) m.moonType = patch.moonType;
+    if (patch.semiMajorAxis !== undefined && Number.isFinite(patch.semiMajorAxis)) {
+      m.semiMajorAxis = Math.max(
+        MIN_MOON_SEMI_MAJOR_RP,
+        Math.min(MAX_MOON_SEMI_MAJOR_RP, patch.semiMajorAxis)
+      );
+    }
+    if (patch.angle !== undefined && Number.isFinite(patch.angle)) m.angle = patch.angle;
+    if (patch.angularSpeed !== undefined && Number.isFinite(patch.angularSpeed)) {
+      m.angularSpeed = Math.max(
+        MIN_MOON_ANGULAR_SPEED,
+        Math.min(MAX_MOON_ANGULAR_SPEED, patch.angularSpeed)
+      );
+    }
+    if (patch.radius !== undefined && Number.isFinite(patch.radius)) {
+      m.radius = Math.max(MIN_MOON_RADIUS_RP, Math.min(MAX_MOON_RADIUS_RP, patch.radius));
+    }
+    if (patch.inclination !== undefined && Number.isFinite(patch.inclination)) {
+      m.inclination = Math.max(-1.0, Math.min(1.0, patch.inclination));
+    }
+    if (patch.atmosphereGases !== undefined) {
+      const cleanGases: Record<string, number> = {};
+      for (const [k, v] of Object.entries(patch.atmosphereGases)) {
+        if (Number.isFinite(v) && v > 0) cleanGases[k] = Math.max(0, Math.min(250, v));
+      }
+      m.atmosphereGases = cleanGases;
+    }
+    if (patch.surfaceMinerals !== undefined) {
+      const cleanMinerals: Record<string, number> = {};
+      for (const [k, v] of Object.entries(patch.surfaceMinerals)) {
+        if (Number.isFinite(v) && v > 0) cleanMinerals[k] = Math.max(0, Math.min(100, v));
+      }
+      m.surfaceMinerals = cleanMinerals;
+    }
+    if (patch.surfaceColorAuto !== undefined) m.surfaceColorAuto = patch.surfaceColorAuto;
+    if (patch.color !== undefined) m.color = patch.color;
+    if (m.surfaceColorAuto) {
+      m.color = resolveMoonBaseColorHex(m);
+    }
+    if (patch.axialRotationPeriodHours !== undefined && Number.isFinite(patch.axialRotationPeriodHours)) {
+      const sign = patch.axialRotationPeriodHours < 0 ? -1 : 1;
+      const absH = Math.max(
+        MIN_ROTATION_PERIOD_HOURS,
+        Math.min(MAX_ROTATION_PERIOD_HOURS, Math.abs(patch.axialRotationPeriodHours))
+      );
+      m.axialRotationPeriodHours = sign * absH;
+    }
+    if (patch.tidallyLocked !== undefined) {
+      m.tidallyLocked = patch.tidallyLocked;
+      if (m.tidallyLocked) {
+        m.axialSpinAngle = (((-m.angle) % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2);
+      }
+    }
+    if (patch.semiMajorAxis !== undefined && patch.angularSpeed === undefined && m.tidallyLocked) {
+      // Keep Kepler sync helper accessible from UI without overriding user manual speeds unexpectedly
+      void computeMoonKeplerAngularSpeed;
+    }
+
+    if (s.virtualKey) {
+      s.isPersistentEdit = true;
+      this.persistentVirtualKeys.add(s.virtualKey);
+      this.activeVirtualStarByKey.delete(s.virtualKey);
+      this.virtualMaskDirty = true;
+      this.syncVirtualStarOverride(s, false);
+    }
+    this.planetDirtyStarIds.add(s.id);
+    this.topologyDirty = true;
+    this.renderDirty = true;
+    return true;
+  }
+
+  public removeMoon(starId: string, planetId: string, moonId: string): boolean {
+    const idx = this.starIndexById.get(starId);
+    if (idx === undefined) return false;
+    const s = this.stars[idx];
+    const p = s?.planets.find((item) => item.id === planetId);
+    if (!s || !p || !Array.isArray(p.moons)) return false;
+    const before = p.moons.length;
+    p.moons = p.moons.filter((m) => m.id !== moonId);
+    if (p.moons.length === before) return false;
+
+    if (s.virtualKey) {
+      s.isPersistentEdit = true;
+      this.persistentVirtualKeys.add(s.virtualKey);
+      this.activeVirtualStarByKey.delete(s.virtualKey);
+      this.virtualMaskDirty = true;
+      this.syncVirtualStarOverride(s, false);
+    }
+    this.planetDirtyStarIds.add(s.id);
+    this.topologyDirty = true;
+    this.renderDirty = true;
+    return true;
+  }
+
   public getInspectedObject(): InspectedObject | null {
     if (!this.inspectedId || !this.inspectedKind) return null;
 
@@ -4142,7 +4357,7 @@ export class UniverseEngine {
         stage: s.stage,
         age: s.age,
         lifespan: s.lifespan,
-        planets: s.planets.map((p) => ({ ...p })),
+        planets: s.planets.map(clonePlanet),
         binaryPartnerId: s.binaryPartnerId ?? null,
         binaryPartnerName: partner?.name ?? null,
         binaryPartnerClass: partner?.spectralClass,
@@ -4260,7 +4475,7 @@ export class UniverseEngine {
     this.starOverrides.forEach((val, key) => {
       starOverridesObj[key] = {
         ...val,
-        planets: val.planets ? val.planets.map((p) => ({ ...p })) : undefined,
+        planets: val.planets ? val.planets.map(clonePlanet) : undefined,
       };
     });
     return {
@@ -4296,7 +4511,7 @@ export class UniverseEngine {
           Math.round(s.lifespan),
           stageIdx,
           s.colorHex,
-          s.planets.map((p) => ({ ...p })),
+          s.planets.map(clonePlanet),
           s.binaryPartnerId ?? null,
           s.binaryRole ?? null,
           s.binarySeparation !== undefined ? r3(s.binarySeparation) : undefined,
@@ -4392,7 +4607,7 @@ export class UniverseEngine {
               ).toFixed(6)
             )
           : Math.max(MIN_PLANET_RADIUS, p.radius);
-      return {
+      const normalizedBase: PlanetOrbit = {
         ...p,
         semiMajorAxis: scaledAxis,
         radius: scaledRadius,
@@ -4407,6 +4622,12 @@ export class UniverseEngine {
         ringPreset: p.ringPreset ?? 'auto',
         surfaceMinerals: p.surfaceMinerals ?? getDefaultMineralsForPlanet(pType),
         surfaceColorAuto: p.surfaceColorAuto ?? false,
+      };
+      return {
+        ...normalizedBase,
+        moons: Array.isArray(p.moons)
+          ? p.moons.map((m) => normalizeMoonOrbit(m, normalizedBase))
+          : [],
       };
     };
 
