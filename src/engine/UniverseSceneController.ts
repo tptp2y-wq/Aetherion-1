@@ -4513,6 +4513,19 @@ export class UniverseSceneController {
     this.gpuGalaxyMat.uniforms.uWavelengthMask.value = this.wavelengthMask;
     this.gpuGalaxyMat.uniforms.uFalseColorMode.value = falseColorVal;
     this.gpuGalaxyMat.uniforms.uSurfaceSkyMode.value = surfaceSkyVal;
+    let hostGalIdx = -1.0;
+    if (surfaceSkyVal > 0.5 && this.trackedPlanetStarId) {
+      const hostStar = this.engine.stars.find((s) => s.id === this.trackedPlanetStarId);
+      if (hostStar?.galaxyId) {
+        const mapped = this.galIdToIdx.get(hostStar.galaxyId);
+        if (mapped !== undefined) {
+          hostGalIdx = mapped;
+        }
+      }
+    }
+    if (this.gpuGalaxyMat.uniforms.uHostGalIdx) {
+      this.gpuGalaxyMat.uniforms.uHostGalIdx.value = hostGalIdx;
+    }
     this.spiralDustMat.uniforms.uWavelengthMask.value = this.wavelengthMask;
     this.spiralDustMat.uniforms.uFalseColorMode.value = falseColorVal;
     this.bgStarsMat.uniforms.uWavelengthMask.value = this.wavelengthMask;
@@ -5284,8 +5297,16 @@ export class UniverseSceneController {
     const physAng1 = Math.asin(Math.min(0.42, (rSolar1 * 0.00465047) / distAu));
     const starVisAng1 =
       star.stage === 'black_hole'
-        ? THREE.MathUtils.clamp(physAng1 * 1.4, 0.026, 0.14)
-        : THREE.MathUtils.clamp(physAng1 * (inSurface ? 1.35 : 1.15), inSurface ? 0.024 : 0.028, 0.22);
+        ? THREE.MathUtils.clamp(
+            physAng1 * (inSurface ? 1.65 : 1.4),
+            inSurface ? 0.032 : 0.026,
+            inSurface ? 0.18 : 0.14
+          )
+        : THREE.MathUtils.clamp(
+            physAng1 * (inSurface ? 1.72 : 1.15),
+            0.028,
+            inSurface ? 0.26 : 0.22
+          );
     const starDiskRadius1 = beaconDist * Math.tan(starVisAng1);
 
     this.heroHostStarGroup.visible = true;
@@ -5323,7 +5344,11 @@ export class UniverseSceneController {
       const rSolar2 =
         Math.sqrt(lum2) * Math.pow(5778 / Math.max(700, partnerStar.temperature || 5778), 2);
       const physAng2 = Math.asin(Math.min(0.42, (rSolar2 * 0.00465047) / dist2Au));
-      const starVisAng2 = THREE.MathUtils.clamp(physAng2 * 1.15, 0.018, 0.16);
+      const starVisAng2 = THREE.MathUtils.clamp(
+        physAng2 * (inSurface ? 1.60 : 1.15),
+        inSurface ? 0.022 : 0.018,
+        inSurface ? 0.22 : 0.16
+      );
       const starDiskRadius2 = beaconDist * Math.tan(starVisAng2);
 
       this.heroCompanionStarGroup.visible = true;
@@ -6871,8 +6896,14 @@ export class UniverseSceneController {
         colArr[o] = pColor.r;
         colArr[o + 1] = pColor.g;
         colArr[o + 2] = pColor.b;
-        sizeArr[count] = 1.5 + Math.log10(1 + p.radius / 0.00004) * 1.4;
-        alphaArr[count] = beaconAlpha;
+        if (this.engine.planetViewMode === 'planet_surface') {
+          const angBoost = THREE.MathUtils.clamp(Math.pow(angRad / 0.00018, 0.42), 0.52, 2.35);
+          sizeArr[count] = THREE.MathUtils.clamp(2.25 * angBoost, 1.05, 6.2);
+          alphaArr[count] = beaconAlpha * THREE.MathUtils.clamp(0.42 + 0.58 * angBoost, 0.34, 1.0);
+        } else {
+          sizeArr[count] = 1.5 + Math.log10(1 + p.radius / 0.00004) * 1.4;
+          alphaArr[count] = beaconAlpha;
+        }
         count += 1;
       }
     }

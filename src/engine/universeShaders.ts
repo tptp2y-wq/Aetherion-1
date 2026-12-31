@@ -446,11 +446,20 @@ export function createCosmicParticleMaterial(baseSize: number): THREE.ShaderMate
 
         float surfaceFlux = 1.0;
         if (uSurfaceSkyMode > 0.5) {
-          float lumWeight = clamp(0.38 + lumScale * 0.72, 0.26, 2.05);
-          surfaceFlux = clamp(pow(10.0 / max(0.35, dist), 0.72) * lumWeight, 0.24, 2.85);
-          float skyRaw = clamp(1.0 + (surfaceFlux - 0.24) * 0.48 * uPixelRatio, 0.65 * uPixelRatio, 2.6 * uPixelRatio);
-          finalPt = clamp(skyRaw, 1.55 * uPixelRatio, 2.6 * uPixelRatio);
-          subPxCov = clamp((skyRaw * skyRaw) / max(0.01, finalPt * finalPt), 0.24, 1.0);
+          float lumWeight = clamp(0.36 + lumScale * 0.78, 0.22, 2.25);
+          if (uIsSkyLayer > 0.5) {
+            // Distant background sky layer stays delicate and pinpoint so foreground stars & host galaxy dominate
+            surfaceFlux = clamp(0.11 + lumWeight * 0.09, 0.08, 0.34);
+            float bgRaw = clamp((0.68 + surfaceFlux * 1.15) * uPixelRatio, 0.55 * uPixelRatio, 1.35 * uPixelRatio);
+            finalPt = clamp(bgRaw, 0.90 * uPixelRatio, 1.45 * uPixelRatio);
+            subPxCov = clamp((bgRaw * bgRaw) / max(0.01, finalPt * finalPt), 0.16, 1.0);
+          } else {
+            // Real foreground stars: steeper inverse-distance perspective contrast
+            surfaceFlux = clamp(pow(12.0 / max(0.35, dist), 0.96) * lumWeight, 0.08, 3.25);
+            float skyRaw = clamp((0.72 + (surfaceFlux - 0.08) * 0.62) * uPixelRatio, 0.58 * uPixelRatio, 3.1 * uPixelRatio);
+            finalPt = clamp(skyRaw, 0.85 * uPixelRatio, 3.1 * uPixelRatio);
+            subPxCov = clamp((skyRaw * skyRaw) / max(0.01, finalPt * finalPt), 0.18, 1.0);
+          }
           vSpikeStrength = 0.0;
         } else {
           vSpikeStrength = smoothstep(3.2, 7.4, finalPt) * (aTemp > 6800.0 || isSN ? 0.78 : 0.14);
@@ -534,6 +543,7 @@ export function createGpuGalaxyStarsMaterial(texSize: number): THREE.ShaderMater
       uWavelengthMask: { value: 1.0 },
       uFalseColorMode: { value: 1.0 },
       uSurfaceSkyMode: { value: 0.0 },
+      uHostGalIdx: { value: -1.0 },
       uDiffractionSpikes: { value: 1.0 },
       uHaloScale: { value: 1.0 },
       uGravLensEnabled: { value: 1.0 },
@@ -556,6 +566,7 @@ export function createGpuGalaxyStarsMaterial(texSize: number): THREE.ShaderMater
       uniform float uPixelRatio;
       uniform float uWavelengthMask;
       uniform float uSurfaceSkyMode;
+      uniform float uHostGalIdx;
 
       varying vec3 vColor;
       varying float vDepthFade;
@@ -819,11 +830,23 @@ export function createGpuGalaxyStarsMaterial(texSize: number): THREE.ShaderMater
 
         float surfaceFlux = 1.0;
         if (uSurfaceSkyMode > 0.5) {
-          float lumWeight = clamp(0.38 + lumScale * 0.72, 0.26, 2.05);
-          surfaceFlux = clamp(pow(16.0 / max(1.0, dist), 0.58) * lumWeight, 0.22, 2.25);
-          float skyRaw = clamp(1.0 + (surfaceFlux - 0.22) * 0.48 * uPixelRatio, 0.65 * uPixelRatio, 2.4 * uPixelRatio);
-          finalPt = clamp(skyRaw, 1.55 * uPixelRatio, 2.4 * uPixelRatio);
-          subPxCov = clamp((skyRaw * skyRaw) / max(0.01, finalPt * finalPt), 0.22, 1.0);
+          float lumWeight = clamp(0.36 + lumScale * 0.76, 0.22, 2.20);
+          bool isHostGal = (uHostGalIdx >= -0.25 && abs(galIdx - uHostGalIdx) < 0.25);
+          if (isHostGal) {
+            // Host galaxy (Milky Way band & nearby galactic arms): larger and richer presence
+            surfaceFlux = clamp(pow(24.0 / max(1.0, dist), 0.62) * lumWeight * 1.32, 0.32, 2.85);
+            float hostRaw = clamp((1.05 + (surfaceFlux - 0.25) * 0.66) * uPixelRatio, 0.95 * uPixelRatio, 3.15 * uPixelRatio);
+            finalPt = clamp(hostRaw, 1.32 * uPixelRatio, 3.15 * uPixelRatio);
+            subPxCov = clamp((hostRaw * hostRaw) / max(0.01, finalPt * finalPt), 0.28, 1.0);
+          } else {
+            // Distant external galaxies: steeper distance falloff and smaller minimum dot size
+            float nearBoost = smoothstep(45.0, 8.0, dist);
+            float extFlux = pow(14.0 / max(1.0, dist), 0.92) * lumWeight;
+            surfaceFlux = clamp(mix(extFlux, extFlux * 1.25, nearBoost), 0.06, 2.10);
+            float extRaw = clamp((0.66 + (surfaceFlux - 0.06) * 0.52) * uPixelRatio, 0.52 * uPixelRatio, 1.95 * uPixelRatio);
+            finalPt = clamp(extRaw, 0.85 * uPixelRatio, 1.95 * uPixelRatio);
+            subPxCov = clamp((extRaw * extRaw) / max(0.01, finalPt * finalPt), 0.16, 1.0);
+          }
           vSpikeStrength = 0.0;
         } else {
           vSpikeStrength = smoothstep(3.2, 7.4, finalPt) * (vTemp > 6800.0 ? 0.78 : 0.12);
@@ -3148,15 +3171,17 @@ export function createPlanetAtmosphereDomeMaterial(isInnerSky: boolean): THREE.S
         varying vec3 vWorldNormal;
 
         void main() {
-          float pVis = smoothstep(0.0, 0.18, uTotalPressure);
-          if (pVis <= 0.005) discard;
+          float pBar = max(0.0, uTotalPressure);
+          float optDepth = (1.0 - exp(-pBar * 0.72)) * smoothstep(0.002, 0.04, pBar);
+          float hazeDepth = clamp(uHazeDensity, 0.0, 1.0) * smoothstep(0.01, 0.4, pBar);
+          if (optDepth <= 0.004 && hazeDepth <= 0.005) discard;
 
           vec3 obsUp = normalize(uCamLocalPos);
           vec3 rayDir = normalize(vWorldPos - uCamLocalPos);
           vec3 L = normalize(uSunDir);
 
           float rayUp = clamp(dot(rayDir, obsUp), -0.25, 1.0);
-          float horizonBand = pow(1.0 - clamp(rayUp, 0.0, 1.0), 2.8);
+          float horizonBand = pow(1.0 - clamp(rayUp, 0.0, 1.0), 3.8);
           float sunElev = dot(obsUp, L);
           float dayFactor = smoothstep(-0.22, 0.28, sunElev);
           float twilightFactor = exp(-pow((sunElev + 0.03) * 5.2, 2.0));
@@ -3164,12 +3189,12 @@ export function createPlanetAtmosphereDomeMaterial(isInnerSky: boolean): THREE.S
           float cosSun = max(0.0, dot(rayDir, L));
           float mieHalo = pow(cosSun, 12.0) * 0.65 + pow(cosSun, 96.0) * 0.85;
 
-          float densityBoost = clamp(0.45 + 0.42 * log(1.0 + uTotalPressure) + uHazeDensity * 0.65, 0.2, 1.35);
-          vec3 zenithSky = uScatterColor * (0.68 + 0.35 * densityBoost);
-          vec3 horizonSky = mix(uScatterColor * 0.9, uHorizonColor * 1.15, clamp(twilightFactor + uHazeDensity * 0.72 + horizonBand * 0.4, 0.0, 1.0));
+          float densityBoost = clamp(0.18 + 0.72 * optDepth + hazeDepth * 0.55, 0.12, 1.32);
+          vec3 zenithSky = uScatterColor * (0.64 + 0.36 * densityBoost);
+          vec3 horizonSky = mix(uScatterColor * 0.9, uHorizonColor * 1.15, clamp(twilightFactor + hazeDepth * 0.68 + horizonBand * 0.36, 0.0, 1.0));
           vec3 skyCol = mix(zenithSky, horizonSky, horizonBand) * dayFactor * uSunColor;
-          skyCol += uHorizonColor * twilightFactor * (0.45 + 0.65 * horizonBand);
-          skyCol += uSunColor * mieHalo * smoothstep(-0.18, 0.15, sunElev) * 0.72;
+          skyCol += uHorizonColor * twilightFactor * (0.4 + 0.6 * horizonBand) * clamp(0.3 + optDepth * 0.9, 0.3, 1.0);
+          skyCol += uSunColor * mieHalo * smoothstep(-0.18, 0.15, sunElev) * 0.68;
 
           float maxDay = dayFactor;
           float maxTwi = twilightFactor;
@@ -3180,7 +3205,7 @@ export function createPlanetAtmosphereDomeMaterial(isInnerSky: boolean): THREE.S
             float t2 = exp(-pow((se2 + 0.03) * 5.2, 2.0));
             float cs2 = max(0.0, dot(rayDir, L2));
             float mie2 = pow(cs2, 12.0) * 0.55 + pow(cs2, 96.0) * 0.75;
-            skyCol += (mix(zenithSky, horizonSky, horizonBand) * d2 * uSunColor2 + uHorizonColor * t2 * (0.35 + 0.55 * horizonBand) + uSunColor2 * mie2 * smoothstep(-0.18, 0.15, se2) * 0.65) * uSunWeight2;
+            skyCol += (mix(zenithSky, horizonSky, horizonBand) * d2 * uSunColor2 + uHorizonColor * t2 * (0.35 + 0.55 * horizonBand) * clamp(0.3 + optDepth * 0.9, 0.3, 1.0) + uSunColor2 * mie2 * smoothstep(-0.18, 0.15, se2) * 0.62) * uSunWeight2;
             maxDay = max(maxDay, d2 * uSunWeight2);
             maxTwi = max(maxTwi, t2 * uSunWeight2);
           }
@@ -3189,9 +3214,10 @@ export function createPlanetAtmosphereDomeMaterial(isInnerSky: boolean): THREE.S
           skyCol *= mix(0.08, 1.0, eclDim);
           skyCol += uHorizonColor * (1.0 - eclDim) * horizonBand * 0.34 * maxDay;
 
-          float zenithClear = mix(0.38, 0.82, clamp(uTotalPressure * 0.55 + uHazeDensity * 0.5, 0.0, 1.0));
-          float skyAlpha = mix(zenithClear, 0.95, horizonBand) * (0.04 + 0.96 * max(maxDay, maxTwi * 0.72)) * pVis * mix(0.24, 1.0, eclDim);
-          if (skyAlpha < 0.01) discard;
+          float zenithAlpha = clamp(optDepth * 0.70 + hazeDepth * 0.20, 0.0, 0.84);
+          float horizonAlpha = clamp(optDepth * 1.48 + hazeDepth * 0.30, 0.0, 0.94);
+          float skyAlpha = mix(zenithAlpha, horizonAlpha, horizonBand) * (0.04 + 0.96 * max(maxDay, maxTwi * 0.72)) * mix(0.24, 1.0, eclDim);
+          if (skyAlpha < 0.008) discard;
 
           gl_FragColor = vec4(skyCol, clamp(skyAlpha, 0.0, 0.94));
         }
