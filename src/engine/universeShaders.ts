@@ -2284,6 +2284,7 @@ export function createStarSurfaceMaterial(colorHex: string): THREE.ShaderMateria
       uIsWhiteDwarf: { value: 0.0 },
       uWavelengthMask: { value: 1.0 },
       uFalseColorMode: { value: 1.0 },
+      uSolarCoreBoost: { value: 0.0 },
     },
     vertexShader: `
       varying vec3 vNormal;
@@ -2308,6 +2309,7 @@ export function createStarSurfaceMaterial(colorHex: string): THREE.ShaderMateria
       uniform float uIsWhiteDwarf;
       uniform float uWavelengthMask;
       uniform float uFalseColorMode;
+      uniform float uSolarCoreBoost;
 
       varying vec3 vNormal;
       varying vec3 vLocalPos;
@@ -2418,11 +2420,121 @@ export function createStarSurfaceMaterial(colorHex: string): THREE.ShaderMateria
         float inten = uIntensity * bdInten * clamp(0.46 + accumW / bandCount * 0.68, 0.42, 1.15);
         float limbProfile = isBD ? pow(ndotv, 0.62) : limb;
         vec3 finalCol = hotCore * ((isBD ? 0.46 : 0.58) + limbProfile * 0.56 + flare * (isBD ? 0.28 : 0.48)) * inten;
+        if (uSolarCoreBoost > 0.01) {
+          // Blinding incandescent solar core for surface view (heroScene bypasses HDR bloom pass)
+          float whiteMask = smoothstep(0.08, 0.86, ndotv);
+          vec3 solarBlaze = mix(tint * 1.4 + vec3(0.32), vec3(1.0, 0.99, 0.96), 0.72 + 0.26 * whiteMask);
+          finalCol = mix(finalCol, solarBlaze, clamp(uSolarCoreBoost * (0.72 + 0.28 * whiteMask), 0.0, 1.0));
+        }
         gl_FragColor = vec4(finalCol, clamp(uOpacity * alphaMul, 0.0, 1.0));
       }
     `,
     transparent: true,
     depthWrite: true,
+  });
+}
+
+/**
+ * Procedural Surface-Mode Solar Corona & Atmospheric Glow Shader
+ * Smooth isotropic atmospheric glow + subtle organic breathing polar noise streamers (zero artificial spikes or lens flare ghosts)
+ */
+export function createSolarCoronaShaderMaterial(): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    uniforms: {
+      uTime: { value: 0.0 },
+      uColor: { value: new THREE.Color('#fff5e0') },
+      uIntensity: { value: 1.0 },
+      uOpacity: { value: 1.0 },
+      uPressureBar: { value: 1.0 },
+    },
+    vertexShader: `
+      varying vec2 vUv;
+      void main() {
+        vUv = uv;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: `
+      uniform float uTime;
+      uniform vec3 uColor;
+      uniform float uIntensity;
+      uniform float uOpacity;
+      uniform float uPressureBar;
+
+      varying vec2 vUv;
+
+      float hash21(vec2 p) {
+        p = fract(p * vec2(123.34, 456.21));
+        p += dot(p, p + 45.32);
+        return fract(p.x * p.y);
+      }
+
+      float noise2D(vec2 p) {
+        vec2 i = floor(p);
+        vec2 f = fract(p);
+        f = f * f * (3.0 - 2.0 * f);
+        float a = hash21(i);
+        float b = hash21(i + vec2(1.0, 0.0));
+        float c = hash21(i + vec2(0.0, 1.0));
+        float d = hash21(i + vec2(1.0, 1.0));
+        return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+      }
+
+      float fbm(vec2 p) {
+        float v = 0.0;
+        float amp = 0.5;
+        for (int i = 0; i < 4; i++) {
+          v += amp * noise2D(p);
+          p = p * 2.05 + vec2(17.1, 31.7);
+          amp *= 0.5;
+        }
+        return v;
+      }
+
+      void main() {
+        vec2 uv = (vUv - 0.5) * 2.0;
+        float r = length(uv);
+        if (r >= 1.0) discard;
+
+        // Smooth unit direction on circle prevents any angular seam at +-PI
+        vec2 dir = r > 0.0001 ? uv / r : vec2(1.0, 0.0);
+        float t = uTime * 0.16;
+
+        // Subtle organic polar corona wave modulation (no octagonal/geometric spikes)
+        float n1 = fbm(dir * 2.8 + vec2(t, -t * 0.7));
+        float n2 = fbm(dir * 5.4 + vec2(-t * 1.1, t * 0.8) + r * 1.4);
+        float organicWave = 0.82 + 0.24 * (n1 * 0.65 + n2 * 0.35);
+
+        // High-pressure extinction (>= 10-30+ bar): diffuse glow widens & dims behind dense canopy
+        float pHigh = max(0.0, uPressureBar - 8.0);
+        float hpTrans = exp(-pHigh * 0.042);
+        float soften = mix(1.0, 0.45, 1.0 - hpTrans);
+
+        // Blazing incandescent white core -> smooth atmospheric glow envelope -> soft edge fade
+        float edgeFade = 1.0 - smoothstep(0.55, 1.0, r);
+        float rSafe = max(0.001, r);
+        float core = exp(-rSafe * rSafe * (115.0 * soften));
+        float innerHalo = exp(-rSafe * (10.5 * soften)) * 0.88 * organicWave;
+        float outerGlow = exp(-rSafe * (3.6 * soften)) * 0.42 * (0.90 + 0.14 * n1);
+        float invGlow = (0.018 / (rSafe + 0.06)) * (1.0 - smoothstep(0.38, 1.0, r));
+
+        float radiance = (core * 1.85 + innerHalo + outerGlow + invGlow * 0.72) * edgeFade * uIntensity;
+        // Blend blinding white solar core outward into natural star-tinted atmospheric bloom
+        float whiteFactor = clamp(core * 1.2 + innerHalo * 0.52, 0.0, 1.0);
+        vec3 col = mix(uColor, vec3(1.0, 0.99, 0.96), whiteFactor);
+
+        // Apply gentle high-pressure transmission attenuation (keeps faint diffused glow at 50-90+ bar)
+        float alpha = clamp(radiance * uOpacity * mix(0.14, 1.0, hpTrans), 0.0, 1.0);
+        if (alpha < 0.003) discard;
+
+        gl_FragColor = vec4(col * min(1.8, radiance * mix(0.22, 1.0, hpTrans)), alpha);
+      }
+    `,
+    transparent: true,
+    depthWrite: false,
+    depthTest: true,
+    blending: THREE.AdditiveBlending,
+    side: THREE.DoubleSide,
   });
 }
 
@@ -3199,77 +3311,141 @@ export function createPlanetAtmosphereDomeMaterial(isInnerSky: boolean): THREE.S
         varying vec3 vWorldPos;
         varying vec3 vWorldNormal;
 
+        float kastenAirmass(float cosZ) {
+          float mu = clamp(cosZ, 0.0, 1.0);
+          float elevDeg = asin(mu) * 57.2957795;
+          float base = 1.0 / max(0.028, mu + 0.15 * pow(elevDeg + 3.885, -1.253));
+          return clamp(base, 1.0, 32.0);
+        }
+
+        float phaseRayleigh(float cosTheta) {
+          return 0.0596831 * (1.0 + cosTheta * cosTheta);
+        }
+
+        float phaseMieHG(float cosTheta, float g) {
+          float g2 = g * g;
+          float denom = max(0.008, pow(max(0.0001, 1.0 + g2 - 2.0 * g * cosTheta), 1.5));
+          return (1.0 - g2) / (12.5663706 * denom);
+        }
+
         void main() {
           float pBar = max(0.0, uTotalPressure);
-          float optThin = (1.0 - exp(-pBar * 0.72)) * smoothstep(0.002, 0.04, pBar);
-          float highBoost = smoothstep(0.18, 2.6, pBar);
-          float optDense = 1.0 - exp(-pBar * 0.68);
-          float optDepth = clamp(mix(optThin, max(optThin, optDense), highBoost), 0.0, 1.0);
-          float hazeDepth = clamp(uHazeDensity, 0.0, 1.0) * smoothstep(0.01, 0.4, pBar);
-          if (optDepth <= 0.004 && hazeDepth <= 0.005) discard;
+          float pGate = smoothstep(0.002, 0.038, pBar);
+          float hazeDepth = clamp(uHazeDensity, 0.0, 1.0) * smoothstep(0.01, 0.35, pBar);
+          if (pGate <= 0.002 && hazeDepth <= 0.004) discard;
 
           vec3 obsUp = normalize(uCamLocalPos);
           vec3 rayDir = normalize(vWorldPos - uCamLocalPos);
           vec3 L = normalize(uSunDir);
 
           float rayUp = clamp(dot(rayDir, obsUp), -0.25, 1.0);
-          float horizonBand = pow(1.0 - clamp(rayUp, 0.0, 1.0), 3.8);
+          float horizonBand = pow(1.0 - clamp(rayUp, 0.0, 1.0), 3.2);
+          float viewAir = kastenAirmass(rayUp);
+
+          // Rayleigh lambda^-4 wavelength coefficients (680nm, 550nm, 440nm normalized) blended with planet composition scatter hue
+          vec3 scatterPeakNorm = uScatterColor / max(0.05, max(uScatterColor.r, max(uScatterColor.g, uScatterColor.b)));
+          vec3 betaRayBase = mix(vec3(0.175, 0.408, 1.0), scatterPeakNorm, 0.62);
+          float pScale = pow(pBar, 0.90) * pGate;
+          vec3 betaR = betaRayBase * (0.28 * pScale);
+          float betaM = (0.045 + hazeDepth * 0.25) * pScale;
+
+          // Optical depth & view transmittance along observer sightline
+          vec3 tauView = betaR * (viewAir * 0.90) + vec3(betaM * viewAir * 0.62);
+          float tauMean = dot(tauView, vec3(0.28, 0.36, 0.36));
+          float scatterFrac = 1.0 - exp(-tauMean * 0.92);
+          float rayleighCover = clamp(1.0 - exp(-pBar * 3.15), 0.0, 1.0) * pGate;
+
+          // Primary sun geometry & Beer-Lambert solar transmittance through atmosphere
           float sunElev = dot(obsUp, L);
-          float dayFactor = smoothstep(-0.22, 0.28, sunElev);
-          float twilightFactor = exp(-pow((sunElev + 0.03) * 5.2, 2.0));
-          float sunAboveHor = smoothstep(-0.18, 0.15, sunElev);
+          float sunAir = kastenAirmass(sunElev);
+          float dayVis = smoothstep(-0.20, 0.08, sunElev);
+          float starMaskDay = smoothstep(-0.14, 0.14, sunElev);
+          float sunAboveHor = smoothstep(-0.14, 0.07, sunElev);
+          float cosTheta = dot(rayDir, L);
+          float cosSun = max(0.0, cosTheta);
 
-          float cosSun = max(0.0, dot(rayDir, L));
-          float mieHalo = pow(cosSun, 12.0) * 0.72 + pow(cosSun, 96.0) * 1.15;
-          float sunCoreGlare = pow(cosSun, 360.0) * 1.65;
+          vec3 tSun = exp(-(betaR * (sunAir * 0.56) + vec3(betaM * sunAir * 0.44)));
+          float twiMix = smoothstep(0.32, -0.05, sunElev);
+          float twiArg = (sunElev + 0.025) * 5.6;
+          float twiBand = exp(-(twiArg * twiArg));
 
-          float densityBoost = clamp(0.22 + 0.86 * optDepth + highBoost * 0.22 + hazeDepth * 0.55, 0.14, 1.48);
-          vec3 zenithSky = uScatterColor * (0.68 + 0.36 * densityBoost);
-          vec3 horizonSky = mix(uScatterColor * 0.92, uHorizonColor * 1.16, clamp(twilightFactor + hazeDepth * 0.68 + horizonBand * 0.36, 0.0, 1.0));
+          // Preserve bright true atmospheric scattering hue in daytime; shift cleanly into star-tinted twilight via Beer-Lambert transmittance
+          vec3 dayLight = mix(vec3(1.0), uSunColor, 0.12);
+          vec3 twiLight = mix(uHorizonColor, uSunColor, 0.58) * mix(vec3(1.0), tSun * 1.65, 0.68);
+          vec3 solarIllum = mix(dayLight, twiLight, twiMix * 0.85);
 
-          // Keep daytime sky true to the planet's own scattering color; apply host star tint at twilight & solar halo
-          vec3 dayLightTint = mix(vec3(1.0), uSunColor, 0.12);
-          vec3 twiTint = mix(uHorizonColor, uSunColor, 0.58);
-          vec3 skyCol = mix(zenithSky, horizonSky, horizonBand) * dayFactor * dayLightTint;
-          skyCol += twiTint * twilightFactor * (0.42 + 0.58 * horizonBand) * clamp(0.32 + optDepth * 0.88, 0.32, 1.0);
-          skyCol += uSunColor * (mieHalo + sunCoreGlare) * sunAboveHor;
+          float pR = phaseRayleigh(cosTheta);
+          float gMie = mix(0.72, 0.84, hazeDepth);
+          float pM = min(phaseMieHG(cosTheta, gMie), 7.5);
 
-          float maxDay = dayFactor;
-          float maxTwi = twilightFactor;
-          float sunPunch = pow(cosSun, 220.0) * sunAboveHor;
+          // Multi-scatter bright sky lift keeps 1 bar daylight bright & luminous (never dark!)
+          float multiLift = (1.0 - exp(-pBar * 1.8)) * pGate;
+          vec3 horizonGlow = mix(uScatterColor * 0.92, mix(uHorizonColor, uSunColor, 0.42) * 1.18, clamp(twiBand * 0.82 + hazeDepth * 0.55 + horizonBand * 0.28, 0.0, 1.0));
+          vec3 rayleighSky = mix(betaRayBase, horizonGlow, horizonBand * 0.68) * (pR * 10.5 + 0.58 + 0.62 * multiLift) * solarIllum;
+          vec3 mieSky = mix(vec3(1.0), uSunColor, 0.55) * mix(vec3(1.0), tSun, 0.52) * pM * (0.14 + hazeDepth * 0.48) * (0.45 + 0.55 * scatterFrac) * sunAboveHor;
+          float cSafe = max(0.0001, cosSun);
+          float solarGlare = (pow(cSafe, 14.0) * 0.58 + pow(cSafe, 96.0) * 1.25 + pow(cSafe, 420.0) * 2.55) * sunAboveHor;
+          vec3 glareCol = mix(uSunColor, vec3(1.0, 0.99, 0.96), 0.58) * solarGlare * (0.48 + 0.52 * scatterFrac + 0.35 * hazeDepth);
+
+          vec3 skyHdr = (rayleighSky * (0.76 + 0.68 * scatterFrac + 0.52 * multiLift) + mieSky) * dayVis + glareCol;
+          skyHdr += mix(uHorizonColor, uSunColor, 0.52) * twiBand * (0.34 + 0.66 * horizonBand) * clamp(0.32 + multiLift * 0.72, 0.32, 1.0);
+
+          float maxStarMask = starMaskDay * (0.65 + 0.35 * max(horizonBand, cSafe * cSafe));
+          float maxDayVis = dayVis;
+          float maxTwiBand = twiBand;
+          float sunPunch = pow(cSafe, 180.0) * sunAboveHor;
+
           if (uSunWeight2 > 0.005) {
             vec3 L2 = normalize(uSunDir2);
             float se2 = dot(obsUp, L2);
-            float d2 = smoothstep(-0.22, 0.28, se2);
-            float t2 = exp(-pow((se2 + 0.03) * 5.2, 2.0));
-            float sunAbove2 = smoothstep(-0.18, 0.15, se2);
-            float cs2 = max(0.0, dot(rayDir, L2));
-            float mie2 = pow(cs2, 12.0) * 0.65 + pow(cs2, 96.0) * 1.05;
-            float glare2 = pow(cs2, 360.0) * 1.35;
-            vec3 dayLightTint2 = mix(vec3(1.0), uSunColor2, 0.12);
-            vec3 twiTint2 = mix(uHorizonColor, uSunColor2, 0.58);
-            skyCol += (
-              mix(zenithSky, horizonSky, horizonBand) * d2 * dayLightTint2 +
-              twiTint2 * t2 * (0.38 + 0.56 * horizonBand) * clamp(0.32 + optDepth * 0.88, 0.32, 1.0) +
-              uSunColor2 * (mie2 + glare2) * sunAbove2
-            ) * uSunWeight2;
-            maxDay = max(maxDay, d2 * uSunWeight2);
-            maxTwi = max(maxTwi, t2 * uSunWeight2);
-            sunPunch = max(sunPunch, pow(cs2, 220.0) * sunAbove2 * clamp(uSunWeight2, 0.0, 1.0));
+            float sa2 = kastenAirmass(se2);
+            float dVis2 = smoothstep(-0.20, 0.08, se2);
+            float sm2 = smoothstep(-0.14, 0.14, se2);
+            float sAbove2 = smoothstep(-0.14, 0.07, se2);
+            float ct2 = dot(rayDir, L2);
+            float cs2 = max(0.0001, ct2);
+            vec3 tSun2 = exp(-(betaR * (sa2 * 0.56) + vec3(betaM * sa2 * 0.44)));
+            float tm2 = smoothstep(0.32, -0.05, se2);
+            float tb2Arg = (se2 + 0.025) * 5.6;
+            float tb2 = exp(-(tb2Arg * tb2Arg));
+            vec3 dl2 = mix(vec3(1.0), uSunColor2, 0.12);
+            vec3 tl2 = mix(uHorizonColor, uSunColor2, 0.58) * mix(vec3(1.0), tSun2 * 1.65, 0.68);
+            vec3 si2 = mix(dl2, tl2, tm2 * 0.85);
+            float pR2 = phaseRayleigh(ct2);
+            float pM2 = min(phaseMieHG(ct2, gMie), 7.5);
+            vec3 rSky2 = mix(betaRayBase, horizonGlow, horizonBand * 0.68) * (pR2 * 10.5 + 0.58 + 0.62 * multiLift) * si2;
+            vec3 mSky2 = mix(vec3(1.0), uSunColor2, 0.55) * mix(vec3(1.0), tSun2, 0.52) * pM2 * (0.14 + hazeDepth * 0.48) * (0.45 + 0.55 * scatterFrac) * sAbove2;
+            float sg2 = (pow(cs2, 14.0) * 0.48 + pow(cs2, 96.0) * 1.05 + pow(cs2, 420.0) * 1.95) * sAbove2;
+            vec3 gl2 = mix(uSunColor2, vec3(1.0, 0.99, 0.96), 0.58) * sg2 * (0.48 + 0.52 * scatterFrac + 0.35 * hazeDepth);
+            skyHdr += ((rSky2 * (0.76 + 0.68 * scatterFrac + 0.52 * multiLift) + mSky2) * dVis2 + gl2 + mix(uHorizonColor, uSunColor2, 0.52) * tb2 * (0.30 + 0.62 * horizonBand) * clamp(0.32 + multiLift * 0.72, 0.32, 1.0)) * uSunWeight2;
+            maxStarMask = max(maxStarMask, sm2 * (0.65 + 0.35 * max(horizonBand, cs2 * cs2)) * clamp(uSunWeight2, 0.0, 1.0));
+            maxDayVis = max(maxDayVis, dVis2 * uSunWeight2);
+            maxTwiBand = max(maxTwiBand, tb2 * uSunWeight2);
+            sunPunch = max(sunPunch, pow(cs2, 180.0) * sAbove2 * clamp(uSunWeight2, 0.0, 1.0));
           }
 
+          // High-pressure atmospheric extinction: gently begins around 8-10 bar, strongly dims sky & sun at 20-30+ bar
+          float pHigh = max(0.0, pBar - 8.0);
+          float hpTrans = exp(-pHigh * 0.042);
+
           float eclDim = clamp(uEclipseDim, 0.0, 1.0);
-          skyCol *= mix(0.08, 1.0, eclDim);
-          skyCol += uHorizonColor * (1.0 - eclDim) * horizonBand * 0.34 * maxDay;
+          skyHdr *= mix(0.06, 1.0, eclDim) * mix(0.11, 1.0, hpTrans);
+          skyHdr += uHorizonColor * (1.0 - eclDim) * horizonBand * 0.32 * maxDayVis * mix(0.14, 1.0, hpTrans);
 
-          float zenithAlpha = clamp(optDepth * 0.92 + highBoost * 0.18 + hazeDepth * 0.24, 0.0, 0.96);
-          float horizonAlpha = clamp(optDepth * 1.56 + highBoost * 0.18 + hazeDepth * 0.34, 0.0, 0.99);
-          float skyAlpha = mix(zenithAlpha, horizonAlpha, horizonBand) * (0.04 + 0.96 * max(maxDay, maxTwi * 0.72)) * mix(0.24, 1.0, eclDim);
-          // Let the host star disk punch cleanly through dense atmospheres (respects eclipses via eclDim)
-          skyAlpha *= mix(1.0, 0.32, clamp(sunPunch * eclDim, 0.0, 1.0));
-          if (skyAlpha < 0.008) discard;
+          // Bright filmic soft-knee tone mapping keeps 1 bar daytime sky airy & radiant without clipping to flat white
+          vec3 skyCol = skyHdr / (vec3(1.0) + skyHdr * 0.34);
 
-          gl_FragColor = vec4(skyCol, clamp(skyAlpha, 0.0, 0.99));
+          // Rayleigh daytime luminance naturally masks out stars at 1+ bar while revealing bright stars during dawn/dusk
+          float zenithCover = clamp(rayleighCover * 0.96 + hazeDepth * 0.14, 0.0, 0.985);
+          float horizonCover = clamp(rayleighCover * 1.15 + hazeDepth * 0.28, 0.0, 0.995);
+          float baseCover = mix(zenithCover, horizonCover, horizonBand);
+          float twilightReveal = max(maxStarMask, maxTwiBand * 0.52 * (0.35 + 0.65 * horizonBand));
+          float skyAlpha = baseCover * (0.02 + 0.98 * twilightReveal) * mix(0.18, 1.0, eclDim);
+          // Punch cleanly through the sky at 1-5 bar; smoothly occluded by dense atmosphere at 10-30+ bar
+          skyAlpha *= mix(1.0, 0.16, clamp(sunPunch * eclDim * hpTrans, 0.0, 1.0));
+          if (skyAlpha < 0.006) discard;
+
+          gl_FragColor = vec4(skyCol, clamp(skyAlpha, 0.0, 0.995));
         }
       `
       : `

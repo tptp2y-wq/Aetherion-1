@@ -100,6 +100,7 @@ import {
   createPlanetTerrainMaterial,
   createPolarRingGeometry,
   createSharedGravLensUniformArray,
+  createSolarCoronaShaderMaterial,
   createSpiralDustMaterial,
   createStarSurfaceMaterial,
   createSupernovaShellMaterial,
@@ -463,6 +464,9 @@ export class UniverseSceneController {
   private heroCompanionStarMat!: THREE.ShaderMaterial;
   private heroCompanionStarCorona!: THREE.Sprite;
   private heroCompanionStarCoronaMat!: THREE.SpriteMaterial;
+  private heroSolarCoronaGeo!: THREE.PlaneGeometry;
+  private heroSolarCoronaMat!: THREE.ShaderMaterial;
+  private heroSolarCoronaMesh!: THREE.Mesh;
   private heroSphereGeo!: THREE.SphereGeometry;
   private heroCloudGeo!: THREE.SphereGeometry;
   private heroRingGeo!: THREE.RingGeometry;
@@ -1193,6 +1197,15 @@ export class UniverseSceneController {
     this.heroHostStarGroup.add(this.heroHostStarMesh, this.heroHostStarCorona);
     this.heroHostStarGroup.visible = false;
     this.heroScene.add(this.heroHostStarGroup);
+
+    // Surface-mode procedural GLSL organic solar corona & atmospheric glow (billboarded over sky dome, occluded by terrain/moons/host planet)
+    this.heroSolarCoronaGeo = new THREE.PlaneGeometry(1, 1);
+    this.heroSolarCoronaMat = createSolarCoronaShaderMaterial();
+    this.heroSolarCoronaMesh = new THREE.Mesh(this.heroSolarCoronaGeo, this.heroSolarCoronaMat);
+    this.heroSolarCoronaMesh.frustumCulled = false;
+    this.heroSolarCoronaMesh.renderOrder = 8;
+    this.heroSolarCoronaMesh.visible = false;
+    this.heroScene.add(this.heroSolarCoronaMesh);
 
     // Reusable pool of detailed moon rigs for planet_orbit and planet_surface (with atmosphere, clouds & eclipses)
     this.heroMoonSphereGeo = new THREE.SphereGeometry(1, 48, 36);
@@ -5327,6 +5340,11 @@ export class UniverseSceneController {
           );
     const starDiskRadius1 = beaconDist * Math.tan(starVisAng1);
 
+    // Unified high-pressure extinction (>= 8-10 bar begins dimming; strong attenuation at 20-30+ bar)
+    const hpTrans = inSurface
+      ? Math.exp(-Math.max(0, atmo.totalPressureBar - 8.0) * 0.042)
+      : 1.0;
+
     this.heroHostStarGroup.visible = true;
     this.heroHostStarGroup.position.copy(_sunDir).multiplyScalar(beaconDist);
     this.heroHostStarMesh.scale.setScalar(starDiskRadius1);
@@ -5334,9 +5352,10 @@ export class UniverseSceneController {
     this.heroHostStarMat.uniforms.uColor.value.set(effectiveSunHex);
     this.heroHostStarMat.uniforms.uOpacity.value = 1.0;
     this.heroHostStarMat.uniforms.uIntensity.value =
-      star.stage === 'supernova'
+      (star.stage === 'supernova'
         ? inSurface ? 3.8 : 2.6
-        : inSurface ? 3.2 : 1.85;
+        : inSurface ? 3.2 : 1.85) *
+      (inSurface ? 0.28 + 0.72 * hpTrans : 1.0);
     this.heroHostStarMat.uniforms.uTemp.value = star.temperature || 5778;
     this.heroHostStarMat.uniforms.uWavelengthMask.value = this.wavelengthMask;
     if (this.heroHostStarMat.uniforms.uIsGiant) {
@@ -5349,15 +5368,30 @@ export class UniverseSceneController {
     if (this.heroHostStarMat.uniforms.uFalseColorMode) {
       this.heroHostStarMat.uniforms.uFalseColorMode.value = this.graphicsConfig.falseColorWavelength ? 1.0 : 0.0;
     }
+    if (this.heroHostStarMat.uniforms.uSolarCoreBoost) {
+      this.heroHostStarMat.uniforms.uSolarCoreBoost.value =
+        inSurface && star.stage !== 'black_hole' ? hpTrans : 0.0;
+    }
     this.heroHostStarCoronaMat.color.set(effectiveSunHex);
     this.heroHostStarCoronaMat.opacity =
-      star.stage === 'black_hole'
+      (star.stage === 'black_hole'
         ? inSurface ? 0.88 : 0.72
-        : inSurface ? 1.0 : 0.94;
+        : inSurface ? 1.0 : 0.94) *
+      (inSurface ? 0.18 + 0.82 * hpTrans : 1.0);
     this.heroHostStarCorona.scale.setScalar(
       starDiskRadius1 *
         (this.graphicsConfig.bloomEnabled ? (inSurface ? 7.4 : 5.8) : inSurface ? 5.6 : 4.2)
     );
+
+    this.heroSolarCoronaMesh.visible = inSurface && star.stage !== 'black_hole';
+    this.heroSolarCoronaMesh.position.copy(this.heroHostStarGroup.position);
+    this.heroSolarCoronaMesh.quaternion.copy(this.heroCamera.quaternion);
+    const coronaScaleMul = (this.graphicsConfig.bloomEnabled ? 17.0 : 13.5) * (1.0 + (1.0 - hpTrans) * 0.35);
+    this.heroSolarCoronaMesh.scale.setScalar(starDiskRadius1 * coronaScaleMul);
+    this.heroSolarCoronaMat.uniforms.uTime.value = elapsedSec;
+    this.heroSolarCoronaMat.uniforms.uColor.value.set(effectiveSunHex);
+    this.heroSolarCoronaMat.uniforms.uPressureBar.value = atmo.totalPressureBar;
+    this.heroSolarCoronaMat.uniforms.uIntensity.value = star.stage === 'supernova' ? 1.45 : 1.18;
 
     if (partnerStar && hasSun2) {
       const d2Scene = Math.max(
@@ -5382,11 +5416,16 @@ export class UniverseSceneController {
       this.heroCompanionStarMat.uniforms.uTime.value = elapsedSec;
       this.heroCompanionStarMat.uniforms.uColor.value.set(partnerStar.colorHex);
       this.heroCompanionStarMat.uniforms.uOpacity.value = 1.0;
-      this.heroCompanionStarMat.uniforms.uIntensity.value = inSurface ? 2.6 : 1.75;
+      this.heroCompanionStarMat.uniforms.uIntensity.value =
+        (inSurface ? 2.6 : 1.75) * (inSurface ? 0.28 + 0.72 * hpTrans : 1.0);
       this.heroCompanionStarMat.uniforms.uTemp.value = partnerStar.temperature || 5778;
       this.heroCompanionStarMat.uniforms.uWavelengthMask.value = this.wavelengthMask;
+      if (this.heroCompanionStarMat.uniforms.uSolarCoreBoost) {
+        this.heroCompanionStarMat.uniforms.uSolarCoreBoost.value = inSurface ? 0.85 * hpTrans : 0.0;
+      }
       this.heroCompanionStarCoronaMat.color.set(partnerStar.colorHex);
-      this.heroCompanionStarCoronaMat.opacity = inSurface ? 0.96 : 0.86;
+      this.heroCompanionStarCoronaMat.opacity =
+        (inSurface ? 0.96 : 0.86) * (inSurface ? 0.18 + 0.82 * hpTrans : 1.0);
       this.heroCompanionStarCorona.scale.setScalar(
         starDiskRadius2 *
           (this.graphicsConfig.bloomEnabled ? (inSurface ? 6.4 : 5.2) : inSurface ? 4.8 : 3.8)
@@ -6090,9 +6129,25 @@ export class UniverseSceneController {
     cUni.uLunarEclipse.value = selfLunarEclipse;
     lUni.uEclipseDim.value = effectiveSkyEclipse;
     sUni.uEclipseDim.value = effectiveSkyEclipse;
-    this.heroSunLight.intensity = 2.2 * (0.08 + 0.92 * effectiveSkyEclipse);
+    this.heroSunLight.intensity =
+      2.2 * (0.08 + 0.92 * effectiveSkyEclipse) * (inSurface ? 0.10 + 0.90 * hpTrans : 1.0);
     this.heroHostStarCoronaMat.opacity =
-      (star.stage === 'black_hole' ? 0.72 : 0.94) * (0.55 + 0.45 * effectiveSkyEclipse);
+      (star.stage === 'black_hole' ? (inSurface ? 0.88 : 0.72) : inSurface ? 1.0 : 0.94) *
+      (0.45 + 0.55 * effectiveSkyEclipse) *
+      (inSurface ? 0.18 + 0.82 * hpTrans : 1.0);
+
+    // Drive organic GLSL solar corona billboard (respects horizon, eclipses, and 10-30+ bar extinction)
+    if (inSurface && star.stage !== 'black_hole') {
+      _vec3A.set(localCamX, localCamY, localCamZ).normalize();
+      const sunHorizonElev = _sunDir.dot(_vec3A);
+      const horizonFade = THREE.MathUtils.smoothstep(sunHorizonElev, -0.05, 0.07);
+      const eclFlareFade = Math.pow(Math.max(0.0, effectiveSkyEclipse), 1.25);
+      const coronaAlpha = horizonFade * (0.28 + 0.72 * eclFlareFade);
+      this.heroSolarCoronaMesh.visible = coronaAlpha > 0.008;
+      this.heroSolarCoronaMat.uniforms.uOpacity.value = THREE.MathUtils.clamp(coronaAlpha, 0, 1);
+    } else {
+      this.heroSolarCoronaMesh.visible = false;
+    }
 
     // Update Magnetosphere & Composition-Driven Polar Aurora (STRICTLY planet_orbit of a planet ONLY)
     const showOrbitMag =
@@ -7231,6 +7286,8 @@ export class UniverseSceneController {
       rig.orbitMat.dispose();
     }
     this.heroMoonRigs = [];
+    this.heroSolarCoronaGeo?.dispose();
+    this.heroSolarCoronaMat?.dispose();
     this.heroAuroraNorthGeo.dispose();
     this.heroAuroraSouthGeo.dispose();
     this.heroAuroraNorthMat.dispose();
