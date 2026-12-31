@@ -1,18 +1,43 @@
-import React, { useState } from 'react';
-import { FolderOpen, Save, Sparkles, Trash2, X } from 'lucide-react';
-import { SavedUniverseSlot, UniversePresetId } from '../types/universe';
+import React, { useRef, useState } from 'react';
+import { Download, FolderOpen, Plus, Save, Sparkles, Trash2, Upload, X } from 'lucide-react';
+import {
+  SavedStarSystemSlot,
+  SavedUniverseSlot,
+  UniversePresetId,
+} from '../types/universe';
+
+interface SelectedStarSaveSummary {
+  id: string;
+  name: string;
+  isBinary: boolean;
+  planetCount: number;
+  moonCount: number;
+}
 
 interface SaveLoadModalProps {
   mode: 'presets' | 'saves' | 'help' | null;
   saves: SavedUniverseSlot[];
+  starSystemSaves?: SavedStarSystemSlot[];
+  selectedStarForSave?: SelectedStarSaveSummary | null;
   isSaving?: boolean;
   saveError?: string | null;
+  saveNotice?: string | null;
   onClose: () => void;
   onSelectPreset: (preset: UniversePresetId) => void;
   onClearUniverse: () => void;
   onSaveSlot: (name: string) => void;
   onLoadSlot: (slot: SavedUniverseSlot) => void;
   onDeleteSlot: (id: string) => void;
+  onSaveStarSystem?: (starId: string, name: string) => Promise<boolean> | void;
+  onAddStarSystem?: (slot: SavedStarSystemSlot) => void;
+  onLoadStarSystemSolo?: (slot: SavedStarSystemSlot) => void;
+  onDeleteStarSystem?: (id: string) => void;
+  onDownloadUniverseSlot?: (slot: SavedUniverseSlot) => void;
+  onDownloadCurrentUniverse?: (name: string) => void;
+  onDownloadStarSystemSlot?: (slot: SavedStarSystemSlot) => void;
+  onDownloadCurrentStarSystem?: (starId: string, name: string) => void;
+  onImportBackupFile?: (file: File) => Promise<'universe' | 'star_system' | null>;
+  onClearFeedback?: () => void;
 }
 
 const PRESETS: Array<{
@@ -50,18 +75,47 @@ const PRESETS: Array<{
 export const SaveLoadModal: React.FC<SaveLoadModalProps> = ({
   mode,
   saves,
+  starSystemSaves = [],
+  selectedStarForSave = null,
   isSaving = false,
   saveError = null,
+  saveNotice = null,
   onClose,
   onSelectPreset,
   onClearUniverse,
   onSaveSlot,
   onLoadSlot,
   onDeleteSlot,
+  onSaveStarSystem,
+  onAddStarSystem,
+  onLoadStarSystemSolo,
+  onDeleteStarSystem,
+  onDownloadUniverseSlot,
+  onDownloadCurrentUniverse,
+  onDownloadStarSystemSlot,
+  onDownloadCurrentStarSystem,
+  onImportBackupFile,
+  onClearFeedback,
 }) => {
   const [saveName, setSaveName] = useState('');
+  const [starSysName, setStarSysName] = useState('');
+  const [savesTab, setSavesTab] = useState<'universe' | 'star_system'>('universe');
+  const [isImporting, setIsImporting] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement>(null);
 
   if (!mode) return null;
+
+  const handleClose = () => {
+    onClearFeedback?.();
+    onClose();
+  };
+
+  const handleSwitchTab = (tab: 'universe' | 'star_system') => {
+    if (tab !== savesTab) {
+      onClearFeedback?.();
+      setSavesTab(tab);
+    }
+  };
 
   const handleSaveSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -69,10 +123,35 @@ export const SaveLoadModal: React.FC<SaveLoadModalProps> = ({
     setSaveName('');
   };
 
+  const handleSaveStarSystemSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedStarForSave || !onSaveStarSystem) return;
+    const defaultLabel = selectedStarForSave.isBinary
+      ? `${selectedStarForSave.name} 쌍성계`
+      : selectedStarForSave.name;
+    await onSaveStarSystem(selectedStarForSave.id, starSysName.trim() || defaultLabel);
+    setStarSysName('');
+  };
+
+  const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !onImportBackupFile) return;
+    setIsImporting(true);
+    try {
+      const importedKind = await onImportBackupFile(file);
+      if (importedKind === 'universe' || importedKind === 'star_system') {
+        setSavesTab(importedKind);
+      }
+    } finally {
+      setIsImporting(false);
+    }
+  };
+
   return (
     <div
       className="fixed inset-0 z-30 flex items-center justify-center bg-black/65 p-4"
-      onClick={onClose}
+      onClick={handleClose}
     >
       <div
         className="w-full max-w-lg max-h-[86vh] overflow-y-auto cosmos-scroll rounded-xl bg-[#0B0F19] border border-slate-800 p-5 shadow-2xl"
@@ -88,7 +167,7 @@ export const SaveLoadModal: React.FC<SaveLoadModalProps> = ({
           </h2>
           <button
             type="button"
-            onClick={onClose}
+            onClick={handleClose}
             className="p-1 rounded text-slate-400 hover:text-white hover:bg-slate-800 transition-colors cursor-pointer"
           >
             <X className="w-4 h-4" />
@@ -132,24 +211,39 @@ export const SaveLoadModal: React.FC<SaveLoadModalProps> = ({
         )}
 
         {mode === 'saves' && (
-          <div className="mt-4 flex flex-col gap-4">
-            <form onSubmit={handleSaveSubmit} className="flex items-center gap-2">
-              <input
-                type="text"
-                value={saveName}
-                onChange={(e) => setSaveName(e.target.value)}
-                placeholder="저장할 우주 이름 입력..."
-                className="flex-1 px-3 py-2 rounded-lg bg-slate-900 border border-slate-800 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-sky-500"
-              />
+          <div className="mt-4 flex flex-col gap-3.5">
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept=".json,application/json"
+              onChange={handleFileChange}
+              className="hidden"
+            />
+
+            <div className="grid grid-cols-2 gap-1 p-1 rounded-lg bg-slate-900/90 border border-slate-800">
               <button
-                type="submit"
-                disabled={isSaving}
-                className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-sky-500 text-slate-950 hover:bg-sky-400 disabled:opacity-60 transition-colors cursor-pointer whitespace-nowrap"
+                type="button"
+                onClick={() => handleSwitchTab('universe')}
+                className={`py-1.5 px-2 rounded-md text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                  savesTab === 'universe'
+                    ? 'bg-sky-500/20 text-sky-300 border border-sky-500/40 font-semibold'
+                    : 'text-slate-400 hover:text-slate-200 border border-transparent'
+                }`}
               >
-                <Save className="w-3.5 h-3.5" />
-                <span>{isSaving ? '저장 중...' : '현재 상태 저장'}</span>
+                전체 우주 ({saves.length})
               </button>
-            </form>
+              <button
+                type="button"
+                onClick={() => handleSwitchTab('star_system')}
+                className={`py-1.5 px-2 rounded-md text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                  savesTab === 'star_system'
+                    ? 'bg-sky-500/20 text-sky-300 border border-sky-500/40 font-semibold'
+                    : 'text-slate-400 hover:text-slate-200 border border-transparent'
+                }`}
+              >
+                항성계 ({starSystemSaves.length})
+              </button>
+            </div>
 
             {saveError && (
               <p className="text-xs text-rose-400 bg-rose-500/10 border border-rose-500/30 rounded-lg px-3 py-2">
@@ -157,56 +251,283 @@ export const SaveLoadModal: React.FC<SaveLoadModalProps> = ({
               </p>
             )}
 
-            <div className="max-h-64 overflow-y-auto cosmos-scroll flex flex-col gap-2">
-              {saves.length === 0 ? (
-                <div className="py-8 text-center text-xs text-slate-500">
-                  저장된 우주가 없습니다. 현재 장면을 브라우저에 저장해 보세요.
-                </div>
-              ) : (
-                saves.map((slot) => (
-                  <div
-                    key={slot.id}
-                    className="flex items-center justify-between gap-3 p-3 rounded-lg bg-slate-900/80 border border-slate-800"
+            {saveNotice && !saveError && (
+              <p className="text-xs text-emerald-300 bg-emerald-500/10 border border-emerald-500/30 rounded-lg px-3 py-2">
+                {saveNotice}
+              </p>
+            )}
+
+            {savesTab === 'universe' && (
+              <>
+                <form onSubmit={handleSaveSubmit} className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    value={saveName}
+                    onChange={(e) => setSaveName(e.target.value)}
+                    placeholder="저장할 우주 이름 입력..."
+                    className="flex-1 px-3 py-2 rounded-lg bg-slate-900 border border-slate-800 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-sky-500"
+                  />
+                  <button
+                    type="submit"
+                    disabled={isSaving}
+                    className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-sky-500 text-slate-950 hover:bg-sky-400 disabled:opacity-60 transition-colors cursor-pointer whitespace-nowrap"
                   >
-                    <div className="min-w-0">
-                      <div className="text-xs font-semibold text-slate-100 truncate">
-                        {slot.name}
-                      </div>
-                      <div className="text-[11px] text-slate-400 font-mono-tabular mt-0.5">
-                        {slot.presetHint} · 은하 {slot.galaxyCount} · 항성 {slot.starCount} ·{' '}
-                        {new Date(slot.savedAt).toLocaleString('ko-KR', {
-                          month: 'short',
-                          day: 'numeric',
-                          hour: '2-digit',
-                          minute: '2-digit',
-                        })}
-                      </div>
-                    </div>
-                    <div className="flex items-center gap-1.5 shrink-0">
+                    <Save className="w-3.5 h-3.5" />
+                    <span>{isSaving ? '저장 중...' : '현재 상태 저장'}</span>
+                  </button>
+                </form>
+
+                {(onDownloadCurrentUniverse || onImportBackupFile) && (
+                  <div className="flex items-center justify-end gap-2">
+                    {onDownloadCurrentUniverse && (
                       <button
                         type="button"
-                        onClick={() => {
-                          onLoadSlot(slot);
-                          onClose();
-                        }}
-                        className="flex items-center gap-1 px-2.5 py-1.5 rounded bg-sky-500/15 text-sky-300 border border-sky-500/30 hover:bg-sky-500/25 text-xs font-medium cursor-pointer"
+                        onClick={() => onDownloadCurrentUniverse(saveName)}
+                        className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11px] font-medium bg-slate-900/90 text-slate-300 border border-slate-800 hover:border-sky-500/40 hover:text-sky-300 hover:bg-sky-500/10 transition-colors cursor-pointer whitespace-nowrap"
                       >
-                        <FolderOpen className="w-3.5 h-3.5" />
-                        <span>열기</span>
+                        <Download className="w-3.5 h-3.5" />
+                        <span>현재 상태 파일 받기</span>
                       </button>
+                    )}
+                    {onImportBackupFile && (
                       <button
                         type="button"
-                        onClick={() => onDeleteSlot(slot.id)}
-                        aria-label="저장 슬롯 삭제"
-                        className="p-1.5 rounded text-slate-400 hover:text-rose-400 hover:bg-rose-500/10 transition-colors cursor-pointer"
+                        disabled={isImporting}
+                        onClick={() => fileInputRef.current?.click()}
+                        className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11px] font-medium bg-slate-900/90 text-slate-300 border border-slate-800 hover:border-emerald-500/40 hover:text-emerald-300 hover:bg-emerald-500/10 disabled:opacity-60 transition-colors cursor-pointer whitespace-nowrap"
                       >
-                        <Trash2 className="w-3.5 h-3.5" />
+                        <Upload className="w-3.5 h-3.5" />
+                        <span>{isImporting ? '불러오는 중...' : '파일 불러오기'}</span>
                       </button>
-                    </div>
+                    )}
                   </div>
-                ))
-              )}
-            </div>
+                )}
+
+                <div className="max-h-64 overflow-y-auto cosmos-scroll flex flex-col gap-2">
+                  {saves.length === 0 ? (
+                    <div className="py-8 text-center text-xs text-slate-500">
+                      저장된 우주가 없습니다. 현재 장면을 저장하거나 JSON 파일을 불러오세요.
+                    </div>
+                  ) : (
+                    saves.map((slot) => (
+                      <div
+                        key={slot.id}
+                        className="flex items-center justify-between gap-2.5 p-3 rounded-lg bg-slate-900/80 border border-slate-800"
+                      >
+                        <div className="min-w-0">
+                          <div className="text-xs font-semibold text-slate-100 truncate">
+                            {slot.name}
+                          </div>
+                          <div className="text-[11px] text-slate-400 font-mono-tabular mt-0.5">
+                            {slot.presetHint} · 은하 {slot.galaxyCount} · 항성 {slot.starCount} ·{' '}
+                            {new Date(slot.savedAt).toLocaleString('ko-KR', {
+                              month: 'short',
+                              day: 'numeric',
+                              hour: '2-digit',
+                              minute: '2-digit',
+                            })}
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-1 shrink-0">
+                          {onDownloadUniverseSlot && (
+                            <button
+                              type="button"
+                              onClick={() => onDownloadUniverseSlot(slot)}
+                              aria-label="JSON 파일로 다운로드"
+                              title="JSON 파일로 다운로드"
+                              className="p-1.5 rounded text-slate-400 hover:text-sky-300 hover:bg-sky-500/15 transition-colors cursor-pointer"
+                            >
+                              <Download className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onLoadSlot(slot);
+                              handleClose();
+                            }}
+                            className="flex items-center gap-1 px-2.5 py-1.5 rounded bg-sky-500/15 text-sky-300 border border-sky-500/30 hover:bg-sky-500/25 text-xs font-medium cursor-pointer"
+                          >
+                            <FolderOpen className="w-3.5 h-3.5" />
+                            <span>열기</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onDeleteSlot(slot.id)}
+                            aria-label="저장 슬롯 삭제"
+                            className="p-1.5 rounded text-slate-400 hover:text-rose-400 hover:bg-rose-500/10 transition-colors cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </>
+            )}
+
+            {savesTab === 'star_system' && (
+              <>
+                {selectedStarForSave && onSaveStarSystem ? (
+                  <div className="p-3 rounded-lg bg-slate-900/70 border border-slate-800 space-y-2">
+                    <div className="flex items-center justify-between gap-2 text-[11px] text-slate-300">
+                      <span className="truncate font-semibold text-slate-100">
+                        선택 항성: {selectedStarForSave.name}
+                        {selectedStarForSave.isBinary ? ' (쌍성 포함)' : ''}
+                      </span>
+                      <span className="font-mono-tabular text-slate-400 shrink-0">
+                        행성 {selectedStarForSave.planetCount} · 위성 {selectedStarForSave.moonCount}
+                      </span>
+                    </div>
+                    <form onSubmit={handleSaveStarSystemSubmit} className="flex items-center gap-2">
+                      <input
+                        type="text"
+                        value={starSysName}
+                        onChange={(e) => setStarSysName(e.target.value)}
+                        placeholder={
+                          selectedStarForSave.isBinary
+                            ? `${selectedStarForSave.name} 쌍성계`
+                            : selectedStarForSave.name
+                        }
+                        className="flex-1 px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-sky-500"
+                      />
+                      <button
+                        type="submit"
+                        disabled={isSaving}
+                        className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-sky-500 text-slate-950 hover:bg-sky-400 disabled:opacity-60 transition-colors cursor-pointer whitespace-nowrap"
+                      >
+                        <Save className="w-3.5 h-3.5" />
+                        <span>{isSaving ? '저장 중...' : '항성계 저장'}</span>
+                      </button>
+                    </form>
+                  </div>
+                ) : (
+                  <div className="px-3 py-2.5 rounded-lg bg-slate-900/50 border border-slate-800 text-xs text-slate-400">
+                    항성계를 저장하려면 먼저 3D 화면에서 저장할 항성을 클릭해 선택해 주세요.
+                  </div>
+                )}
+
+                {((selectedStarForSave && onDownloadCurrentStarSystem) || onImportBackupFile) && (
+                  <div className="flex items-center justify-end gap-2">
+                    {selectedStarForSave && onDownloadCurrentStarSystem && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onDownloadCurrentStarSystem(
+                            selectedStarForSave.id,
+                            starSysName.trim() ||
+                              (selectedStarForSave.isBinary
+                                ? `${selectedStarForSave.name} 쌍성계`
+                                : selectedStarForSave.name)
+                          )
+                        }
+                        className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11px] font-medium bg-slate-900/90 text-slate-300 border border-slate-800 hover:border-sky-500/40 hover:text-sky-300 hover:bg-sky-500/10 transition-colors cursor-pointer whitespace-nowrap"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <span>선택 항성계 파일 받기</span>
+                      </button>
+                    )}
+                    {onImportBackupFile && (
+                      <button
+                        type="button"
+                        disabled={isImporting}
+                        onClick={() => fileInputRef.current?.click()}
+                        className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11px] font-medium bg-slate-900/90 text-slate-300 border border-slate-800 hover:border-emerald-500/40 hover:text-emerald-300 hover:bg-emerald-500/10 disabled:opacity-60 transition-colors cursor-pointer whitespace-nowrap"
+                      >
+                        <Upload className="w-3.5 h-3.5" />
+                        <span>{isImporting ? '불러오는 중...' : '파일 불러오기'}</span>
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                <div className="max-h-64 overflow-y-auto cosmos-scroll flex flex-col gap-2">
+                  {starSystemSaves.length === 0 ? (
+                    <div className="py-8 text-center text-xs text-slate-500">
+                      저장된 항성계가 없습니다. 항성계를 저장하거나 JSON 파일을 불러오세요.
+                    </div>
+                  ) : (
+                    starSystemSaves.map((slot) => (
+                      <div
+                        key={slot.id}
+                        className="flex items-center justify-between gap-2 p-3 rounded-lg bg-slate-900/80 border border-slate-800"
+                      >
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5">
+                            <span className="text-xs font-semibold text-slate-100 truncate">
+                              {slot.name}
+                            </span>
+                            <span className="text-[10px] font-mono-tabular px-1.5 py-0.5 rounded bg-slate-800 text-sky-300 border border-slate-700 shrink-0">
+                              {slot.spectralClass}
+                            </span>
+                            {slot.isBinary && (
+                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 shrink-0">
+                                쌍성
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[11px] text-slate-400 font-mono-tabular mt-1 truncate">
+                            행성 {slot.planetCount} · 위성 {slot.moonCount} ·{' '}
+                            {new Date(slot.savedAt).toLocaleString('ko-KR', {
+                              month: 'short',
+                              day: 'numeric',
+                              hour: '2-digit',
+                              minute: '2-digit',
+                            })}
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-1 shrink-0">
+                          {onDownloadStarSystemSlot && (
+                            <button
+                              type="button"
+                              onClick={() => onDownloadStarSystemSlot(slot)}
+                              aria-label="항성계 JSON 파일로 다운로드"
+                              title="JSON 파일로 다운로드"
+                              className="p-1.5 rounded text-slate-400 hover:text-sky-300 hover:bg-sky-500/15 transition-colors cursor-pointer"
+                            >
+                              <Download className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onAddStarSystem?.(slot);
+                              handleClose();
+                            }}
+                            title="현재 우주에 이 항성계를 추가합니다"
+                            className="flex items-center gap-1 px-2 py-1.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 hover:bg-emerald-500/25 text-[11px] font-medium cursor-pointer whitespace-nowrap"
+                          >
+                            <Plus className="w-3 h-3" />
+                            <span>추가</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onLoadStarSystemSolo?.(slot);
+                              handleClose();
+                            }}
+                            title="빈 우주 공간에 이 항성계만 단독으로 엽니다"
+                            className="flex items-center gap-1 px-2 py-1.5 rounded bg-sky-500/15 text-sky-300 border border-sky-500/30 hover:bg-sky-500/25 text-[11px] font-medium cursor-pointer whitespace-nowrap"
+                          >
+                            <FolderOpen className="w-3 h-3" />
+                            <span>단독 열기</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onDeleteStarSystem?.(slot.id)}
+                            aria-label="항성계 저장 슬롯 삭제"
+                            className="p-1.5 rounded text-slate-400 hover:text-rose-400 hover:bg-rose-500/10 transition-colors cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </>
+            )}
           </div>
         )}
 

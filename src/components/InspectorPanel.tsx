@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
+  Check,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
@@ -13,6 +14,7 @@ import {
   Magnet,
   Orbit,
   Plus,
+  Save,
   Search,
   Shuffle,
   Sparkles,
@@ -145,6 +147,7 @@ interface InspectorPanelProps {
     patch: { separation?: number; eccentricity?: number; inclination?: number }
   ) => void;
   onSeparateBinaryStar?: (starId: string) => void;
+  onSaveStarSystem?: (starId: string, name: string) => Promise<boolean> | void;
   onFocus: (zoomOverride?: number) => void;
   onTriggerSupernova: () => void;
   onDelete: () => void;
@@ -341,6 +344,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   onAddCompanionStar,
   onUpdateBinarySystem,
   onSeparateBinaryStar,
+  onSaveStarSystem,
   onFocus,
   onTriggerSupernova,
   onDelete,
@@ -359,12 +363,28 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   const [selectedMoonId, setSelectedMoonId] = useState<string | null>(null);
   const [moonNameDraft, setMoonNameDraft] = useState('');
   const [virtualStarQuery, setVirtualStarQuery] = useState('');
+  const [starSaveOpen, setStarSaveOpen] = useState(false);
+  const [starSaveNameDraft, setStarSaveNameDraft] = useState('');
+  const [starSaveBusy, setStarSaveBusy] = useState(false);
+  const [starSaveDone, setStarSaveDone] = useState(false);
 
   useEffect(() => {
     if (inspected) {
       setNameDraft(inspected.name);
     }
   }, [inspected?.id, inspected?.name]);
+
+  useEffect(() => {
+    setStarSaveOpen(false);
+    setStarSaveDone(false);
+    setStarSaveNameDraft('');
+  }, [inspected?.id]);
+
+  useEffect(() => {
+    if (!starSaveDone) return;
+    const timer = window.setTimeout(() => setStarSaveDone(false), 1800);
+    return () => window.clearTimeout(timer);
+  }, [starSaveDone]);
 
   const planets = inspected?.planets ?? [];
   const activePlanet =
@@ -526,6 +546,42 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
           </p>
         </div>
         <div className="flex items-center gap-0.5 shrink-0">
+          {inspected.kind === 'star' && onSaveStarSystem && (
+            <button
+              type="button"
+              onClick={() => {
+                setStarSaveDone(false);
+                setStarSaveOpen((prev) => {
+                  const next = !prev;
+                  if (next) {
+                    setStarSaveNameDraft(
+                      inspected.binaryPartnerId
+                        ? `${inspected.name} 쌍성계`
+                        : inspected.name
+                    );
+                  }
+                  return next;
+                });
+              }}
+              aria-label="이 항성계 저장"
+              title={inspected.binaryPartnerId ? '이 항성계(쌍성 포함) 저장' : '이 항성계 저장'}
+              className={`${
+                isMobileActive ? 'min-w-[40px] min-h-[40px]' : 'p-1'
+              } flex items-center justify-center rounded transition-colors cursor-pointer shrink-0 ${
+                starSaveDone
+                  ? 'text-emerald-400 bg-emerald-500/15'
+                  : starSaveOpen
+                  ? 'text-sky-300 bg-sky-500/20'
+                  : 'text-sky-400 hover:text-sky-300 hover:bg-sky-500/15'
+              }`}
+            >
+              {starSaveDone ? (
+                <Check className="w-3.5 h-3.5" />
+              ) : (
+                <Save className="w-3.5 h-3.5" />
+              )}
+            </button>
+          )}
           <button
             type="button"
             onClick={onToggleCollapse}
@@ -553,6 +609,62 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
           </button>
         </div>
       </div>
+
+      {/* Inline Star System Save Bar */}
+      {inspected.kind === 'star' && onSaveStarSystem && starSaveOpen && (
+        <form
+          onSubmit={async (e) => {
+            e.preventDefault();
+            if (starSaveBusy) return;
+            setStarSaveBusy(true);
+            try {
+              const fallback = inspected.binaryPartnerId
+                ? `${inspected.name} 쌍성계`
+                : inspected.name;
+              const ok = await onSaveStarSystem(
+                inspected.id,
+                starSaveNameDraft.trim() || fallback
+              );
+              if (ok !== false) {
+                setStarSaveOpen(false);
+                setStarSaveDone(true);
+              }
+            } finally {
+              setStarSaveBusy(false);
+            }
+          }}
+          className="mt-2.5 flex items-center gap-1.5 p-2 rounded-lg bg-slate-900/90 border border-sky-500/35"
+        >
+          <input
+            type="text"
+            value={starSaveNameDraft}
+            onChange={(e) => setStarSaveNameDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') {
+                setStarSaveOpen(false);
+              }
+            }}
+            placeholder={
+              inspected.binaryPartnerId ? `${inspected.name} 쌍성계` : inspected.name
+            }
+            aria-label="저장할 항성계 이름"
+            className="flex-1 min-w-0 px-2 py-1 rounded bg-slate-950 border border-slate-800 focus:border-sky-500 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none"
+          />
+          <button
+            type="submit"
+            disabled={starSaveBusy}
+            className="px-2.5 py-1 rounded bg-sky-500 hover:bg-sky-400 disabled:opacity-60 text-slate-950 text-[11px] font-semibold cursor-pointer whitespace-nowrap"
+          >
+            {starSaveBusy ? '저장 중' : '저장'}
+          </button>
+        </form>
+      )}
+
+      {inspected.kind === 'star' && starSaveDone && !starSaveOpen && (
+        <p className="mt-1.5 text-[11px] text-emerald-400">
+          항성계 저장 완료 · 저장 모달의 항성계 탭에서 불러올 수 있습니다.
+        </p>
+      )}
 
       {/* Star / Planet Mode Tabs */}
       {canHavePlanets && (

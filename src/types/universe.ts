@@ -510,6 +510,26 @@ export interface SavedUniverseSlot {
   payload: SerializedUniverseState | CompactSerializedUniverseState;
 }
 
+export interface SerializedStarSystemPayload {
+  version: 1;
+  stars: StarEntity[];
+}
+
+export interface SavedStarSystemSlot {
+  id: string;
+  name: string;
+  savedAt: number;
+  primaryName: string;
+  spectralClass: SpectralClass;
+  stage: EvolutionStage;
+  isBinary: boolean;
+  companionName?: string;
+  companionClass?: SpectralClass;
+  planetCount: number;
+  moonCount: number;
+  payload: SerializedStarSystemPayload;
+}
+
 export interface SerializedUniverseState {
   version: number;
   simTime: number;

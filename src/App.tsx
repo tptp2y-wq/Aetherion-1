@@ -45,8 +45,16 @@ import { TopTelemetryBar } from './components/TopTelemetryBar';
 import { UniverseSceneController } from './engine/UniverseSceneController';
 import { loadUniversePreset } from './simulation/presets';
 import {
+  downloadStarSystemJson,
+  downloadUniverseJson,
+  parseBackupJsonFile,
+} from './simulation/universeBackup';
+import {
   deleteSavedSlot,
+  deleteSavedStarSystemSlot,
   loadSavedSlots,
+  loadSavedStarSystems,
+  saveStarSystemSlot,
   saveUniverseSlot,
 } from './simulation/universeStorage';
 import {
@@ -67,6 +75,7 @@ import {
   PickFilter,
   PlanetOrbit,
   PlanetType,
+  SavedStarSystemSlot,
   SavedUniverseSlot,
   SpectralClass,
   StarUpdatePatch,
@@ -146,8 +155,10 @@ export default function App() {
   const [darkEnergyDensity, setDarkEnergyDensity] = useState(0.7);
   const [modalMode, setModalMode] = useState<'presets' | 'saves' | 'help' | null>(null);
   const [saves, setSaves] = useState<SavedUniverseSlot[]>([]);
+  const [starSystemSaves, setStarSystemSaves] = useState<SavedStarSystemSlot[]>([]);
   const [isSaving, setIsSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [saveNotice, setSaveNotice] = useState<string | null>(null);
 
   const [adModeActive, setAdModeActive] = useState(false);
   const [adVariantId, setAdVariantId] = useState<AdVariantId>('standard_42');
@@ -253,6 +264,7 @@ export default function App() {
     setAdRecordingSupported(isOfflineWebCodecsExportSupported() || recorder.isSupported());
 
     loadSavedSlots().then((list) => setSaves(list));
+    loadSavedStarSystems().then((list) => setStarSystemSaves(list));
 
     return () => {
       if (adNoticeTimerRef.current !== null) {
@@ -546,6 +558,154 @@ export default function App() {
     const updated = await deleteSavedSlot(id);
     setSaves(updated);
   }, []);
+
+  const handleSaveStarSystem = useCallback(
+    async (starId: string, name: string): Promise<boolean> => {
+      const engine = engineRef.current;
+      if (!engine) return false;
+      setIsSaving(true);
+      setSaveError(null);
+      try {
+        const slot = engine.buildStarSystemSaveSlot(starId, name);
+        if (!slot) {
+          setSaveError('선택한 항성 정보를 찾을 수 없습니다.');
+          return false;
+        }
+        const res = await saveStarSystemSlot(slot);
+        setStarSystemSaves(res.saves);
+        if (res.error) {
+          setSaveError(res.error);
+          return false;
+        }
+        return true;
+      } catch {
+        setSaveError('항성계 저장 중 예기치 않은 오류가 발생했습니다.');
+        return false;
+      } finally {
+        setIsSaving(false);
+      }
+    },
+    []
+  );
+
+  const handleAddStarSystem = useCallback((slot: SavedStarSystemSlot) => {
+    const engine = engineRef.current;
+    const ctrl = controllerRef.current;
+    if (!engine || !ctrl) return;
+    const primaryId = engine.addStarSystemToUniverse(slot);
+    if (!primaryId) return;
+    setInspectorTab('star');
+    setInspectorCollapsed(false);
+    ctrl.selectAndFocusById('star', primaryId);
+  }, []);
+
+  const handleLoadStarSystemSolo = useCallback((slot: SavedStarSystemSlot) => {
+    const engine = engineRef.current;
+    const ctrl = controllerRef.current;
+    if (!engine || !ctrl) return;
+    const primaryId = engine.loadStarSystemSolo(slot);
+    if (!primaryId) return;
+    setInspectorTab('star');
+    setInspectorCollapsed(false);
+    setExpansionEnabled(engine.cosmology.expansionEnabled);
+    setDarkEnergyDensity(engine.cosmology.darkEnergyDensity);
+    ctrl.syncCameraFromEngine();
+    ctrl.selectAndFocusById('star', primaryId, engine.cameraDistance);
+  }, []);
+
+  const handleDeleteStarSystem = useCallback(async (id: string) => {
+    const updated = await deleteSavedStarSystemSlot(id);
+    setStarSystemSaves(updated);
+  }, []);
+
+  const handleClearSaveFeedback = useCallback(() => {
+    setSaveError(null);
+    setSaveNotice(null);
+  }, []);
+
+  const handleDownloadUniverseSlot = useCallback((slot: SavedUniverseSlot) => {
+    setSaveError(null);
+    try {
+      downloadUniverseJson(slot);
+      setSaveNotice(`'${slot.name}' 우주 파일을 다운로드했습니다.`);
+    } catch {
+      setSaveError('우주 JSON 파일을 생성하지 못했습니다.');
+    }
+  }, []);
+
+  const handleDownloadCurrentUniverse = useCallback(
+    (name: string) => {
+      const engine = engineRef.current;
+      if (!engine) return;
+      setSaveError(null);
+      try {
+        const slot = engine.buildSaveSlot(name, saves.length);
+        downloadUniverseJson(slot);
+        setSaveNotice(`'${slot.name}' 우주 파일을 다운로드했습니다.`);
+      } catch {
+        setSaveError('현재 우주를 JSON 파일로 내보내지 못했습니다.');
+      }
+    },
+    [saves.length]
+  );
+
+  const handleDownloadStarSystemSlot = useCallback((slot: SavedStarSystemSlot) => {
+    setSaveError(null);
+    try {
+      downloadStarSystemJson(slot);
+      setSaveNotice(`'${slot.name}' 항성계 파일을 다운로드했습니다.`);
+    } catch {
+      setSaveError('항성계 JSON 파일을 생성하지 못했습니다.');
+    }
+  }, []);
+
+  const handleDownloadCurrentStarSystem = useCallback((starId: string, name: string) => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    setSaveError(null);
+    try {
+      const slot = engine.buildStarSystemSaveSlot(starId, name);
+      if (!slot) {
+        setSaveError('선택한 항성 정보를 찾을 수 없습니다.');
+        return;
+      }
+      downloadStarSystemJson(slot);
+      setSaveNotice(`'${slot.name}' 항성계 파일을 다운로드했습니다.`);
+    } catch {
+      setSaveError('선택 항성계를 JSON 파일로 내보내지 못했습니다.');
+    }
+  }, []);
+
+  const handleImportBackupFile = useCallback(
+    async (file: File): Promise<'universe' | 'star_system' | null> => {
+      setSaveError(null);
+      setSaveNotice(null);
+      const parsed = await parseBackupJsonFile(file);
+      if (!parsed.ok) {
+        setSaveError(parsed.error);
+        return null;
+      }
+      if (parsed.kind === 'universe') {
+        const res = await saveUniverseSlot(parsed.slot);
+        setSaves(res.saves);
+        if (res.error) {
+          setSaveError(res.error);
+          return null;
+        }
+        setSaveNotice(`'${parsed.slot.name}' 우주를 목록에 불러왔습니다.`);
+        return 'universe';
+      }
+      const res = await saveStarSystemSlot(parsed.slot);
+      setStarSystemSaves(res.saves);
+      if (res.error) {
+        setSaveError(res.error);
+        return null;
+      }
+      setSaveNotice(`'${parsed.slot.name}' 항성계를 목록에 불러왔습니다.`);
+      return 'star_system';
+    },
+    []
+  );
 
   const handleUpdateStar = useCallback((id: string, patch: StarUpdatePatch) => {
     const engine = engineRef.current;
@@ -1850,6 +2010,7 @@ export default function App() {
           onAddCompanionStar={handleAddCompanionStar}
           onUpdateBinarySystem={handleUpdateBinarySystem}
           onSeparateBinaryStar={handleSeparateBinaryStar}
+          onSaveStarSystem={handleSaveStarSystem}
           onFocus={(zoomOverride) => controllerRef.current?.focusOnInspected(zoomOverride)}
           onTriggerSupernova={() => {
             engineRef.current?.triggerSupernovaOnSelected();
@@ -1932,14 +2093,58 @@ export default function App() {
         <SaveLoadModal
           mode={modalMode}
           saves={saves}
+          starSystemSaves={starSystemSaves}
+          selectedStarForSave={
+            telemetry.inspected?.kind === 'star'
+              ? (() => {
+                  const eng = engineRef.current;
+                  const s = eng?.getStarById(telemetry.inspected.id);
+                  const partner = s?.binaryPartnerId
+                    ? eng?.getStarById(s.binaryPartnerId)
+                    : undefined;
+                  const stars = s ? (partner ? [s, partner] : [s]) : [];
+                  let planetCount = 0;
+                  let moonCount = 0;
+                  for (const st of stars) {
+                    planetCount += st.planets.length;
+                    for (const p of st.planets) {
+                      moonCount += p.moons?.length ?? 0;
+                    }
+                  }
+                  if (stars.length === 0) {
+                    const ps = telemetry.inspected.planets ?? [];
+                    planetCount = ps.length;
+                    moonCount = ps.reduce((acc, p) => acc + (p.moons?.length ?? 0), 0);
+                  }
+                  return {
+                    id: telemetry.inspected.id,
+                    name: telemetry.inspected.name,
+                    isBinary: Boolean(telemetry.inspected.binaryPartnerId && partner),
+                    planetCount,
+                    moonCount,
+                  };
+                })()
+              : null
+          }
           isSaving={isSaving}
           saveError={saveError}
+          saveNotice={saveNotice}
           onClose={() => setModalMode(null)}
           onSelectPreset={handleSelectPreset}
           onClearUniverse={handleClearUniverse}
           onSaveSlot={handleSaveSlot}
           onLoadSlot={handleLoadSlot}
           onDeleteSlot={handleDeleteSlot}
+          onSaveStarSystem={handleSaveStarSystem}
+          onAddStarSystem={handleAddStarSystem}
+          onLoadStarSystemSolo={handleLoadStarSystemSolo}
+          onDeleteStarSystem={handleDeleteStarSystem}
+          onDownloadUniverseSlot={handleDownloadUniverseSlot}
+          onDownloadCurrentUniverse={handleDownloadCurrentUniverse}
+          onDownloadStarSystemSlot={handleDownloadStarSystemSlot}
+          onDownloadCurrentStarSystem={handleDownloadCurrentStarSystem}
+          onImportBackupFile={handleImportBackupFile}
+          onClearFeedback={handleClearSaveFeedback}
         />
       )}
     </main>

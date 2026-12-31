@@ -14,6 +14,7 @@ import {
   PlanetOrbit,
   PlanetType,
   PlanetViewMode,
+  SavedStarSystemSlot,
   SavedUniverseSlot,
   SerializedUniverseState,
   SpectralClass,
@@ -5136,6 +5137,275 @@ export class UniverseEngine {
       galaxyCount: this.galaxies.length,
       payload: this.serializeCompactState(),
     };
+  }
+
+  public buildStarSystemSaveSlot(
+    starId: string,
+    customName?: string
+  ): SavedStarSystemSlot | null {
+    const target = this.getStarById(starId);
+    if (!target) return null;
+
+    const partner = target.binaryPartnerId
+      ? this.getStarById(target.binaryPartnerId)
+      : undefined;
+
+    let orderedRaw: StarEntity[];
+    if (partner) {
+      orderedRaw =
+        target.binaryRole === 'secondary' && partner.binaryRole !== 'secondary'
+          ? [partner, target]
+          : [target, partner];
+    } else {
+      orderedRaw = [target];
+    }
+
+    const cloned = cloneStars(orderedRaw);
+    const primary = cloned[0];
+    const secondary = cloned[1];
+
+    // Normalize relative to barycenter (binary) or selected star (single)
+    let ox = primary.x;
+    let oy = primary.y;
+    let oz = primary.z;
+    let ovx = primary.vx;
+    let ovy = primary.vy;
+    let ovz = primary.vz;
+
+    if (secondary) {
+      const m1 = Math.max(0.001, primary.mass);
+      const m2 = Math.max(0.001, secondary.mass);
+      const invTotal = 1 / (m1 + m2);
+      ox = (primary.x * m1 + secondary.x * m2) * invTotal;
+      oy = (primary.y * m1 + secondary.y * m2) * invTotal;
+      oz = (primary.z * m1 + secondary.z * m2) * invTotal;
+      ovx = (primary.vx * m1 + secondary.vx * m2) * invTotal;
+      ovy = (primary.vy * m1 + secondary.vy * m2) * invTotal;
+      ovz = (primary.vz * m1 + secondary.vz * m2) * invTotal;
+    }
+
+    let planetCount = 0;
+    let moonCount = 0;
+    for (const s of cloned) {
+      s.x -= ox;
+      s.y -= oy;
+      s.z -= oz;
+      s.vx -= ovx;
+      s.vy -= ovy;
+      s.vz -= ovz;
+      s.galaxyId = null;
+      s.groupName = null;
+      s.isGalaxyCore = false;
+      s.virtualKey = undefined;
+      s.isPersistentEdit = false;
+      s.trail = [s.x, s.y, s.z];
+      if (!secondary) {
+        s.binaryPartnerId = null;
+        s.binaryRole = null;
+      }
+      planetCount += s.planets.length;
+      for (const p of s.planets) {
+        moonCount += Array.isArray(p.moons) ? p.moons.length : 0;
+      }
+    }
+
+    const defaultName = secondary ? `${primary.name} 쌍성계` : primary.name;
+    const trimmed = customName?.trim() || defaultName;
+
+    return {
+      id: nextId('starsys'),
+      name: trimmed,
+      savedAt: Date.now(),
+      primaryName: primary.name,
+      spectralClass: primary.spectralClass,
+      stage: primary.stage,
+      isBinary: Boolean(secondary),
+      companionName: secondary?.name,
+      companionClass: secondary?.spectralClass,
+      planetCount,
+      moonCount,
+      payload: {
+        version: 1,
+        stars: cloned,
+      },
+    };
+  }
+
+  private instantiateStarSystemFromSlot(
+    slot: SavedStarSystemSlot,
+    originPos: [number, number, number]
+  ): { primaryId: string; maxOrbit: number; binarySep: number } | null {
+    const rawStars = slot?.payload?.stars;
+    if (!Array.isArray(rawStars) || rawStars.length === 0) return null;
+
+    const cloned = cloneStars(rawStars);
+    const idMap = new Map<string, string>();
+    for (const s of cloned) {
+      idMap.set(s.id, nextId('star'));
+    }
+
+    let maxOrbit = 0;
+    let binarySep = 0;
+
+    const instantiated: StarEntity[] = cloned.map((s) => {
+      const newId = idMap.get(s.id) ?? nextId('star');
+      const remappedPartner = s.binaryPartnerId ? idMap.get(s.binaryPartnerId) ?? null : null;
+      const sx = originPos[0] + (Number.isFinite(s.x) ? s.x : 0);
+      const sy = originPos[1] + (Number.isFinite(s.y) ? s.y : 0);
+      const sz = originPos[2] + (Number.isFinite(s.z) ? s.z : 0);
+
+      const planets: PlanetOrbit[] = (Array.isArray(s.planets) ? s.planets : []).map((p) => {
+        const pType = p.planetType ?? 'rocky';
+        const semiMajorAxis = Math.max(
+          MIN_PLANET_SEMI_MAJOR,
+          Math.min(MAX_PLANET_SEMI_MAJOR, Number.isFinite(p.semiMajorAxis) ? p.semiMajorAxis : 0.05)
+        );
+        const radius = Math.max(
+          MIN_PLANET_RADIUS,
+          Math.min(MAX_PLANET_RADIUS, Number.isFinite(p.radius) ? p.radius : 0.002)
+        );
+        if (semiMajorAxis > maxOrbit) maxOrbit = semiMajorAxis;
+        const basePlanet: PlanetOrbit = {
+          ...clonePlanet(p),
+          id: nextId('planet'),
+          planetType: pType,
+          semiMajorAxis,
+          radius,
+          atmosphereGases: p.atmosphereGases
+            ? { ...p.atmosphereGases }
+            : getDefaultAtmosphereForPlanet(pType),
+          surfaceMinerals: p.surfaceMinerals
+            ? { ...p.surfaceMinerals }
+            : getDefaultMineralsForPlanet(pType),
+          surfaceColorAuto: p.surfaceColorAuto ?? false,
+          approachDistanceScale: p.approachDistanceScale ?? DEFAULT_APPROACH_DISTANCE_SCALE,
+          axialSpinAngle: p.axialSpinAngle ?? 0,
+          axialRotationPeriodHours:
+            p.axialRotationPeriodHours ?? getDefaultRotationPeriodHours(pType),
+          tidallyLocked: p.tidallyLocked ?? false,
+          magneticFieldAuto: p.magneticFieldAuto ?? true,
+          ringPreset: p.ringPreset ?? 'auto',
+        };
+        const moons = Array.isArray(p.moons)
+          ? p.moons.map((m) => ({
+              ...normalizeMoonOrbit(cloneMoon(m), basePlanet),
+              id: nextId('moon'),
+            }))
+          : [];
+        return { ...basePlanet, moons };
+      });
+
+      if (remappedPartner && Number.isFinite(s.binarySeparation)) {
+        binarySep = Math.max(binarySep, s.binarySeparation ?? 0);
+      }
+
+      const colorHex = s.colorHex || '#fff3d6';
+      return {
+        ...s,
+        id: newId,
+        galaxyId: null,
+        groupName: null,
+        isGalaxyCore: false,
+        virtualKey: undefined,
+        isPersistentEdit: false,
+        x: sx,
+        y: sy,
+        z: sz,
+        vx: Number.isFinite(s.vx) ? s.vx : 0,
+        vy: Number.isFinite(s.vy) ? s.vy : 0,
+        vz: Number.isFinite(s.vz) ? s.vz : 0,
+        rgbCache: hexToRgbUnit(colorHex),
+        colorHex,
+        planets,
+        trail: [sx, sy, sz],
+        binaryPartnerId: remappedPartner,
+        binaryRole: remappedPartner ? s.binaryRole ?? null : null,
+      };
+    });
+
+    for (const s of instantiated) {
+      this.stars.push(s);
+      this.planetDirtyStarIds.add(s.id);
+    }
+
+    this.rebuildIndices();
+    this.topologyDirty = true;
+    this.renderDirty = true;
+
+    return {
+      primaryId: instantiated[0].id,
+      maxOrbit,
+      binarySep,
+    };
+  }
+
+  public addStarSystemToUniverse(slot: SavedStarSystemSlot): string | null {
+    const baseTarget: [number, number, number] = [
+      this.cameraTarget[0] ?? 0,
+      this.cameraTarget[1] ?? 0,
+      this.cameraTarget[2] ?? 0,
+    ];
+
+    // Gently offset if another star sits right on top of the camera target
+    let spawnPos: [number, number, number] = [...baseTarget];
+    const hasCrowdedStar = (pos: [number, number, number]) =>
+      this.stars.some((s) => {
+        const dx = s.x - pos[0];
+        const dy = s.y - pos[1];
+        const dz = s.z - pos[2];
+        return dx * dx + dy * dy + dz * dz < 0.04;
+      });
+
+    if (hasCrowdedStar(spawnPos)) {
+      let step = 1;
+      while (step <= 12) {
+        const angle = step * 1.15;
+        const r = 0.28 * step;
+        const candidate: [number, number, number] = [
+          baseTarget[0] + Math.cos(angle) * r,
+          baseTarget[1] + (step % 2 === 0 ? 0.06 : -0.04),
+          baseTarget[2] + Math.sin(angle) * r,
+        ];
+        if (!hasCrowdedStar(candidate)) {
+          spawnPos = candidate;
+          break;
+        }
+        step += 1;
+      }
+    }
+
+    const res = this.instantiateStarSystemFromSlot(slot, spawnPos);
+    if (!res) return null;
+
+    const primary = this.getStarById(res.primaryId);
+    this.inspectedKind = 'star';
+    this.inspectedId = res.primaryId;
+    this.selectedPlanetId = primary?.planets?.[0]?.id ?? null;
+    return res.primaryId;
+  }
+
+  public loadStarSystemSolo(slot: SavedStarSystemSlot): string | null {
+    if (!slot?.payload?.stars?.length) return null;
+
+    this.clearAll();
+    this.cosmology.expansionEnabled = false;
+    this.cosmology.scaleFactor = 1.0;
+    this.cosmology.redshift = 0;
+
+    const res = this.instantiateStarSystemFromSlot(slot, [0, 0, 0]);
+    if (!res) return null;
+
+    const primary = this.getStarById(res.primaryId);
+    this.inspectedKind = 'star';
+    this.inspectedId = res.primaryId;
+    this.selectedPlanetId = primary?.planets?.[0]?.id ?? null;
+    this.cameraTarget = [0, 0, 0];
+
+    const framingSpan = Math.max(res.maxOrbit * 2.35, res.binarySep * 2.1);
+    this.cameraDistance = framingSpan > 0 ? Math.min(2.2, Math.max(0.05, framingSpan)) : 0.095;
+
+    this.initTimelineBaseline();
+    return res.primaryId;
   }
 
   public static listLocalSaves(): SavedUniverseSlot[] {
