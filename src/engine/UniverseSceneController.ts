@@ -1900,7 +1900,8 @@ export class UniverseSceneController {
   }
 
   private applyEffectivePixelRatio(dpr: number): void {
-    const safeDpr = THREE.MathUtils.clamp(dpr, 0.65, 2.0);
+    const minDpr = this.engine.planetViewMode === 'planet_surface' ? 1.0 : 0.65;
+    const safeDpr = THREE.MathUtils.clamp(dpr, minDpr, 2.0);
     if (Math.abs(safeDpr - this.appliedDpr) < 0.04) return;
     this.appliedDpr = safeDpr;
     this.renderer.setPixelRatio(safeDpr);
@@ -1911,6 +1912,9 @@ export class UniverseSceneController {
     this.allStarsMat.uniforms.uPixelRatio.value = safeDpr;
     this.gpuGalaxyMat.uniforms.uPixelRatio.value = safeDpr;
     this.spiralDustMat.uniforms.uPixelRatio.value = safeDpr;
+    if (this.bgStarsMat) {
+      this.bgStarsMat.uniforms.uPixelRatio.value = safeDpr;
+    }
     if (this.planetBeaconMat) {
       this.planetBeaconMat.uniforms.uPixelRatio.value = safeDpr;
     }
@@ -1958,6 +1962,9 @@ export class UniverseSceneController {
       this.graphicsConfig.diffractionSpikes && !this.isMobileActive ? 1.0 : 0.0;
     this.gpuGalaxyMat.uniforms.uHaloScale.value = haloScale;
     this.spiralDustMat.uniforms.uPixelRatio.value = pr;
+    if (this.bgStarsMat) {
+      this.bgStarsMat.uniforms.uPixelRatio.value = pr;
+    }
 
     this.nebulaMesh.visible = this.graphicsConfig.nebulaBackdrop;
     const lensEnabledVal = this.graphicsConfig.gravitationalLensing ? 1.0 : 0.0;
@@ -2200,6 +2207,10 @@ export class UniverseSceneController {
     this.lastTrackedPlanetPos.copy(_planetPos);
     this.hasLastTrackedPlanetPos = true;
 
+    this.dynamicResScale = 1.0;
+    if (!this.adViewportOverride) {
+      this.applyEffectivePixelRatio(this.getTargetBaseDpr());
+    }
     this.renderer.domElement.style.cursor = 'grab';
     this.emitTelemetryNow();
   }
@@ -2332,6 +2343,10 @@ export class UniverseSceneController {
     this.lastTrackedPlanetPos.copy(moonWorldPos);
     this.hasLastTrackedPlanetPos = true;
 
+    this.dynamicResScale = 1.0;
+    if (!this.adViewportOverride) {
+      this.applyEffectivePixelRatio(this.getTargetBaseDpr());
+    }
     this.renderer.domElement.style.cursor = 'grab';
     this.emitTelemetryNow();
   }
@@ -2869,7 +2884,10 @@ export class UniverseSceneController {
         now - this.lastDynamicResAdjustMs > 400
       ) {
         let nextScale = this.dynamicResScale;
-        if (this.isOrbitDragging || this.surfaceDragActive) {
+        if (this.engine.planetViewMode === 'planet_surface') {
+          // Keep full resolution in surface mode so pinpoint night-sky stars never drop sub-pixel stability
+          nextScale = 1.0;
+        } else if (this.isOrbitDragging || this.surfaceDragActive) {
           const dragCap = this.emaFrameMs > 22 ? 0.68 : 0.78;
           nextScale = Math.min(this.dynamicResScale, dragCap);
         } else if (this.emaFrameMs > 25) {
@@ -5315,7 +5333,10 @@ export class UniverseSceneController {
     this.heroHostStarMat.uniforms.uTime.value = elapsedSec;
     this.heroHostStarMat.uniforms.uColor.value.set(effectiveSunHex);
     this.heroHostStarMat.uniforms.uOpacity.value = 1.0;
-    this.heroHostStarMat.uniforms.uIntensity.value = star.stage === 'supernova' ? 2.6 : 1.85;
+    this.heroHostStarMat.uniforms.uIntensity.value =
+      star.stage === 'supernova'
+        ? inSurface ? 3.8 : 2.6
+        : inSurface ? 3.2 : 1.85;
     this.heroHostStarMat.uniforms.uTemp.value = star.temperature || 5778;
     this.heroHostStarMat.uniforms.uWavelengthMask.value = this.wavelengthMask;
     if (this.heroHostStarMat.uniforms.uIsGiant) {
@@ -5329,9 +5350,13 @@ export class UniverseSceneController {
       this.heroHostStarMat.uniforms.uFalseColorMode.value = this.graphicsConfig.falseColorWavelength ? 1.0 : 0.0;
     }
     this.heroHostStarCoronaMat.color.set(effectiveSunHex);
-    this.heroHostStarCoronaMat.opacity = star.stage === 'black_hole' ? 0.72 : 0.94;
+    this.heroHostStarCoronaMat.opacity =
+      star.stage === 'black_hole'
+        ? inSurface ? 0.88 : 0.72
+        : inSurface ? 1.0 : 0.94;
     this.heroHostStarCorona.scale.setScalar(
-      starDiskRadius1 * (this.graphicsConfig.bloomEnabled ? 5.8 : 4.2)
+      starDiskRadius1 *
+        (this.graphicsConfig.bloomEnabled ? (inSurface ? 7.4 : 5.8) : inSurface ? 5.6 : 4.2)
     );
 
     if (partnerStar && hasSun2) {
@@ -5357,13 +5382,14 @@ export class UniverseSceneController {
       this.heroCompanionStarMat.uniforms.uTime.value = elapsedSec;
       this.heroCompanionStarMat.uniforms.uColor.value.set(partnerStar.colorHex);
       this.heroCompanionStarMat.uniforms.uOpacity.value = 1.0;
-      this.heroCompanionStarMat.uniforms.uIntensity.value = 1.75;
+      this.heroCompanionStarMat.uniforms.uIntensity.value = inSurface ? 2.6 : 1.75;
       this.heroCompanionStarMat.uniforms.uTemp.value = partnerStar.temperature || 5778;
       this.heroCompanionStarMat.uniforms.uWavelengthMask.value = this.wavelengthMask;
       this.heroCompanionStarCoronaMat.color.set(partnerStar.colorHex);
-      this.heroCompanionStarCoronaMat.opacity = 0.86;
+      this.heroCompanionStarCoronaMat.opacity = inSurface ? 0.96 : 0.86;
       this.heroCompanionStarCorona.scale.setScalar(
-        starDiskRadius2 * (this.graphicsConfig.bloomEnabled ? 5.2 : 3.8)
+        starDiskRadius2 *
+          (this.graphicsConfig.bloomEnabled ? (inSurface ? 6.4 : 5.2) : inSurface ? 4.8 : 3.8)
       );
     } else {
       this.heroCompanionStarGroup.visible = false;

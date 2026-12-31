@@ -210,14 +210,30 @@ const MULTI_BAND_STAR_FRAG_FN = `
     float falseColorMode,
     float diffractionSpikes,
     float spikeStrength,
-    float haloScale
+    float haloScale,
+    vec2 surfaceSplat
   ) {
     float r2 = dot(uv, uv) * 4.0;
     if (r2 > 1.0) discard;
 
-    // Tight pinpoint profile with photographic optical halo & crisp diffraction spikes
-    float core = exp(-r2 * mix(22.0, 14.0, haloScale));
-    float halo = exp(-r2 * 4.4) * 0.32 * haloScale;
+    float core;
+    float halo;
+    float splatGain = 1.0;
+    if (surfaceSplat.x > 0.5) {
+      // Pixel-space energy-conserving Gaussian splat (eliminates sub-pixel flickering without fat seed-like disks)
+      vec2 pPx = uv * surfaceSplat.x;
+      float sigma = max(0.60, surfaceSplat.y);
+      float dist2Px = dot(pPx, pPx);
+      float boxR = surfaceSplat.x * 0.49;
+      float edgeWin = 1.0 - smoothstep(boxR * 0.62, boxR, sqrt(dist2Px));
+      core = exp(-0.5 * dist2Px / (sigma * sigma)) * edgeWin;
+      halo = exp(-dist2Px / (sigma * sigma * 4.2)) * 0.14 * haloScale * edgeWin;
+      splatGain = clamp(0.48 / pow(sigma / 0.60, 0.55), 0.30, 0.50);
+    } else {
+      // Tight pinpoint profile with photographic optical halo & crisp diffraction spikes
+      core = exp(-r2 * mix(22.0, 14.0, haloScale));
+      halo = exp(-r2 * 4.4) * 0.32 * haloScale;
+    }
 
     float spikes = 0.0;
     if (diffractionSpikes > 0.5 && spikeStrength > 0.01) {
@@ -228,7 +244,7 @@ const MULTI_BAND_STAR_FRAG_FN = `
     }
 
     // Keep alpha strictly shape-only (no depthFade here) to prevent quadratic dimming under AdditiveBlending
-    float shapeMask = (core + halo + spikes) * baseOpacity;
+    float shapeMask = (core + halo + spikes) * baseOpacity * splatGain;
 
     vec3 spectralCol = temp > 10.0 ? mix(baseColor, blackbodyColor(temp), 0.78) : baseColor;
     vec3 baseCol = mix(
@@ -379,6 +395,7 @@ export function createCosmicParticleMaterial(baseSize: number): THREE.ShaderMate
       varying float vTemp;
       varying vec3 vFlags;
       varying float vSpikeStrength;
+      varying vec2 vSurfaceSplat;
 
       uniform float uPixelRatio;
       uniform float uBaseSize;
@@ -445,21 +462,24 @@ export function createCosmicParticleMaterial(baseSize: number): THREE.ShaderMate
         float subPxCov = clamp((rawPt * rawPt) / max(0.01, finalPt * finalPt), 0.22, 1.0);
 
         float surfaceFlux = 1.0;
+        vSurfaceSplat = vec2(0.0);
         if (uSurfaceSkyMode > 0.5) {
           float lumWeight = clamp(0.36 + lumScale * 0.78, 0.22, 2.25);
+          float dprSafe = clamp(uPixelRatio, 1.0, 1.35);
+          float sigmaPx;
           if (uIsSkyLayer > 0.5) {
-            // Distant background sky layer stays delicate and pinpoint so foreground stars & host galaxy dominate
-            surfaceFlux = clamp(0.11 + lumWeight * 0.09, 0.08, 0.34);
-            float bgRaw = clamp((0.68 + surfaceFlux * 1.15) * uPixelRatio, 0.55 * uPixelRatio, 1.35 * uPixelRatio);
-            finalPt = clamp(bgRaw, 0.90 * uPixelRatio, 1.45 * uPixelRatio);
-            subPxCov = clamp((bgRaw * bgRaw) / max(0.01, finalPt * finalPt), 0.16, 1.0);
+            // Distant background sky layer: delicate sub-pixel Gaussian splat (no flicker, no seeds)
+            surfaceFlux = clamp(0.075 + lumWeight * 0.065, 0.05, 0.20);
+            sigmaPx = 0.60 * dprSafe;
           } else {
-            // Real foreground stars: steeper inverse-distance perspective contrast
-            surfaceFlux = clamp(pow(12.0 / max(0.35, dist), 0.96) * lumWeight, 0.08, 3.25);
-            float skyRaw = clamp((0.72 + (surfaceFlux - 0.08) * 0.62) * uPixelRatio, 0.58 * uPixelRatio, 3.1 * uPixelRatio);
-            finalPt = clamp(skyRaw, 0.85 * uPixelRatio, 3.1 * uPixelRatio);
-            subPxCov = clamp((skyRaw * skyRaw) / max(0.01, finalPt * finalPt), 0.18, 1.0);
+            // Real foreground stars: steeper inverse-distance perspective contrast with energy-conserving splat
+            surfaceFlux = clamp(pow(12.0 / max(0.35, dist), 0.96) * lumWeight, 0.06, 2.65);
+            sigmaPx = clamp(0.60 + (surfaceFlux - 0.06) * 0.24, 0.60, 1.08) * dprSafe;
           }
+          float boxPx = clamp(sigmaPx * 4.6, 2.8, 5.6);
+          finalPt = boxPx;
+          subPxCov = 1.0;
+          vSurfaceSplat = vec2(boxPx, sigmaPx);
           vSpikeStrength = 0.0;
         } else {
           vSpikeStrength = smoothstep(3.2, 7.4, finalPt) * (aTemp > 6800.0 || isSN ? 0.78 : 0.14);
@@ -478,6 +498,7 @@ export function createCosmicParticleMaterial(baseSize: number): THREE.ShaderMate
       varying float vTemp;
       varying vec3 vFlags;
       varying float vSpikeStrength;
+      varying vec2 vSurfaceSplat;
 
       uniform float uOpacity;
       uniform float uRedshift;
@@ -510,7 +531,8 @@ export function createCosmicParticleMaterial(baseSize: number): THREE.ShaderMate
           uFalseColorMode,
           uDiffractionSpikes,
           vSpikeStrength,
-          uHaloScale
+          uHaloScale,
+          vSurfaceSplat
         );
       }
     `,
@@ -574,6 +596,7 @@ export function createGpuGalaxyStarsMaterial(texSize: number): THREE.ShaderMater
       varying float vGasWeight;
       varying float vKindFlag;
       varying float vSpikeStrength;
+      varying vec2 vSurfaceSplat;
 
       ${HAS_BAND_GLSL}
       ${BLACKBODY_GLSL}
@@ -612,6 +635,7 @@ export function createGpuGalaxyStarsMaterial(texSize: number): THREE.ShaderMater
           vGasWeight = aProps.x;
           vKindFlag = kindFlag;
           vSpikeStrength = smoothstep(3.2, 7.4, freeFinal) * (baseTemp > 6800.0 ? 0.74 : 0.12);
+          vSurfaceSplat = vec2(0.0);
           gl_PointSize = freeFinal;
           vDepthFade = clamp(1.08 - freeDist / 18000.0, 0.48, 1.0) * freeCov * freeLensMag;
           gl_Position = projectionMatrix * mvFree;
@@ -829,24 +853,27 @@ export function createGpuGalaxyStarsMaterial(texSize: number): THREE.ShaderMater
         float subPxCov = clamp((rawPt * rawPt) / max(0.01, finalPt * finalPt), 0.18, 1.0);
 
         float surfaceFlux = 1.0;
+        vSurfaceSplat = vec2(0.0);
         if (uSurfaceSkyMode > 0.5) {
           float lumWeight = clamp(0.36 + lumScale * 0.76, 0.22, 2.20);
+          float dprSafe = clamp(uPixelRatio, 1.0, 1.35);
           bool isHostGal = (uHostGalIdx >= -0.25 && abs(galIdx - uHostGalIdx) < 0.25);
+          float sigmaPx;
           if (isHostGal) {
-            // Host galaxy (Milky Way band & nearby galactic arms): larger and richer presence
-            surfaceFlux = clamp(pow(24.0 / max(1.0, dist), 0.62) * lumWeight * 1.32, 0.32, 2.85);
-            float hostRaw = clamp((1.05 + (surfaceFlux - 0.25) * 0.66) * uPixelRatio, 0.95 * uPixelRatio, 3.15 * uPixelRatio);
-            finalPt = clamp(hostRaw, 1.32 * uPixelRatio, 3.15 * uPixelRatio);
-            subPxCov = clamp((hostRaw * hostRaw) / max(0.01, finalPt * finalPt), 0.28, 1.0);
+            // Host galaxy (Milky Way band & nearby galactic arms): crisp sparkling stars with zero flicker
+            surfaceFlux = clamp(pow(24.0 / max(1.0, dist), 0.62) * lumWeight * 1.18, 0.14, 2.40);
+            sigmaPx = clamp(0.62 + (surfaceFlux - 0.14) * 0.22, 0.62, 1.05) * dprSafe;
           } else {
-            // Distant external galaxies: steeper distance falloff and smaller minimum dot size
+            // Distant external galaxies: fine powdery Gaussian splat blended gently into smooth continuous glow
             float nearBoost = smoothstep(45.0, 8.0, dist);
-            float extFlux = pow(14.0 / max(1.0, dist), 0.92) * lumWeight;
-            surfaceFlux = clamp(mix(extFlux, extFlux * 1.25, nearBoost), 0.06, 2.10);
-            float extRaw = clamp((0.66 + (surfaceFlux - 0.06) * 0.52) * uPixelRatio, 0.52 * uPixelRatio, 1.95 * uPixelRatio);
-            finalPt = clamp(extRaw, 0.85 * uPixelRatio, 1.95 * uPixelRatio);
-            subPxCov = clamp((extRaw * extRaw) / max(0.01, finalPt * finalPt), 0.16, 1.0);
+            float extFlux = pow(14.0 / max(1.0, dist), 0.94) * lumWeight;
+            surfaceFlux = clamp(mix(extFlux * 0.74, extFlux * 1.08, nearBoost), 0.036, 1.50);
+            sigmaPx = clamp(mix(0.62, 0.88, nearBoost * clamp(surfaceFlux, 0.0, 1.0)), 0.60, 0.92) * dprSafe;
           }
+          float boxPx = clamp(sigmaPx * 4.6, 2.8, 5.2);
+          finalPt = boxPx;
+          subPxCov = 1.0;
+          vSurfaceSplat = vec2(boxPx, sigmaPx);
           vSpikeStrength = 0.0;
         } else {
           vSpikeStrength = smoothstep(3.2, 7.4, finalPt) * (vTemp > 6800.0 ? 0.78 : 0.12);
@@ -889,6 +916,7 @@ export function createGpuGalaxyStarsMaterial(texSize: number): THREE.ShaderMater
       varying float vGasWeight;
       varying float vKindFlag;
       varying float vSpikeStrength;
+      varying vec2 vSurfaceSplat;
 
       uniform float uOpacity;
       uniform float uRedshift;
@@ -917,7 +945,8 @@ export function createGpuGalaxyStarsMaterial(texSize: number): THREE.ShaderMater
           uFalseColorMode,
           uDiffractionSpikes,
           vSpikeStrength,
-          uHaloScale
+          uHaloScale,
+          vSurfaceSplat
         );
       }
     `,
@@ -3172,7 +3201,10 @@ export function createPlanetAtmosphereDomeMaterial(isInnerSky: boolean): THREE.S
 
         void main() {
           float pBar = max(0.0, uTotalPressure);
-          float optDepth = (1.0 - exp(-pBar * 0.72)) * smoothstep(0.002, 0.04, pBar);
+          float optThin = (1.0 - exp(-pBar * 0.72)) * smoothstep(0.002, 0.04, pBar);
+          float highBoost = smoothstep(0.18, 2.6, pBar);
+          float optDense = 1.0 - exp(-pBar * 0.68);
+          float optDepth = clamp(mix(optThin, max(optThin, optDense), highBoost), 0.0, 1.0);
           float hazeDepth = clamp(uHazeDensity, 0.0, 1.0) * smoothstep(0.01, 0.4, pBar);
           if (optDepth <= 0.004 && hazeDepth <= 0.005) discard;
 
@@ -3185,41 +3217,59 @@ export function createPlanetAtmosphereDomeMaterial(isInnerSky: boolean): THREE.S
           float sunElev = dot(obsUp, L);
           float dayFactor = smoothstep(-0.22, 0.28, sunElev);
           float twilightFactor = exp(-pow((sunElev + 0.03) * 5.2, 2.0));
+          float sunAboveHor = smoothstep(-0.18, 0.15, sunElev);
 
           float cosSun = max(0.0, dot(rayDir, L));
-          float mieHalo = pow(cosSun, 12.0) * 0.65 + pow(cosSun, 96.0) * 0.85;
+          float mieHalo = pow(cosSun, 12.0) * 0.72 + pow(cosSun, 96.0) * 1.15;
+          float sunCoreGlare = pow(cosSun, 360.0) * 1.65;
 
-          float densityBoost = clamp(0.18 + 0.72 * optDepth + hazeDepth * 0.55, 0.12, 1.32);
-          vec3 zenithSky = uScatterColor * (0.64 + 0.36 * densityBoost);
-          vec3 horizonSky = mix(uScatterColor * 0.9, uHorizonColor * 1.15, clamp(twilightFactor + hazeDepth * 0.68 + horizonBand * 0.36, 0.0, 1.0));
-          vec3 skyCol = mix(zenithSky, horizonSky, horizonBand) * dayFactor * uSunColor;
-          skyCol += uHorizonColor * twilightFactor * (0.4 + 0.6 * horizonBand) * clamp(0.3 + optDepth * 0.9, 0.3, 1.0);
-          skyCol += uSunColor * mieHalo * smoothstep(-0.18, 0.15, sunElev) * 0.68;
+          float densityBoost = clamp(0.22 + 0.86 * optDepth + highBoost * 0.22 + hazeDepth * 0.55, 0.14, 1.48);
+          vec3 zenithSky = uScatterColor * (0.68 + 0.36 * densityBoost);
+          vec3 horizonSky = mix(uScatterColor * 0.92, uHorizonColor * 1.16, clamp(twilightFactor + hazeDepth * 0.68 + horizonBand * 0.36, 0.0, 1.0));
+
+          // Keep daytime sky true to the planet's own scattering color; apply host star tint at twilight & solar halo
+          vec3 dayLightTint = mix(vec3(1.0), uSunColor, 0.12);
+          vec3 twiTint = mix(uHorizonColor, uSunColor, 0.58);
+          vec3 skyCol = mix(zenithSky, horizonSky, horizonBand) * dayFactor * dayLightTint;
+          skyCol += twiTint * twilightFactor * (0.42 + 0.58 * horizonBand) * clamp(0.32 + optDepth * 0.88, 0.32, 1.0);
+          skyCol += uSunColor * (mieHalo + sunCoreGlare) * sunAboveHor;
 
           float maxDay = dayFactor;
           float maxTwi = twilightFactor;
+          float sunPunch = pow(cosSun, 220.0) * sunAboveHor;
           if (uSunWeight2 > 0.005) {
             vec3 L2 = normalize(uSunDir2);
             float se2 = dot(obsUp, L2);
             float d2 = smoothstep(-0.22, 0.28, se2);
             float t2 = exp(-pow((se2 + 0.03) * 5.2, 2.0));
+            float sunAbove2 = smoothstep(-0.18, 0.15, se2);
             float cs2 = max(0.0, dot(rayDir, L2));
-            float mie2 = pow(cs2, 12.0) * 0.55 + pow(cs2, 96.0) * 0.75;
-            skyCol += (mix(zenithSky, horizonSky, horizonBand) * d2 * uSunColor2 + uHorizonColor * t2 * (0.35 + 0.55 * horizonBand) * clamp(0.3 + optDepth * 0.9, 0.3, 1.0) + uSunColor2 * mie2 * smoothstep(-0.18, 0.15, se2) * 0.62) * uSunWeight2;
+            float mie2 = pow(cs2, 12.0) * 0.65 + pow(cs2, 96.0) * 1.05;
+            float glare2 = pow(cs2, 360.0) * 1.35;
+            vec3 dayLightTint2 = mix(vec3(1.0), uSunColor2, 0.12);
+            vec3 twiTint2 = mix(uHorizonColor, uSunColor2, 0.58);
+            skyCol += (
+              mix(zenithSky, horizonSky, horizonBand) * d2 * dayLightTint2 +
+              twiTint2 * t2 * (0.38 + 0.56 * horizonBand) * clamp(0.32 + optDepth * 0.88, 0.32, 1.0) +
+              uSunColor2 * (mie2 + glare2) * sunAbove2
+            ) * uSunWeight2;
             maxDay = max(maxDay, d2 * uSunWeight2);
             maxTwi = max(maxTwi, t2 * uSunWeight2);
+            sunPunch = max(sunPunch, pow(cs2, 220.0) * sunAbove2 * clamp(uSunWeight2, 0.0, 1.0));
           }
 
           float eclDim = clamp(uEclipseDim, 0.0, 1.0);
           skyCol *= mix(0.08, 1.0, eclDim);
           skyCol += uHorizonColor * (1.0 - eclDim) * horizonBand * 0.34 * maxDay;
 
-          float zenithAlpha = clamp(optDepth * 0.70 + hazeDepth * 0.20, 0.0, 0.84);
-          float horizonAlpha = clamp(optDepth * 1.48 + hazeDepth * 0.30, 0.0, 0.94);
+          float zenithAlpha = clamp(optDepth * 0.92 + highBoost * 0.18 + hazeDepth * 0.24, 0.0, 0.96);
+          float horizonAlpha = clamp(optDepth * 1.56 + highBoost * 0.18 + hazeDepth * 0.34, 0.0, 0.99);
           float skyAlpha = mix(zenithAlpha, horizonAlpha, horizonBand) * (0.04 + 0.96 * max(maxDay, maxTwi * 0.72)) * mix(0.24, 1.0, eclDim);
+          // Let the host star disk punch cleanly through dense atmospheres (respects eclipses via eclDim)
+          skyAlpha *= mix(1.0, 0.32, clamp(sunPunch * eclDim, 0.0, 1.0));
           if (skyAlpha < 0.008) discard;
 
-          gl_FragColor = vec4(skyCol, clamp(skyAlpha, 0.0, 0.94));
+          gl_FragColor = vec4(skyCol, clamp(skyAlpha, 0.0, 0.99));
         }
       `
       : `
