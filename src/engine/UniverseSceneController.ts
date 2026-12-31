@@ -1255,6 +1255,8 @@ export class UniverseSceneController {
     // Origin-centered host star & binary companion beacons rendered in real orbital direction with crisp corona
     const hostStarGeo = new THREE.SphereGeometry(1, 32, 24);
     this.heroHostStarMat = createStarSurfaceMaterial('#FFF4D6');
+    // Prevent the star sphere's front hemisphere from Z-culling the center of its own corona sprite/billboard
+    this.heroHostStarMat.depthWrite = false;
     this.heroHostStarMesh = new THREE.Mesh(hostStarGeo, this.heroHostStarMat);
     this.heroHostStarMesh.frustumCulled = false;
     this.heroHostStarMesh.renderOrder = -2;
@@ -1371,6 +1373,8 @@ export class UniverseSceneController {
     this.heroScene.add(this.heroHostPlanetGroup);
 
     this.heroCompanionStarMat = createStarSurfaceMaterial('#FFE1B8');
+    // Prevent the companion star sphere from Z-culling the center of its own corona sprite
+    this.heroCompanionStarMat.depthWrite = false;
     this.heroCompanionStarMesh = new THREE.Mesh(hostStarGeo, this.heroCompanionStarMat);
     this.heroCompanionStarMesh.frustumCulled = false;
     this.heroCompanionStarMesh.renderOrder = -2;
@@ -5427,6 +5431,8 @@ export class UniverseSceneController {
     this.heroHostStarGroup.visible = true;
     this.heroHostStarGroup.position.copy(_sunDir).multiplyScalar(beaconDist);
     this.heroHostStarMesh.scale.setScalar(starDiskRadius1);
+    // Keep depthWrite on only for solid black hole event horizons; luminous stars must not Z-cull their own corona center
+    this.heroHostStarMat.depthWrite = star.stage === 'black_hole';
     this.heroHostStarMat.uniforms.uTime.value = elapsedSec;
     this.heroHostStarMat.uniforms.uColor.value.set(effectiveSunHex);
     this.heroHostStarMat.uniforms.uOpacity.value = 1.0;
@@ -5492,6 +5498,7 @@ export class UniverseSceneController {
       this.heroCompanionStarGroup.visible = true;
       this.heroCompanionStarGroup.position.copy(_vec3C).multiplyScalar(beaconDist);
       this.heroCompanionStarMesh.scale.setScalar(starDiskRadius2);
+      this.heroCompanionStarMat.depthWrite = partnerStar.stage === 'black_hole';
       this.heroCompanionStarMat.uniforms.uTime.value = elapsedSec;
       this.heroCompanionStarMat.uniforms.uColor.value.set(partnerStar.colorHex);
       this.heroCompanionStarMat.uniforms.uOpacity.value = 1.0;
