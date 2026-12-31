@@ -346,6 +346,13 @@ export type UniversePresetId =
   | 'cosmic_web_filaments'
   | 'virgo_supercluster';
 
+export interface ConstellationEdge {
+  aId: string;
+  bId: string;
+  constellationId: string;
+  nameKo: string;
+}
+
 export interface InspectedStarSummary {
   id: string;
   name: string;
@@ -489,6 +496,7 @@ export interface TelemetrySnapshot {
   inspected: InspectedObject | null;
   universeSeed: number;
   activePresetId: UniversePresetId;
+  showConstellations: boolean;
   crossValidation?: CrossValidationReport;
 }
 
@@ -512,6 +520,8 @@ export interface SerializedUniverseState {
   cameraDistance: number;
   universeSeed?: number;
   activePresetId?: UniversePresetId;
+  showConstellations?: boolean;
+  constellationEdges?: ConstellationEdge[];
 }
 
 export interface VirtualStarOverrideEntry {
@@ -569,4 +579,6 @@ export interface CompactSerializedUniverseState {
   starOverrides?: Record<string, VirtualStarOverrideEntry>;
   universeSeed?: number;
   activePresetId?: UniversePresetId;
+  showConstellations?: boolean;
+  constellationEdges?: ConstellationEdge[];
 }

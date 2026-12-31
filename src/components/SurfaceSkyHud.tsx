@@ -39,6 +39,7 @@ interface SurfaceSkyHudProps {
   onToggleMagneticFieldLines: (enabled: boolean) => void;
   onToggleMagnetotail: (enabled: boolean) => void;
   onToggleAurora: (enabled: boolean) => void;
+  onToggleConstellations: () => void;
 }
 
 export const SurfaceSkyHud: React.FC<SurfaceSkyHudProps> = ({
@@ -58,6 +59,7 @@ export const SurfaceSkyHud: React.FC<SurfaceSkyHudProps> = ({
   onToggleMagneticFieldLines,
   onToggleMagnetotail,
   onToggleAurora,
+  onToggleConstellations,
 }) => {
   const mode = telemetry.planetViewMode;
   if (mode === 'none') return null;
@@ -232,9 +234,25 @@ export const SurfaceSkyHud: React.FC<SurfaceSkyHudProps> = ({
             방위 {az}° · 고도 {el >= 0 ? `+${el}` : el}° · 배속{' '}
             {formatPlanetTimeSpeed(telemetry.planetTimeSpeedSecPerSec)}
           </span>
-          <span className="text-slate-400">
-            드래그 시야 회전 · 클릭 정보 · 더블클릭 천체로 이동 · Esc 이륙
-          </span>
+          <div className="flex items-center gap-2">
+            {telemetry.activePresetId === 'virgo_supercluster' && (
+              <button
+                type="button"
+                onClick={onToggleConstellations}
+                className={`flex items-center gap-1 px-2 py-0.5 rounded border text-[10px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                  telemetry.showConstellations
+                    ? 'bg-sky-500/25 border-sky-400/55 text-sky-200'
+                    : 'bg-slate-900 border-slate-700 text-slate-400 hover:text-white'
+                }`}
+              >
+                <Sparkles className="w-3 h-3" />
+                <span>별자리 선 {telemetry.showConstellations ? 'ON' : 'OFF'}</span>
+              </button>
+            )}
+            <span className="text-slate-400">
+              드래그 시야 회전 · 클릭 정보 · 더블클릭 천체로 이동 · Esc 이륙
+            </span>
+          </div>
         </div>
       ) : (
         <div className="mt-2 pt-2 border-t border-slate-800/80 space-y-2 text-[11px]">

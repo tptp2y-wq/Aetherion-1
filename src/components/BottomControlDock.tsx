@@ -67,6 +67,7 @@ interface BottomControlDockProps {
   onScrubEnd: () => void;
   showDarkMatter: boolean;
   onToggleDarkMatter: () => void;
+  onToggleConstellations: () => void;
   bloomEnabled: boolean;
   onToggleBloom: () => void;
   gravitationalLensing: boolean;
@@ -117,6 +118,7 @@ export const BottomControlDock: React.FC<BottomControlDockProps> = ({
   onScrubEnd,
   showDarkMatter,
   onToggleDarkMatter,
+  onToggleConstellations,
   bloomEnabled,
   onToggleBloom,
   gravitationalLensing,
@@ -769,6 +771,22 @@ export const BottomControlDock: React.FC<BottomControlDockProps> = ({
                 <CircleDashed className="w-3.5 h-3.5" />
                 <span>암흑 물질</span>
               </button>
+
+              {telemetry.activePresetId === 'virgo_supercluster' && (
+                <button
+                  type="button"
+                  onClick={onToggleConstellations}
+                  title="황도 12궁 및 주요 별자리 연결선 표시 (현실 우주 프리셋 전용)"
+                  className={`flex items-center gap-1.5 px-2.5 py-1.5 ${btnMinH} rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer border ${
+                    telemetry.showConstellations
+                      ? 'bg-sky-500/25 text-sky-200 border-sky-400/55'
+                      : 'bg-slate-900/90 text-slate-400 border-slate-800 hover:text-slate-200'
+                  }`}
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  <span>별자리 선</span>
+                </button>
+              )}
 
               <div className="flex items-center gap-2 bg-slate-900/90 border border-slate-800 rounded-lg px-2 py-1 shrink-0">
                 <button

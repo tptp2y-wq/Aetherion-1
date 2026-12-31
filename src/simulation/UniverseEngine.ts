@@ -1,5 +1,6 @@
 import {
   CompactSerializedUniverseState,
+  ConstellationEdge,
   CosmologyConfig,
   CosmicScale,
   CrossValidationReport,
@@ -70,11 +71,14 @@ import {
   computeStellarLuminositySun,
   getDefaultAtmosphereForPlanet,
   getDefaultRotationPeriodHours,
+  PLANET_GAS_CATALOG,
 } from './planetAtmosphere';
 import {
   getDefaultMineralsForPlanet,
   resolvePlanetBaseColorHex,
+  SURFACE_MINERAL_CATALOG,
 } from './planetMinerals';
+import { PLANET_RING_ORDER } from './planetRings';
 import {
   computeMoonKeplerAngularSpeed,
   createDefaultMoon,
@@ -311,6 +315,9 @@ export class UniverseEngine {
   // Active universe seed & preset id for deterministic full-universe regeneration
   public universeSeed = 421337;
   public activePresetId: UniversePresetId = 'spiral_dwarf_merger';
+  public showConstellations = false;
+  public constellationEdges: ConstellationEdge[] = [];
+  public constellationsDirty = true;
 
   // Cosmology & expansion state
   public cosmology: CosmologyConfig = {
@@ -378,6 +385,9 @@ export class UniverseEngine {
     this.stars = [];
     this.galaxies = [];
     this.filamentPairs = [];
+    this.showConstellations = false;
+    this.constellationEdges = [];
+    this.constellationsDirty = true;
     this.galaxyStarMap.clear();
     this.starIndexById.clear();
     this.galaxyIndexById.clear();
@@ -4221,6 +4231,284 @@ export class UniverseEngine {
     return true;
   }
 
+  public randomizePlanet(starId: string, planetId: string): boolean {
+    const idx = this.starIndexById.get(starId);
+    if (idx === undefined) return false;
+    const s = this.stars[idx];
+    if (!s) return false;
+    const p = s.planets.find((item) => item.id === planetId);
+    if (!p) return false;
+
+    this.truncateFutureIfBranched();
+    if (s.virtualKey) {
+      s.isPersistentEdit = true;
+      this.persistentVirtualKeys.add(s.virtualKey);
+      this.activeVirtualStarByKey.delete(s.virtualKey);
+      this.virtualMaskDirty = true;
+    }
+
+    const logRand = (min: number, max: number) => {
+      const a = Math.max(1e-8, min);
+      const b = Math.max(a * 1.0001, max);
+      return a * Math.pow(b / a, Math.random());
+    };
+
+    const randomHexColor = (): string => {
+      const h = Math.random() * 360;
+      const sat = 0.22 + Math.random() * 0.62;
+      const lig = 0.28 + Math.random() * 0.5;
+      const c = (1 - Math.abs(2 * lig - 1)) * sat;
+      const x = c * (1 - Math.abs(((h / 60) % 2) - 1));
+      const m = lig - c / 2;
+      let r = 0;
+      let g = 0;
+      let b = 0;
+      if (h < 60) [r, g, b] = [c, x, 0];
+      else if (h < 120) [r, g, b] = [x, c, 0];
+      else if (h < 180) [r, g, b] = [0, c, x];
+      else if (h < 240) [r, g, b] = [0, x, c];
+      else if (h < 300) [r, g, b] = [x, 0, c];
+      else [r, g, b] = [c, 0, x];
+      const toHex = (v: number) =>
+        Math.round(Math.max(0, Math.min(255, (v + m) * 255)))
+          .toString(16)
+          .padStart(2, '0');
+      return `#${toHex(r)}${toHex(g)}${toHex(b)}`;
+    };
+
+    const randomGasMix = (maxGases: number, allowVacuum: boolean): Record<string, number> => {
+      const roll = Math.random();
+      let totalBar = 0;
+      if (allowVacuum && roll < 0.14) {
+        return {};
+      } else if (roll < 0.34) {
+        totalBar = logRand(0.001, 0.08);
+      } else if (roll < 0.64) {
+        totalBar = logRand(0.18, 3.2);
+      } else if (roll < 0.86) {
+        totalBar = logRand(3.5, 13.0);
+      } else {
+        totalBar = logRand(13.0, 29.5);
+      }
+
+      const pool = [...PLANET_GAS_CATALOG];
+      const count = 1 + Math.floor(Math.random() * Math.max(1, Math.min(maxGases, pool.length)));
+      const picked: string[] = [];
+      for (let i = 0; i < count && pool.length > 0; i += 1) {
+        const pickIdx = Math.floor(Math.random() * pool.length);
+        picked.push(pool[pickIdx].id);
+        pool.splice(pickIdx, 1);
+      }
+
+      const rawWeights = picked.map((_, i) =>
+        i === 0 ? 0.5 + Math.random() * 2.5 : Math.pow(Math.random(), 1.8) * 1.4 + 0.02
+      );
+      const wSum = rawWeights.reduce((acc, w) => acc + w, 0) || 1;
+      const mix: Record<string, number> = {};
+      for (let i = 0; i < picked.length; i += 1) {
+        const bar = Number(((rawWeights[i] / wSum) * totalBar).toFixed(4));
+        if (bar > 0) mix[picked[i]] = bar;
+      }
+      return mix;
+    };
+
+    const randomMineralMix = (minCount: number, maxCount: number): Record<string, number> => {
+      const pool = [...SURFACE_MINERAL_CATALOG];
+      const count = Math.min(
+        pool.length,
+        minCount + Math.floor(Math.random() * Math.max(1, maxCount - minCount + 1))
+      );
+      const picked: string[] = [];
+      for (let i = 0; i < count && pool.length > 0; i += 1) {
+        const pickIdx = Math.floor(Math.random() * pool.length);
+        picked.push(pool[pickIdx].id);
+        pool.splice(pickIdx, 1);
+      }
+      const weights = picked.map(() => 0.1 + Math.pow(Math.random(), 1.2) * 1.8);
+      const wSum = weights.reduce((acc, w) => acc + w, 0) || 1;
+      const mix: Record<string, number> = {};
+      for (let i = 0; i < picked.length; i += 1) {
+        mix[picked[i]] = Number(((weights[i] / wSum) * 100).toFixed(1));
+      }
+      return mix;
+    };
+
+    const namePrefixes = [
+      'Aurelia',
+      'Vespera',
+      'Thalassa',
+      'Nereid',
+      'Cinder',
+      'Borealis',
+      'Helion',
+      'Cygnus',
+      'Orpheus',
+      'Hyperion',
+      'Kalypso',
+      'Zephyra',
+      'Solstice',
+      'Caelum',
+      'Saffron',
+      'Nyx',
+      'Valen',
+      'Erebus',
+      'Arden',
+      'Lyra',
+      'Kestrel',
+      'Pelagia',
+    ];
+    const nameSuffixes = [
+      'b',
+      'c',
+      'd',
+      'e',
+      'f',
+      'I',
+      'II',
+      'III',
+      'IV',
+      'V',
+      'VI',
+      'Prime',
+      'Minor',
+      'Major',
+    ];
+    const ringChoices = PLANET_RING_ORDER.filter((r) => r !== 'auto');
+
+    // 1. Identity & Type
+    const pPrefix = namePrefixes[Math.floor(Math.random() * namePrefixes.length)];
+    const pSuffix = nameSuffixes[Math.floor(Math.random() * nameSuffixes.length)];
+    p.name = `${pPrefix}-${Math.floor(10 + Math.random() * 890)} ${pSuffix}`;
+    p.planetType = PLANET_TYPE_ORDER[Math.floor(Math.random() * PLANET_TYPE_ORDER.length)];
+
+    // 2. Orbit & Size (independent continuous ranges)
+    const minAxis = Math.max(MIN_PLANET_SEMI_MAJOR, s.radius * 3.0);
+    const maxAxis = Math.max(minAxis * 2.5, Math.min(MAX_PLANET_SEMI_MAJOR, 0.28));
+    p.semiMajorAxis = Number(logRand(minAxis, maxAxis).toFixed(5));
+    p.angle = Math.random() * Math.PI * 2;
+    const baseOmega = computeKeplerAngularSpeed(p.semiMajorAxis, s.mass);
+    const omegaJitter = 0.25 + Math.random() * 3.2;
+    const omegaSign = Math.random() < 0.14 ? -1 : 1;
+    p.angularSpeed = Math.max(
+      MIN_PLANET_ANGULAR_SPEED,
+      Math.min(MAX_PLANET_ANGULAR_SPEED, omegaSign * baseOmega * omegaJitter)
+    );
+    p.radius = Number(logRand(MIN_PLANET_RADIUS, MAX_PLANET_RADIUS * 0.65).toFixed(6));
+    p.inclination = Number(((Math.random() * 2 - 1) * (Math.random() < 0.2 ? 0.85 : 0.36)).toFixed(4));
+
+    // 3. Individual Atmosphere, Minerals & Surface Color (no preset reuse!)
+    p.atmosphereGases = randomGasMix(7, true);
+    p.surfaceMinerals = randomMineralMix(2, 6);
+    p.surfaceColorAuto = Math.random() < 0.5;
+    p.color = p.surfaceColorAuto ? resolvePlanetBaseColorHex(p) : randomHexColor();
+
+    // 4. Rings
+    p.hasRing = Math.random() < 0.45;
+    p.ringPreset =
+      ringChoices[Math.floor(Math.random() * ringChoices.length)] ?? 'saturn';
+
+    // 5. Rotation, Axial Tilt & Tidal Lock
+    p.axialTiltDeg = Number((Math.random() * 180).toFixed(1));
+    p.tidallyLocked = Math.random() < 0.22;
+    const spinSign = Math.random() < 0.22 ? -1 : 1;
+    p.axialRotationPeriodHours = Number(
+      (spinSign * logRand(MIN_ROTATION_PERIOD_HOURS, 3600)).toFixed(2)
+    );
+    p.axialSpinAngle = p.tidallyLocked
+      ? (((-p.angle) % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2)
+      : Math.random() * Math.PI * 2;
+
+    // 6. Magnetic Field (explicit individual values randomized)
+    p.magneticFieldAuto = Math.random() < 0.22;
+    p.magneticFieldStrengthGauss =
+      Math.random() < 0.12 ? 0 : Number(logRand(0.02, 18.0).toFixed(3));
+    p.magneticTiltDeg = Number((Math.random() * 90).toFixed(1));
+
+    // 7. Completely custom randomized moons (0..6, every moon sub-field rolled independently)
+    const moonCount = Math.floor(Math.random() * 7);
+    const moonNames = [
+      'Selene',
+      'Phobos',
+      'Deimos',
+      'Io',
+      'Europa',
+      'Ganymede',
+      'Callisto',
+      'Titan',
+      'Enceladus',
+      'Rhea',
+      'Miranda',
+      'Triton',
+      'Charon',
+      'Mimas',
+      'Oberon',
+      'Ariel',
+      'Dione',
+      'Tethys',
+      'Iapetus',
+      'Umbriel',
+    ];
+    const nextMoons: MoonOrbit[] = [];
+    const moonAxes: number[] = [];
+    for (let mIdx = 0; mIdx < moonCount; mIdx += 1) {
+      moonAxes.push(
+        Number(logRand(MIN_MOON_SEMI_MAJOR_RP + 0.4, MAX_MOON_SEMI_MAJOR_RP * 0.9).toFixed(3))
+      );
+    }
+    moonAxes.sort((a, b) => a - b);
+
+    for (let mIdx = 0; mIdx < moonCount; mIdx += 1) {
+      const mType = PLANET_TYPE_ORDER[Math.floor(Math.random() * PLANET_TYPE_ORDER.length)];
+      const mNameBase = moonNames[Math.floor(Math.random() * moonNames.length)];
+      const mAxis = moonAxes[mIdx];
+      const mRad = Number(logRand(MIN_MOON_RADIUS_RP, MAX_MOON_RADIUS_RP).toFixed(4));
+      const mAngle = Math.random() * Math.PI * 2;
+      const mBaseOmega = computeMoonKeplerAngularSpeed(p, mAxis);
+      const mOmegaSign = Math.random() < 0.18 ? -1 : 1;
+      const mOmega = Math.max(
+        MIN_MOON_ANGULAR_SPEED,
+        Math.min(MAX_MOON_ANGULAR_SPEED, mOmegaSign * mBaseOmega * (0.3 + Math.random() * 2.8))
+      );
+      const mMinerals = randomMineralMix(2, 5);
+      const mColorAuto = Math.random() < 0.5;
+      const mLocked = Math.random() < 0.45;
+      const mDraft: MoonOrbit = {
+        id: nextId('mn'),
+        name: `${mNameBase}-${String.fromCharCode(97 + (mIdx % 26))}`,
+        moonType: mType,
+        semiMajorAxis: mAxis,
+        angle: mAngle,
+        angularSpeed: mOmega,
+        radius: mRad,
+        color: randomHexColor(),
+        inclination: Number(((Math.random() * 2 - 1) * 0.55).toFixed(4)),
+        atmosphereGases: randomGasMix(5, true),
+        surfaceMinerals: mMinerals,
+        surfaceColorAuto: mColorAuto,
+        axialRotationPeriodHours: Number(
+          ((Math.random() < 0.2 ? -1 : 1) * logRand(4, 1400)).toFixed(2)
+        ),
+        tidallyLocked: mLocked,
+        axialSpinAngle: mLocked
+          ? (((-mAngle) % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2)
+          : Math.random() * Math.PI * 2,
+      };
+      if (mColorAuto) {
+        mDraft.color = resolveMoonBaseColorHex(mDraft);
+      }
+      nextMoons.push(normalizeMoonOrbit(mDraft, p));
+    }
+    p.moons = nextMoons;
+
+    this.planetDirtyStarIds.add(s.id);
+    if (s.virtualKey) {
+      this.syncVirtualStarOverride(s, false);
+    }
+    this.topologyDirty = true;
+    this.renderDirty = true;
+    return true;
+  }
+
   public removePlanet(starId: string, planetId: string): boolean {
     const idx = this.starIndexById.get(starId);
     if (idx === undefined) return false;
@@ -4525,8 +4813,14 @@ export class UniverseEngine {
       inspected: this.getInspectedObject(),
       universeSeed: this.universeSeed,
       activePresetId: this.activePresetId,
+      showConstellations: this.showConstellations,
       crossValidation: this.crossValidationReport ?? undefined,
     };
+  }
+
+  public getStarById(id: string): StarEntity | undefined {
+    const idx = this.starIndexById.get(id);
+    return idx !== undefined ? this.stars[idx] : undefined;
   }
 
   // --- Serialization & Compact Storage Persistence ---
@@ -4594,6 +4888,9 @@ export class UniverseEngine {
       starOverrides: Object.keys(starOverridesObj).length > 0 ? starOverridesObj : undefined,
       universeSeed: this.universeSeed,
       activePresetId: this.activePresetId,
+      showConstellations: this.showConstellations,
+      constellationEdges:
+        this.constellationEdges.length > 0 ? [...this.constellationEdges] : undefined,
     };
   }
 
@@ -4608,6 +4905,9 @@ export class UniverseEngine {
       cameraDistance: this.cameraDistance,
       universeSeed: this.universeSeed,
       activePresetId: this.activePresetId,
+      showConstellations: this.showConstellations,
+      constellationEdges:
+        this.constellationEdges.length > 0 ? [...this.constellationEdges] : undefined,
     };
   }
 
@@ -4626,6 +4926,11 @@ export class UniverseEngine {
     ) {
       this.activePresetId = data.activePresetId;
     }
+    this.showConstellations = Boolean(data.showConstellations);
+    this.constellationEdges = Array.isArray(data.constellationEdges)
+      ? data.constellationEdges.map((e) => ({ ...e }))
+      : [];
+    this.constellationsDirty = true;
     this.cosmology = { ...data.cosmology };
     this.galaxies = cloneGalaxies(data.galaxies).map((g) => {
       const seed = g.seed ?? hashString32(g.id + g.name);

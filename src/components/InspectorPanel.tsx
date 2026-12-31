@@ -14,6 +14,7 @@ import {
   Orbit,
   Plus,
   Search,
+  Shuffle,
   Sparkles,
   Trash2,
   X,
@@ -109,6 +110,7 @@ interface InspectorPanelProps {
   onSelectPlanet: (planetId: string) => void;
   onAddPlanet: (starId: string, planetType: PlanetType) => void;
   onUpdatePlanet: (starId: string, planetId: string, patch: Partial<PlanetOrbit>) => void;
+  onRandomizePlanet: (starId: string, planetId: string) => void;
   onRemovePlanet: (starId: string, planetId: string) => void;
   onAddMoon?: (starId: string, planetId: string, moonType: PlanetType) => void;
   onUpdateMoon?: (
@@ -320,6 +322,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   onSelectPlanet,
   onAddPlanet,
   onUpdatePlanet,
+  onRandomizePlanet,
   onRemovePlanet,
   onAddMoon,
   onUpdateMoon,
@@ -673,13 +676,25 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                         }
                       }}
                       aria-label="행성 이름"
-                      className="flex-1 px-2 py-1 rounded bg-slate-950 border border-slate-800 text-xs font-semibold text-slate-100 focus:outline-none focus:border-sky-500"
+                      className="flex-1 min-w-0 px-2 py-1 rounded bg-slate-950 border border-slate-800 text-xs font-semibold text-slate-100 focus:outline-none focus:border-sky-500"
                     />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedMoonId(null);
+                        onRandomizePlanet(inspected.id, activePlanet.id);
+                      }}
+                      aria-label="행성 모든 세부항목 무작위 변경"
+                      title="행성 모든 세부항목 무작위 변경 (대기·광물·궤도·고리·자기장·위성)"
+                      className="p-1.5 rounded text-emerald-400 hover:bg-emerald-500/15 transition-colors cursor-pointer shrink-0"
+                    >
+                      <Shuffle className="w-3.5 h-3.5" />
+                    </button>
                     <button
                       type="button"
                       onClick={() => onRemovePlanet(inspected.id, activePlanet.id)}
                       aria-label="선택 행성 삭제"
-                      className="p-1.5 rounded text-rose-400 hover:bg-rose-500/15 cursor-pointer"
+                      className="p-1.5 rounded text-rose-400 hover:bg-rose-500/15 cursor-pointer shrink-0"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
                     </button>

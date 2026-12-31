@@ -8,6 +8,14 @@ import {
   SPECTRAL_PRESETS,
   temperatureToColorHex,
 } from './universeConstants';
+import {
+  equatorialToUnitVec,
+  getRealGalaxyPosition,
+  mapStarDistanceLyToScene,
+  REAL_CONSTELLATIONS,
+  REAL_GALAXY_CATALOG,
+  REAL_STARS_CATALOG,
+} from './realUniverseCatalog';
 import { UniverseEngine } from './UniverseEngine';
 
 const PRESERVED_REFERENCE_PREFIXES = [
@@ -55,6 +63,9 @@ function redistributePresetStarsToIMF(engine: UniverseEngine): void {
       continue;
     }
     if (PRESERVED_REFERENCE_PREFIXES.some((prefix) => st.name.startsWith(prefix))) {
+      continue;
+    }
+    if (st.groupName === 'Solar Neighborhood' || st.groupName === 'Constellation') {
       continue;
     }
 
@@ -142,10 +153,13 @@ function seedVoronoiZeldovichCosmicWeb(
   }> = [];
   const voidCandidates: Array<{ x: number; y: number; z: number }> = [];
 
+  const outerScale = excludeInnerRadius > 1000 ? excludeInnerRadius / 1000 : 1.0;
+  const rxSpan = 2350 * outerScale;
+  const rySpan = 1950 * outerScale;
   for (let i = 0; i < 48000; i += 1) {
-    const rx = (Math.random() * 2 - 1) * 2350;
-    const ry = (Math.random() * 2 - 1) * 1950;
-    const rz = (Math.random() * 2 - 1) * 2350;
+    const rx = (Math.random() * 2 - 1) * rxSpan;
+    const ry = (Math.random() * 2 - 1) * rySpan;
+    const rz = (Math.random() * 2 - 1) * rxSpan;
     if (Math.hypot(rx, ry, rz) < excludeInnerRadius) continue;
 
     let d1 = Infinity;
@@ -671,348 +685,72 @@ function loadUniversePresetInternal(
   }
 
   if (presetId === 'virgo_supercluster') {
-    // Compressed, visually balanced Local Group + nearby groups + Virgo Cluster core (M87)
-    const milkyWay = engine.spawnGalaxy({
-      name: 'Milky Way (우리은하)',
-      type: 'spiral',
-      morphology: 'SB_barred',
-      pos: [0, 0, 0],
-      vel: [0.06, 0.01, -0.04],
-      radius: 26,
-      starCount: 720,
-      visualStarCount: 165000,
-      coreMass: 210,
-      gasReserve: 290,
-      dispersion: 0.22,
-      tiltEuler: [0.32, 0, -0.18],
-      spiralArms: 4,
-      pitchAngle: 5.4,
-      barStrength: 0.45,
-      bulgeFraction: 0.28,
-    });
+    // 1. Spawn 92 real named galaxies (Local Group + nearby groups + Virgo Cluster)
+    //    with expanded realistic distance ratios.
+    let milkyWay = null as ReturnType<UniverseEngine['spawnGalaxy']> | null;
+    for (let i = 0; i < REAL_GALAXY_CATALOG.length; i += 1) {
+      const spec = REAL_GALAXY_CATALOG[i];
+      const pos = getRealGalaxyPosition(spec);
+      const gal = engine.spawnGalaxy({
+        name: spec.name,
+        type: spec.type,
+        morphology: spec.morphology,
+        pos,
+        vel: [0, 0, 0],
+        radius: spec.radius,
+        starCount: spec.cpuStars,
+        visualStarCount: spec.visualStarCount,
+        coreMass: spec.coreMass,
+        gasReserve: spec.gasReserve,
+        dispersion: spec.dispersion ?? 0.24,
+        tiltEuler: spec.tiltEuler,
+        spiralArms: spec.spiralArms,
+        barStrength: spec.barStrength,
+        bulgeFraction: spec.bulgeFraction,
+      });
+      if (i === 0) milkyWay = gal;
+    }
 
-    // Local Group satellites & major companions
-    engine.spawnGalaxy({
-      name: 'Andromeda (M31)',
-      type: 'spiral',
-      morphology: 'SA_grand',
-      pos: [48, 12, -34],
-      vel: [-0.22, -0.06, 0.16],
-      radius: 32,
-      starCount: 780,
-      visualStarCount: 185000,
-      coreMass: 260,
-      gasReserve: 240,
-      dispersion: 0.22,
-      tiltEuler: [0.68, 0, -0.44],
-      spiralArms: 2,
-      pitchAngle: 5.9,
-      bulgeFraction: 0.36,
-    });
-    engine.spawnGalaxy({
-      name: 'Triangulum (M33)',
-      type: 'spiral',
-      morphology: 'SA_flocculent',
-      pos: [66, -4, -18],
-      vel: [-0.14, 0.08, 0.09],
-      radius: 15,
-      starCount: 320,
-      visualStarCount: 72000,
-      coreMass: 85,
-      gasReserve: 190,
-      dispersion: 0.25,
-      tiltEuler: [-0.45, 0, 0.32],
-      spiralArms: 4,
-    });
-    engine.spawnGalaxy({
-      name: 'LMC (대마젤란은하)',
-      type: 'dwarf',
-      morphology: 'dIrr_dwarf',
-      pos: [-16, -9, 14],
-      vel: [0.18, 0.12, -0.12],
-      radius: 7.5,
-      starCount: 150,
-      visualStarCount: 28000,
-      coreMass: 24,
-      gasReserve: 140,
-      dispersion: 0.28,
-      tiltEuler: [0.5, 0, -0.3],
-    });
-    engine.spawnGalaxy({
-      name: 'SMC (소마젤란은하)',
-      type: 'dwarf',
-      morphology: 'dIrr_dwarf',
-      pos: [-23, -12, 19],
-      vel: [0.22, 0.14, -0.09],
-      radius: 4.8,
-      starCount: 110,
-      visualStarCount: 14000,
-      coreMass: 14,
-      gasReserve: 95,
-      dispersion: 0.29,
-      tiltEuler: [-0.35, 0, 0.42],
-    });
-    engine.spawnGalaxy({
-      name: 'M32',
-      type: 'dwarf',
-      morphology: 'dSph_ultracompact',
-      pos: [43, 15, -28],
-      vel: [-0.18, -0.08, 0.14],
-      radius: 2.2,
-      starCount: 85,
-      visualStarCount: 6400,
-      coreMass: 16,
-      dispersion: 0.25,
-      tiltEuler: [0.2, 0, -0.3],
-    });
-    engine.spawnGalaxy({
-      name: 'M110',
-      type: 'dwarf',
-      morphology: 'dSph_ultracompact',
-      pos: [55, 19, -39],
-      vel: [-0.25, -0.04, 0.19],
-      radius: 3.1,
-      starCount: 95,
-      visualStarCount: 9500,
-      coreMass: 19,
-      dispersion: 0.25,
-      tiltEuler: [-0.4, 0, 0.25],
-    });
-    engine.spawnGalaxy({
-      name: 'NGC 6822 (Barnard)',
-      type: 'dwarf',
-      morphology: 'dIrr_dwarf',
-      pos: [-18, 11, -24],
-      vel: [0.1, -0.06, 0.08],
-      radius: 4.2,
-      starCount: 85,
-      visualStarCount: 11000,
-      coreMass: 11,
-      dispersion: 0.28,
-      tiltEuler: [0.25, 0, 0.55],
-    });
-
-    // Nearby galaxy groups
-    engine.spawnGalaxy({
-      name: 'NGC 253 (Sculptor)',
-      type: 'spiral',
-      morphology: 'SB_barred',
-      pos: [-86, -24, -42],
-      vel: [0.05, 0.02, 0.03],
-      radius: 20,
-      starCount: 240,
-      visualStarCount: 88000,
-      coreMass: 145,
-      gasReserve: 260,
-      dispersion: 0.24,
-      tiltEuler: [1.15, 0, 0.25],
-      spiralArms: 2,
-    });
-    engine.spawnGalaxy({
-      name: 'M81 (Bode)',
-      type: 'spiral',
-      morphology: 'SA_grand',
-      pos: [-72, 34, 62],
-      vel: [0.04, -0.02, -0.03],
-      radius: 22,
-      starCount: 260,
-      visualStarCount: 96000,
-      coreMass: 165,
-      gasReserve: 180,
-      dispersion: 0.23,
-      tiltEuler: [0.58, 0, -0.32],
-      spiralArms: 2,
-    });
-    engine.spawnGalaxy({
-      name: 'M82 (Cigar)',
-      type: 'dwarf',
-      morphology: 'Irr_starburst',
-      pos: [-64, 38, 72],
-      vel: [-0.08, -0.05, -0.09],
-      radius: 11.5,
-      starCount: 170,
-      visualStarCount: 38000,
-      coreMass: 68,
-      gasReserve: 290,
-      dispersion: 0.3,
-      tiltEuler: [-0.92, 0, 0.45],
-    });
-    engine.spawnGalaxy({
-      name: 'Centaurus A (NGC 5128)',
-      type: 'spiral',
-      morphology: 'S0_lenticular',
-      pos: [74, -38, 68],
-      vel: [-0.05, 0.03, -0.04],
-      radius: 24,
-      starCount: 260,
-      visualStarCount: 110000,
-      coreMass: 240,
-      gasReserve: 90,
-      dispersion: 0.26,
-      tiltEuler: [-0.72, 0, 0.38],
-    });
-    engine.spawnGalaxy({
-      name: 'Sombrero (M104)',
-      type: 'spiral',
-      morphology: 'S0_lenticular',
-      pos: [108, -16, -24],
-      vel: [-0.04, 0.02, 0.01],
-      radius: 21,
-      starCount: 260,
-      visualStarCount: 94000,
-      coreMass: 210,
-      gasReserve: 45,
-      dispersion: 0.24,
-      tiltEuler: [1.38, 0, -0.14],
-    });
-    engine.spawnGalaxy({
-      name: 'Whirlpool (M51)',
-      type: 'spiral',
-      morphology: 'SA_grand',
-      pos: [24, 54, 118],
-      vel: [0.02, -0.04, -0.08],
-      radius: 21,
-      starCount: 260,
-      visualStarCount: 98000,
-      coreMass: 155,
-      gasReserve: 250,
-      dispersion: 0.22,
-      tiltEuler: [0.22, 0, 0.14],
-      spiralArms: 2,
-    });
-
-    // Virgo Cluster Core (centered near [145, 22, 165] in compressed visual ratio)
-    const virgoCenter: [number, number, number] = [145, 22, 165];
-    engine.spawnGalaxy({
-      name: 'M87 (Virgo A)',
-      type: 'elliptical',
-      morphology: 'E_giant',
-      pos: virgoCenter,
-      vel: [0, 0, 0],
-      radius: 36,
-      starCount: 540,
-      visualStarCount: 210000,
-      coreMass: 420,
-      gasReserve: 60,
-      dispersion: 0.28,
-      tiltEuler: [0.18, 0, -0.12],
-    });
-    engine.spawnGalaxy({
-      name: 'M49',
-      type: 'elliptical',
-      morphology: 'E_giant',
-      pos: [virgoCenter[0] - 28, virgoCenter[1] - 32, virgoCenter[2] + 18],
-      vel: [0.06, 0.08, -0.05],
-      radius: 29,
-      starCount: 300,
-      visualStarCount: 155000,
-      coreMass: 310,
-      dispersion: 0.26,
-      tiltEuler: [-0.25, 0, 0.3],
-    });
-    engine.spawnGalaxy({
-      name: 'M60',
-      type: 'elliptical',
-      morphology: 'E_giant',
-      pos: [virgoCenter[0] + 34, virgoCenter[1] - 8, virgoCenter[2] - 22],
-      vel: [-0.07, 0.03, 0.06],
-      radius: 25,
-      starCount: 240,
-      visualStarCount: 132000,
-      coreMass: 255,
-      dispersion: 0.26,
-      tiltEuler: [0.35, 0, -0.2],
-    });
-    engine.spawnGalaxy({
-      name: 'M84',
-      type: 'elliptical',
-      morphology: 'E_giant',
-      pos: [virgoCenter[0] - 18, virgoCenter[1] + 12, virgoCenter[2] - 16],
-      vel: [0.09, -0.05, 0.07],
-      radius: 19,
-      starCount: 190,
-      visualStarCount: 105000,
-      coreMass: 195,
-      dispersion: 0.25,
-      tiltEuler: [0.12, 0, 0.4],
-    });
-    engine.spawnGalaxy({
-      name: 'M86',
-      type: 'spiral',
-      morphology: 'S0_lenticular',
-      pos: [virgoCenter[0] - 11, virgoCenter[1] + 18, virgoCenter[2] - 21],
-      vel: [0.12, -0.09, 0.1],
-      radius: 21,
-      starCount: 190,
-      visualStarCount: 102000,
-      coreMass: 190,
-      gasReserve: 40,
-      dispersion: 0.25,
-      tiltEuler: [-0.55, 0, 0.22],
-    });
-    engine.spawnGalaxy({
-      name: 'M58',
-      type: 'spiral',
-      morphology: 'SB_barred',
-      pos: [virgoCenter[0] + 22, virgoCenter[1] + 14, virgoCenter[2] + 16],
-      vel: [-0.06, -0.04, -0.05],
-      radius: 20,
-      starCount: 210,
-      visualStarCount: 92000,
-      coreMass: 160,
-      gasReserve: 175,
-      dispersion: 0.23,
-      tiltEuler: [0.42, 0, -0.35],
-      spiralArms: 2,
-    });
-    engine.spawnGalaxy({
-      name: 'M90',
-      type: 'spiral',
-      morphology: 'SA_grand',
-      pos: [virgoCenter[0] + 14, virgoCenter[1] + 26, virgoCenter[2] - 28],
-      vel: [-0.08, -0.09, 0.06],
-      radius: 22,
-      starCount: 210,
-      visualStarCount: 96000,
-      coreMass: 168,
-      gasReserve: 150,
-      dispersion: 0.23,
-      tiltEuler: [-0.82, 0, 0.28],
-      spiralArms: 2,
-    });
-    engine.spawnGalaxy({
-      name: 'M100',
-      type: 'spiral',
-      morphology: 'SA_grand',
-      pos: [virgoCenter[0] - 32, virgoCenter[1] + 34, virgoCenter[2] + 24],
-      vel: [0.05, -0.06, -0.06],
-      radius: 23,
-      starCount: 230,
-      visualStarCount: 108000,
-      coreMass: 175,
-      gasReserve: 240,
-      dispersion: 0.22,
-      tiltEuler: [0.28, 0, -0.15],
-      spiralArms: 4,
-    });
-
-    // Materialized recognizable Solar System inside the Milky Way Orion arm
-    const sol = engine.addStar({
-      name: 'Sol (태양)',
-      galaxyId: milkyWay.id,
-      groupName: milkyWay.name,
-      stellarComponent: 'disk',
-      pos: [8.4, 0.12, 4.6],
-      vel: [0.06, 0.01, -0.04],
-      spectralClass: 'G',
-      massOverride: 1.0,
-      withPlanets: false,
-    });
+    // 2. Designate Milky Way #001 directly as Sol (태양) in the Orion arm with full Solar System
+    const solPos: [number, number, number] = [8.4, 0.12, 4.6];
+    let sol = milkyWay
+      ? engine.stars.find((s) => s.galaxyId === milkyWay!.id && s.name === `${milkyWay!.name} #001`)
+      : undefined;
+    if (!sol) {
+      sol = engine.addStar({
+        name: 'Sol (태양 · 우리은하 #001)',
+        galaxyId: milkyWay?.id ?? null,
+        groupName: milkyWay?.name ?? 'Milky Way (우리은하)',
+        stellarComponent: 'disk',
+        pos: solPos,
+        vel: [0, 0, 0],
+        spectralClass: 'G',
+        massOverride: 1.0,
+        withPlanets: false,
+      });
+    } else {
+      sol.name = 'Sol (태양 · 우리은하 #001)';
+      sol.stellarComponent = 'disk';
+      sol.x = solPos[0];
+      sol.y = solPos[1];
+      sol.z = solPos[2];
+      sol.vx = 0;
+      sol.vy = 0;
+      sol.vz = 0;
+      sol.trail = [solPos[0], solPos[1], solPos[2]];
+      sol.spectralClass = 'G';
+      sol.stage = 'main_sequence';
+      sol.mass = 1.0;
+      sol.planets = [];
+    }
     sol.temperature = 5778;
     sol.radius = 0.0012;
     sol.baseRadius = 0.0012;
     sol.colorHex = temperatureToColorHex(5778);
     sol.rgbCache = hexToRgbUnit(sol.colorHex);
+    sol.isNewlyFormed = false;
+
+    engine.rebuildIndices();
 
     engine.addPlanet(sol.id, 'rocky', {
       name: 'Mercury (수성)',
@@ -1137,12 +875,67 @@ function loadUniversePresetInternal(
       atmosphereGases: { H2: 52.0, He: 11.0, CH4: 2.8, H2S: 0.12 },
     });
 
-    // Outer Voronoi cosmic web backdrop
-    seedVoronoiZeldovichCosmicWeb(engine, 2400, 320, 3, 245, activeSeed);
+    // 3. Place 50 real nearby stars + all unique 22-constellation stars at real J2000 3D positions around Sol
+    const catalogIdToStarId = new Map<string, string>();
+    for (let i = 0; i < REAL_STARS_CATALOG.length; i += 1) {
+      const sp = REAL_STARS_CATALOG[i];
+      const dir = equatorialToUnitVec(sp.raHours, sp.decDeg);
+      const r = mapStarDistanceLyToScene(sp.distLy, Boolean(sp.isNearby));
+      const px = solPos[0] + dir[0] * r;
+      const py = solPos[1] + dir[1] * r;
+      const pz = solPos[2] + dir[2] * r;
+      const st = engine.addStar({
+        name: sp.name,
+        galaxyId: milkyWay?.id ?? null,
+        groupName: sp.isNearby ? 'Solar Neighborhood' : 'Constellation',
+        stellarComponent: 'disk',
+        pos: [px, py, pz],
+        vel: [0, 0, 0],
+        spectralClass: sp.spectralClass,
+        massOverride: sp.massSun,
+        withPlanets: false,
+      });
+      st.temperature = sp.tempK;
+      st.stage = sp.stage ?? 'main_sequence';
+      if (sp.stage === 'white_dwarf') {
+        st.radius = 0.00032;
+        st.baseRadius = 0.00032;
+      } else if (sp.stage === 'supergiant') {
+        st.radius = 0.0085;
+      } else if (sp.stage === 'red_giant') {
+        st.radius = 0.0042;
+      } else {
+        st.radius = Math.max(0.00045, st.radius * (sp.isNearby ? 1.0 : 1.35));
+      }
+      st.colorHex = temperatureToColorHex(sp.tempK);
+      st.rgbCache = hexToRgbUnit(st.colorHex);
+      st.isNewlyFormed = sp.spectralClass === 'O' || sp.spectralClass === 'B';
+      catalogIdToStarId.set(sp.id, st.id);
+    }
+
+    // 4. Build live constellation edges (12 Zodiac + 10 bright classic constellations)
+    const edges: Array<{ aId: string; bId: string; constellationId: string; nameKo: string }> = [];
+    for (let c = 0; c < REAL_CONSTELLATIONS.length; c += 1) {
+      const con = REAL_CONSTELLATIONS[c];
+      for (let e = 0; e < con.edges.length; e += 1) {
+        const [fromKey, toKey] = con.edges[e];
+        const aId = catalogIdToStarId.get(fromKey);
+        const bId = catalogIdToStarId.get(toKey);
+        if (aId && bId) {
+          edges.push({ aId, bId, constellationId: con.id, nameKo: con.nameKo });
+        }
+      }
+    }
+    engine.constellationEdges = edges;
+    engine.showConstellations = true;
+    engine.constellationsDirty = true;
+
+    // 5. Outer Voronoi cosmic web backdrop pushed cleanly outside the expanded Virgo Supercluster
+    seedVoronoiZeldovichCosmicWeb(engine, 2200, 280, 3, 1320, activeSeed);
     redistributePresetStarsToIMF(engine);
 
-    engine.cameraTarget = [58, 10, 56];
-    engine.cameraDistance = 260;
+    engine.cameraTarget = [28, 12, 16];
+    engine.cameraDistance = 360;
     engine.rebuildIndices();
     engine.rebuildCosmicFilaments();
     engine.initTimelineBaseline();

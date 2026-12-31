@@ -223,6 +223,7 @@ export default function App() {
     inspected: null,
     universeSeed: 421337,
     activePresetId: 'spiral_dwarf_merger',
+    showConstellations: false,
   });
 
   useEffect(() => {
@@ -486,6 +487,14 @@ export default function App() {
     ctrl.emitTelemetryNow();
   }, []);
 
+  const handleToggleConstellations = useCallback(() => {
+    const engine = engineRef.current;
+    if (!engine || engine.activePresetId !== 'virgo_supercluster') return;
+    engine.showConstellations = !engine.showConstellations;
+    engine.constellationsDirty = true;
+    controllerRef.current?.emitTelemetryNow();
+  }, []);
+
   const handleClearUniverse = useCallback(() => {
     const engine = engineRef.current;
     const ctrl = controllerRef.current;
@@ -657,6 +666,22 @@ export default function App() {
     if (!engine) return;
     engine.removePlanet(starId, planetId);
     controllerRef.current?.emitTelemetryNow();
+  }, []);
+
+  const handleRandomizePlanet = useCallback((starId: string, planetId: string) => {
+    const engine = engineRef.current;
+    const ctrl = controllerRef.current;
+    if (!engine || !ctrl) return;
+    const moonCtx = ctrl.getTrackedMoonContext();
+    const wasViewingMoon = Boolean(
+      moonCtx && moonCtx.star.id === starId && moonCtx.planet.id === planetId
+    );
+    const ok = engine.randomizePlanet(starId, planetId);
+    if (!ok) return;
+    if (wasViewingMoon) {
+      ctrl.enterPlanetOrbit(starId, planetId);
+    }
+    ctrl.emitTelemetryNow();
   }, []);
 
   const handleAddMoon = useCallback(
@@ -1786,6 +1811,7 @@ export default function App() {
           onToggleMagneticFieldLines={handleToggleMagneticFieldLines}
           onToggleMagnetotail={handleToggleMagnetotail}
           onToggleAurora={handleToggleAurora}
+          onToggleConstellations={handleToggleConstellations}
         />
       )}
 
@@ -1805,6 +1831,7 @@ export default function App() {
           onSelectPlanet={handleSelectPlanet}
           onAddPlanet={handleAddPlanet}
           onUpdatePlanet={handleUpdatePlanet}
+          onRandomizePlanet={handleRandomizePlanet}
           onRemovePlanet={handleRemovePlanet}
           onAddMoon={handleAddMoon}
           onUpdateMoon={handleUpdateMoon}
@@ -1869,6 +1896,7 @@ export default function App() {
           onScrubEnd={handleScrubEnd}
           showDarkMatter={showDarkMatter}
           onToggleDarkMatter={handleToggleDarkMatter}
+          onToggleConstellations={handleToggleConstellations}
           bloomEnabled={graphicsConfig.bloomEnabled}
           onToggleBloom={handleToggleBloom}
           gravitationalLensing={graphicsConfig.gravitationalLensing}

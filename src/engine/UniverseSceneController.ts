@@ -436,6 +436,11 @@ export class UniverseSceneController {
   private darkMatterGeo!: THREE.BufferGeometry;
   private darkMatterMat!: THREE.LineBasicMaterial;
 
+  // Real-universe preset-exclusive 3D constellation lines
+  private constellationLines!: THREE.LineSegments;
+  private constellationGeo!: THREE.BufferGeometry;
+  private constellationMat!: THREE.LineBasicMaterial;
+
   private detailBundles = new Map<string, StarDetailBundle>();
   private planetPickScratch: THREE.Mesh[] = [];
 
@@ -698,6 +703,7 @@ export class UniverseSceneController {
     this.buildMobileImpostorLayer();
     this.buildFilamentGuides();
     this.buildDarkMatterRings();
+    this.buildConstellationLines();
     this.buildBrushReticle();
     this.buildSelectionRing();
     this.buildPlanetBeaconLayer();
@@ -1076,6 +1082,76 @@ export class UniverseSceneController {
     this.darkMatterLines.frustumCulled = false;
     this.darkMatterLines.visible = false;
     this.scene.add(this.darkMatterLines);
+  }
+
+  private buildConstellationLines(): void {
+    const maxSegments = 512;
+    this.constellationGeo = new THREE.BufferGeometry();
+    const posAttr = new THREE.BufferAttribute(new Float32Array(maxSegments * 2 * 3), 3);
+    posAttr.setUsage(THREE.DynamicDrawUsage);
+    this.constellationGeo.setAttribute('position', posAttr);
+    this.constellationGeo.setDrawRange(0, 0);
+
+    this.constellationMat = new THREE.LineBasicMaterial({
+      color: 0x7dd3fc,
+      transparent: true,
+      opacity: 0.34,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      depthTest: true,
+    });
+    this.constellationLines = new THREE.LineSegments(this.constellationGeo, this.constellationMat);
+    this.constellationLines.frustumCulled = false;
+    this.constellationLines.renderOrder = 3;
+    this.constellationLines.visible = false;
+    this.scene.add(this.constellationLines);
+  }
+
+  private syncConstellationLines(camDist: number): void {
+    const isAllowed =
+      this.engine.activePresetId === 'virgo_supercluster' &&
+      this.engine.showConstellations &&
+      this.engine.constellationEdges.length > 0;
+    if (!isAllowed) {
+      this.constellationLines.visible = false;
+      return;
+    }
+
+    const isSurface = this.engine.planetViewMode === 'planet_surface';
+    const alpha = isSurface
+      ? 0.42
+      : 0.36 * (1.0 - THREE.MathUtils.smoothstep(camDist, 16, 48));
+    if (alpha <= 0.01) {
+      this.constellationLines.visible = false;
+      return;
+    }
+
+    const posAttr = this.constellationGeo.getAttribute('position') as THREE.BufferAttribute;
+    const arr = posAttr.array as Float32Array;
+    const maxPairs = Math.floor(arr.length / 6);
+    const edges = this.engine.constellationEdges;
+    let written = 0;
+
+    for (let i = 0; i < edges.length && written < maxPairs; i += 1) {
+      const e = edges[i];
+      const sa = this.engine.getStarById(e.aId);
+      const sb = this.engine.getStarById(e.bId);
+      if (!sa || !sb) continue;
+      const o = written * 6;
+      arr[o] = sa.x;
+      arr[o + 1] = sa.y;
+      arr[o + 2] = sa.z;
+      arr[o + 3] = sb.x;
+      arr[o + 4] = sb.y;
+      arr[o + 5] = sb.z;
+      written += 1;
+    }
+
+    posAttr.needsUpdate = true;
+    this.constellationGeo.setDrawRange(0, written * 2);
+    this.constellationMat.opacity = alpha;
+    this.constellationLines.visible = written > 0;
+    this.engine.constellationsDirty = false;
   }
 
   private buildBrushReticle(): void {
@@ -4615,6 +4691,9 @@ export class UniverseSceneController {
       this.darkMatterLines.visible = false;
     }
 
+    // 3b. Real-universe preset-exclusive 3D constellation lines
+    this.syncConstellationLines(camDist);
+
     // 4. Close-Range 3D Detail Meshes, Hero Planet & Planet Edit Highlight
     this.syncCloseRangeStarDetails(camDist, elapsedSec);
 
@@ -7317,6 +7396,8 @@ export class UniverseSceneController {
     this.filamentMat.dispose();
     this.darkMatterGeo.dispose();
     this.darkMatterMat.dispose();
+    this.constellationGeo.dispose();
+    this.constellationMat.dispose();
 
     if (this.auditTimerHandle !== null) {
       window.clearTimeout(this.auditTimerHandle);
