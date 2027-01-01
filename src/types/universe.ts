@@ -194,6 +194,7 @@ export interface MoonOrbit {
   axialSpinAngle?: number;
   axialRotationPeriodHours?: number;
   tidallyLocked?: boolean;
+  rocheDisruption?: number; // 0..1 tidal disruption progress inside Roche limit
 }
 
 export interface PlanetOrbit {
@@ -220,6 +221,8 @@ export interface PlanetOrbit {
   magneticFieldStrengthGauss?: number;
   magneticTiltDeg?: number;
   moons?: MoonOrbit[];
+  rocheDisruption?: number; // 0..1 tidal disruption progress inside host star Roche limit
+  ringOpacityBoost?: number; // 0..1 extra ring density accumulated from disrupted moons
 }
 
 export interface StarEntity {
@@ -260,6 +263,9 @@ export interface StarEntity {
   binaryOrbitSpeed?: number;
   binaryInclination?: number;
   binaryEccentricity?: number;
+  debrisRingIntensity?: number; // 0..1 ring formed from tidally disrupted planets
+  debrisRingRadius?: number; // scene units
+  debrisRingColor?: string;
 }
 
 export type GalaxyMergerStage = 'none' | 'encounter' | 'inspiraling' | 'coalescing';

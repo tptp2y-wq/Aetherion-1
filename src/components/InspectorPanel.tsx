@@ -12,12 +12,14 @@ import {
   Globe,
   LogOut,
   Magnet,
+  Moon,
   Orbit,
   Plus,
   Save,
   Search,
   Shuffle,
   Sparkles,
+  Sun,
   Trash2,
   X,
   ZoomIn,
@@ -49,6 +51,7 @@ import {
   buildMoonAsVirtualPlanet,
   computeMoonKeplerAngularSpeed,
   computeRocheLimitRp,
+  computeStarRocheLimitScene,
   MAX_MOON_ANGULAR_SPEED,
   MAX_MOON_RADIUS_RP,
   MAX_MOON_SEMI_MAJOR_RP,
@@ -126,6 +129,12 @@ interface InspectorPanelProps {
   onEnterPlanetSurface: (starId: string, planetId: string) => void;
   onEnterMoonOrbit?: (starId: string, planetId: string, moonId: string) => void;
   onEnterMoonSurface?: (starId: string, planetId: string, moonId: string) => void;
+  onAlignEclipse?: (
+    starId: string,
+    planetId: string,
+    mode: 'solar' | 'lunar',
+    moonId?: string
+  ) => void;
   onExitPlanetView: () => void;
   onUpdateStar: (id: string, patch: StarUpdatePatch) => void;
   onUpdateGalaxy: (id: string, patch: GalaxyUpdatePatch) => void;
@@ -217,7 +226,43 @@ function sliderToSignedAsinh(t: number, maxAbs: number, knee: number): number {
   const norm = Math.max(-1, Math.min(1, (t - 0.5) * 2));
   const maxS = Math.asinh(maxAbs / knee);
   const val = knee * Math.sinh(norm * maxS);
-  return Math.abs(val) < 0.004 ? 0 : val;
+  return Math.abs(val) < 0.00005 ? 0 : val;
+}
+
+function formatOrbitPeriodText(omega: number, inOrbitOrSurface: boolean): string {
+  const absW = Math.abs(omega);
+  if (!Number.isFinite(absW) || absW < 1e-7) return '정지';
+  const dir = omega < 0 ? ' (역행)' : '';
+  if (inOrbitOrSurface) {
+    const periodYears = (Math.PI * 2) / (absW * 6.0);
+    const periodDays = periodYears * 365.25;
+    if (periodDays < 1) {
+      return `${(periodDays * 24).toFixed(periodDays * 24 < 10 ? 2 : 1)}시간${dir}`;
+    }
+    if (periodYears < 1) {
+      return `${periodDays.toFixed(periodDays < 10 ? 2 : 1)}일${dir}`;
+    }
+    if (periodYears < 100) {
+      return `${periodYears.toFixed(2)}년${dir}`;
+    }
+    return `${Math.round(periodYears).toLocaleString()}년${dir}`;
+  }
+  const periodSec = (Math.PI * 2) / absW;
+  if (periodSec < 60) {
+    return `${periodSec.toFixed(periodSec < 10 ? 2 : 1)}초${dir}`;
+  }
+  if (periodSec < 3600) {
+    const mins = Math.floor(periodSec / 60);
+    const secs = Math.round(periodSec % 60);
+    return `${mins}분${secs > 0 ? ` ${secs}초` : ''}${dir}`;
+  }
+  if (periodSec < 86400) {
+    return `${(periodSec / 3600).toFixed(2)}시간${dir}`;
+  }
+  if (periodSec < 86400 * 365.25) {
+    return `${(periodSec / 86400).toFixed(2)}일${dir}`;
+  }
+  return `${(periodSec / (86400 * 365.25)).toFixed(2)}년${dir}`;
 }
 
 function formatLumShort(lum: number): string {
@@ -302,7 +347,9 @@ const CompactNumberInput: React.FC<CompactNumberInputProps> = ({
           }
         }}
         aria-label={ariaLabel}
-        className="w-[72px] px-1.5 py-0.5 rounded bg-slate-950 border border-slate-800 focus:border-sky-500 text-right font-mono-tabular text-[11px] text-slate-100 disabled:opacity-50 focus:outline-none"
+        className={`${
+          decimals >= 4 ? 'w-[88px]' : 'w-[72px]'
+        } px-1.5 py-0.5 rounded bg-slate-950 border border-slate-800 focus:border-sky-500 text-right font-mono-tabular text-[11px] text-slate-100 disabled:opacity-50 focus:outline-none`}
       />
       <span className="text-[10px] text-slate-400 font-mono-tabular min-w-[22px]">
         {unit}
@@ -334,6 +381,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   onEnterPlanetSurface,
   onEnterMoonOrbit,
   onEnterMoonSurface,
+  onAlignEclipse,
   onExitPlanetView,
   onUpdateStar,
   onUpdateGalaxy,
@@ -1429,6 +1477,44 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                       }
                       className="cosmos-slider w-full"
                     />
+                    {(() => {
+                      const sRoche = computeStarRocheLimitScene(
+                        {
+                          radius: inspected.radius,
+                          mass: inspected.mass,
+                          stage: inspected.stage,
+                        },
+                        activePlanet
+                      );
+                      const pRd = activePlanet.rocheDisruption ?? 0;
+                      if (sRoche.status === 'safe' && pRd <= 0.005) return null;
+                      const cardCls =
+                        sRoche.status === 'danger'
+                          ? 'border-rose-500/60 bg-rose-950/35 text-rose-200'
+                          : 'border-amber-500/50 bg-amber-950/30 text-amber-200';
+                      return (
+                        <div className={`mt-1.5 p-2 rounded border text-[10px] space-y-1 ${cardCls}`}>
+                          <div className="flex items-center justify-between font-semibold">
+                            <span>{sRoche.label}</span>
+                            <span className="font-mono-tabular">
+                              {Math.round(pRd * 100)}%
+                            </span>
+                          </div>
+                          <div className="w-full h-1.5 rounded-full bg-slate-950/80 overflow-hidden">
+                            <div
+                              className={`h-full transition-all ${
+                                sRoche.status === 'danger' ? 'bg-rose-400' : 'bg-amber-400'
+                              }`}
+                              style={{ width: `${Math.min(100, Math.round(pRd * 100))}%` }}
+                            />
+                          </div>
+                          <div className="opacity-90 font-mono-tabular">
+                            강체 {(sRoche.rigidAuScene / SCENE_UNITS_PER_AU).toFixed(2)} AU · 유체{' '}
+                            {(sRoche.fluidAuScene / SCENE_UNITS_PER_AU).toFixed(2)} AU (100% 시 항성 파편 고리화)
+                          </div>
+                        </div>
+                      );
+                    })()}
                   </div>
 
                   {/* 2. Planet Radius (Log Slider + Earth Radii Numeric Input) */}
@@ -1655,12 +1741,19 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                       </div>
                       <CompactNumberInput
                         value={activePlanet.angularSpeed}
-                        decimals={Math.abs(activePlanet.angularSpeed) < 0.2 ? 3 : 2}
+                        decimals={
+                          Math.abs(activePlanet.angularSpeed) > 0 &&
+                          Math.abs(activePlanet.angularSpeed) < 0.01
+                            ? 6
+                            : Math.abs(activePlanet.angularSpeed) < 1
+                            ? 5
+                            : 4
+                        }
                         min={MIN_PLANET_ANGULAR_SPEED}
                         max={MAX_PLANET_ANGULAR_SPEED}
-                        step={0.01}
-                        unit="rad/u"
-                        ariaLabel="공전 각속도"
+                        step={0.0001}
+                        unit="rad/s"
+                        ariaLabel="공전 각속도 (rad/s)"
                         onCommit={(spdVal) =>
                           onUpdatePlanet(inspected.id, activePlanet.id, {
                             angularSpeed: spdVal,
@@ -1689,6 +1782,18 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                       }
                       className="cosmos-slider w-full"
                     />
+                    <div className="mt-0.5 flex items-center justify-between text-[10px] text-slate-400 font-mono-tabular">
+                      <span>1회전 시간</span>
+                      <span className="text-sky-300">
+                        {formatOrbitPeriodText(
+                          activePlanet.angularSpeed,
+                          planetViewMode !== 'none'
+                        )}{' '}
+                        <span className="text-slate-500 font-sans">
+                          ({planetViewMode !== 'none' ? '궤도·지표 시뮬 기준' : '1배속 기준'})
+                        </span>
+                      </span>
+                    </div>
                   </div>
 
                   <div>
@@ -2208,7 +2313,69 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                                         </button>
                                       )}
                                     </div>
+                                    {(activeMoon.rocheDisruption ?? 0) > 0.005 && (
+                                      <div className="pt-1 space-y-0.5">
+                                        <div className="flex items-center justify-between text-[10px]">
+                                          <span>조석 파괴 진행 (100% 시 고리 전환)</span>
+                                          <span className="font-mono-tabular font-semibold">
+                                            {Math.round((activeMoon.rocheDisruption ?? 0) * 100)}%
+                                          </span>
+                                        </div>
+                                        <div className="w-full h-1.5 rounded-full bg-slate-950/80 overflow-hidden">
+                                          <div
+                                            className={`h-full transition-all ${
+                                              mRoche.status === 'danger'
+                                                ? 'bg-rose-400'
+                                                : 'bg-amber-400'
+                                            }`}
+                                            style={{
+                                              width: `${Math.min(
+                                                100,
+                                                Math.round((activeMoon.rocheDisruption ?? 0) * 100)
+                                              )}%`,
+                                            }}
+                                          />
+                                        </div>
+                                      </div>
+                                    )}
                                   </div>
+
+                                  {onAlignEclipse && (
+                                    <div className="grid grid-cols-2 gap-1.5">
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          onAlignEclipse(
+                                            inspected.id,
+                                            activePlanet.id,
+                                            'solar',
+                                            activeMoon.id
+                                          )
+                                        }
+                                        title="카메라 유지 상태로 이 위성을 일식(0°) 위치에 정렬"
+                                        className="py-1 px-2 rounded-lg text-[10px] font-semibold bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/45 text-amber-200 flex items-center justify-center gap-1 cursor-pointer"
+                                      >
+                                        <Sun className="w-3 h-3" />
+                                        <span>일식 보기</span>
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          onAlignEclipse(
+                                            inspected.id,
+                                            activePlanet.id,
+                                            'lunar',
+                                            activeMoon.id
+                                          )
+                                        }
+                                        title="카메라 유지 상태로 이 위성을 월식(180°) 위치에 정렬"
+                                        className="py-1 px-2 rounded-lg text-[10px] font-semibold bg-rose-500/15 hover:bg-rose-500/25 border border-rose-400/45 text-rose-200 flex items-center justify-center gap-1 cursor-pointer"
+                                      >
+                                        <Moon className="w-3 h-3" />
+                                        <span>월식 보기</span>
+                                      </button>
+                                    </div>
+                                  )}
 
                                   {/* Moon Type */}
                                   <div className="grid grid-cols-5 gap-1">
@@ -2313,9 +2480,9 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                                     </div>
 
                                     <div>
-                                      <div className="flex items-center justify-between text-[10px] mb-0.5">
-                                        <span className="text-slate-400">공전 각속도 (음수: 역행)</span>
+                                      <div className="flex flex-wrap items-center justify-between gap-1 text-[10px] mb-0.5">
                                         <div className="flex items-center gap-1.5">
+                                          <span className="text-slate-400">공전 속도</span>
                                           <button
                                             type="button"
                                             onClick={() =>
@@ -2335,16 +2502,37 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                                           >
                                             케플러 자동
                                           </button>
-                                          <span className="font-mono-tabular text-slate-200">
-                                            {activeMoon.angularSpeed.toFixed(1)} rad/yr
-                                          </span>
                                         </div>
+                                        <CompactNumberInput
+                                          value={activeMoon.angularSpeed}
+                                          decimals={
+                                            Math.abs(activeMoon.angularSpeed) > 0 &&
+                                            Math.abs(activeMoon.angularSpeed) < 0.01
+                                              ? 6
+                                              : Math.abs(activeMoon.angularSpeed) < 1
+                                              ? 5
+                                              : 4
+                                          }
+                                          min={MIN_MOON_ANGULAR_SPEED}
+                                          max={MAX_MOON_ANGULAR_SPEED}
+                                          step={0.0001}
+                                          unit="rad/s"
+                                          ariaLabel="위성 공전 각속도 (rad/s)"
+                                          onCommit={(spdVal) =>
+                                            onUpdateMoon(
+                                              inspected.id,
+                                              activePlanet.id,
+                                              activeMoon.id,
+                                              { angularSpeed: spdVal }
+                                            )
+                                          }
+                                        />
                                       </div>
                                       <input
                                         type="range"
                                         min={Math.max(-45, MIN_MOON_ANGULAR_SPEED)}
                                         max={Math.min(45, MAX_MOON_ANGULAR_SPEED)}
-                                        step={0.2}
+                                        step={0.01}
                                         value={Math.max(-45, Math.min(45, activeMoon.angularSpeed))}
                                         onChange={(e) =>
                                           onUpdateMoon(
@@ -2356,6 +2544,15 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                                         }
                                         className="cosmos-slider w-full"
                                       />
+                                      <div className="mt-0.5 flex items-center justify-between text-[10px] text-slate-400 font-mono-tabular">
+                                        <span>1회전 시간</span>
+                                        <span className="text-sky-300">
+                                          {formatOrbitPeriodText(
+                                            activeMoon.angularSpeed,
+                                            planetViewMode !== 'none'
+                                          )}
+                                        </span>
+                                      </div>
                                     </div>
                                   </div>
 

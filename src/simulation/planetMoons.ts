@@ -3,7 +3,7 @@ import { getDefaultAtmosphereForPlanet } from './planetAtmosphere';
 import { getDefaultMineralsForPlanet, resolvePlanetBaseColorHex } from './planetMinerals';
 import { PLANET_TYPE_PRESETS } from './universeConstants';
 
-export const MIN_MOON_SEMI_MAJOR_RP = 1.35;
+export const MIN_MOON_SEMI_MAJOR_RP = 1.15;
 export const MAX_MOON_SEMI_MAJOR_RP = 28.0;
 export const MIN_MOON_RADIUS_RP = 0.04;
 export const MAX_MOON_RADIUS_RP = 0.52;
@@ -145,6 +145,65 @@ export function computeRocheLimitRp(
   return { rigidRp, fluidRp, safeMinRp, status, label };
 }
 
+export interface StarRocheLimitInfo {
+  rigidAuScene: number;
+  fluidAuScene: number;
+  status: 'safe' | 'caution' | 'danger';
+  label: string;
+}
+
+/**
+ * Computes rigid & fluid Roche limits (in scene units) for a planet orbiting a host star.
+ * Uses visual-calibrated stellar radius so players can actively observe planets crossing
+ * the star's Roche zone (especially near giants, supergiants, and close-in orbits).
+ */
+export function computeStarRocheLimitScene(
+  star: { radius?: number; mass?: number; stage?: string },
+  planet: Pick<PlanetOrbit, 'planetType' | 'semiMajorAxis'>
+): StarRocheLimitInfo {
+  const starR = Math.max(0.0005, star.radius ?? 0.0025);
+  const rhoPlanet = estimatePlanetDensityGcm3(planet.planetType ?? 'rocky');
+  // Base density factor: fluffy gas giants tear apart further out than dense rocky planets
+  const typeFactor =
+    planet.planetType === 'gas_giant'
+      ? 1.55
+      : planet.planetType === 'ice_giant'
+      ? 1.38
+      : Math.cbrt(5.51 / Math.max(1.0, rhoPlanet)) * 0.95;
+  const stageScale =
+    star.stage === 'red_giant' || star.stage === 'supergiant'
+      ? 1.65
+      : star.stage === 'black_hole'
+      ? 2.4
+      : star.stage === 'neutron_star' || star.stage === 'white_dwarf'
+      ? 1.9
+      : 1.0;
+
+  // In scene units, SCENE_UNITS_PER_AU = 0.008 and MIN_PLANET_SEMI_MAJOR = 0.0016 (0.20 AU).
+  // Keep Sun-like main-sequence stars safe for Mercury (0.39 AU) & Earth (1.0 AU),
+  // while allowing planets dragged below ~0.28–0.34 AU (or orbiting giants/supergiants) to disrupt.
+  const massFactor = Math.cbrt(Math.max(0.2, Math.min(25, star.mass ?? 1.0)));
+  const baseDanger = 0.00165; // ~0.206 AU baseline for 1 M_sun rocky planet
+  const rigidAuScene = Number(
+    Math.min(
+      0.012,
+      Math.max(0.00135, baseDanger * (0.85 + 0.15 * typeFactor) * stageScale * (0.82 + 0.18 * massFactor))
+    ).toFixed(5)
+  );
+  const fluidAuScene = Number(Math.min(0.018, rigidAuScene * 1.38).toFixed(5));
+
+  let status: StarRocheLimitInfo['status'] = 'safe';
+  let label = '안정 궤도';
+  if (planet.semiMajorAxis < rigidAuScene) {
+    status = 'danger';
+    label = '항성 강체 로슈 한계 미만 (파쇄 진행)';
+  } else if (planet.semiMajorAxis < fluidAuScene) {
+    status = 'caution';
+    label = '항성 유체 로슈 한계 내부 (조석 균열 주의)';
+  }
+  return { rigidAuScene, fluidAuScene, status, label };
+}
+
 /**
  * Scaled Keplerian angular speed (rad/yr) around host planet.
  * Visually paced so moons orbit noticeably faster than their host planet's year.
@@ -156,7 +215,7 @@ export function computeMoonKeplerAngularSpeed(
   const massEarth = estimatePlanetMassEarths(planet);
   const safeA = Math.max(1.2, semiMajorAxisRp);
   const raw = 2.2 * Math.sqrt(massEarth / Math.pow(safeA / 3.8, 3));
-  return Number(Math.max(0.45, Math.min(85.0, raw)).toFixed(3));
+  return Number(Math.max(0.0001, Math.min(85.0, raw)).toFixed(4));
 }
 
 export function resolveMoonBaseColorHex(moon: MoonOrbit): string {

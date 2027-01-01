@@ -133,6 +133,8 @@ interface StarDetailBundle {
   supernovaMesh?: THREE.Mesh;
   supernovaMaterial?: THREE.ShaderMaterial;
   binaryOrbitLoop?: THREE.LineLoop;
+  starDebrisRing?: THREE.Mesh;
+  starDebrisRingMat?: THREE.MeshBasicMaterial;
   stage: StarEntity['stage'];
 }
 
@@ -501,6 +503,14 @@ export class UniverseSceneController {
   private heroMoonSphereGeo!: THREE.SphereGeometry;
   private heroMoonCloudGeo!: THREE.SphereGeometry;
   private heroMoonRigs: HeroMoonRig[] = [];
+  private heroDebrisGeo!: THREE.BufferGeometry;
+  private heroDebrisMat!: THREE.PointsMaterial;
+  private heroDebrisPoints!: THREE.Points;
+  private heroDebrisPos!: Float32Array;
+  private heroDebrisCol!: Float32Array;
+  private heroHostStarDebrisGeo!: THREE.RingGeometry;
+  private heroHostStarDebrisMat!: THREE.MeshBasicMaterial;
+  private heroHostStarDebrisMesh!: THREE.Mesh;
 
   // Planetary Magnetosphere & Polar Aurora (planet_orbit ONLY)
   private heroMagRoot = new THREE.Group();
@@ -1272,9 +1282,54 @@ export class UniverseSceneController {
     this.heroHostStarCorona = new THREE.Sprite(this.heroHostStarCoronaMat);
     this.heroHostStarCorona.frustumCulled = false;
     this.heroHostStarCorona.renderOrder = -1;
-    this.heroHostStarGroup.add(this.heroHostStarMesh, this.heroHostStarCorona);
+    this.heroHostStarDebrisGeo = new THREE.RingGeometry(1.45, 2.85, 72);
+    this.heroHostStarDebrisMat = new THREE.MeshBasicMaterial({
+      color: 0xf2a86f,
+      transparent: true,
+      opacity: 0.45,
+      side: THREE.DoubleSide,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    this.heroHostStarDebrisMesh = new THREE.Mesh(
+      this.heroHostStarDebrisGeo,
+      this.heroHostStarDebrisMat
+    );
+    this.heroHostStarDebrisMesh.rotation.x = Math.PI * 0.48;
+    this.heroHostStarDebrisMesh.frustumCulled = false;
+    this.heroHostStarDebrisMesh.visible = false;
+    this.heroHostStarDebrisMesh.renderOrder = -1;
+
+    this.heroHostStarGroup.add(
+      this.heroHostStarMesh,
+      this.heroHostStarCorona,
+      this.heroHostStarDebrisMesh
+    );
     this.heroHostStarGroup.visible = false;
     this.heroScene.add(this.heroHostStarGroup);
+
+    // Reusable orbital tidal-disruption debris particle stream (moons & planets inside Roche limit)
+    const debrisCount = 220;
+    this.heroDebrisPos = new Float32Array(debrisCount * 3);
+    this.heroDebrisCol = new Float32Array(debrisCount * 3);
+    this.heroDebrisGeo = new THREE.BufferGeometry();
+    this.heroDebrisGeo.setAttribute('position', new THREE.BufferAttribute(this.heroDebrisPos, 3));
+    this.heroDebrisGeo.setAttribute('color', new THREE.BufferAttribute(this.heroDebrisCol, 3));
+    this.heroDebrisMat = new THREE.PointsMaterial({
+      map: this.glowTexture,
+      size: 0.11,
+      transparent: true,
+      opacity: 0.85,
+      vertexColors: true,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      sizeAttenuation: true,
+    });
+    this.heroDebrisPoints = new THREE.Points(this.heroDebrisGeo, this.heroDebrisMat);
+    this.heroDebrisPoints.frustumCulled = false;
+    this.heroDebrisPoints.visible = false;
+    this.heroDebrisPoints.renderOrder = 5;
+    this.heroScene.add(this.heroDebrisPoints);
 
     // Surface-mode procedural GLSL organic solar corona & atmospheric glow (billboarded over sky dome, occluded by terrain/moons/host planet)
     this.heroSolarCoronaGeo = new THREE.PlaneGeometry(1, 1);
@@ -5467,6 +5522,14 @@ export class UniverseSceneController {
       starDiskRadius1 *
         (this.graphicsConfig.bloomEnabled ? (inSurface ? 7.4 : 5.8) : inSurface ? 5.6 : 4.2)
     );
+    const starDebrisInt = star.debrisRingIntensity ?? 0;
+    this.heroHostStarDebrisMesh.visible = starDebrisInt > 0.01;
+    if (starDebrisInt > 0.01) {
+      this.heroHostStarDebrisMesh.scale.setScalar(starDiskRadius1 * (1.25 + starDebrisInt * 0.45));
+      this.heroHostStarDebrisMesh.rotation.z = elapsedSec * 0.03;
+      this.heroHostStarDebrisMat.color.set(star.debrisRingColor || '#e2a36e');
+      this.heroHostStarDebrisMat.opacity = Math.min(0.68, 0.2 + starDebrisInt * 0.48) * (inSurface ? 0.55 + 0.45 * hpTrans : 1.0);
+    }
 
     this.heroSolarCoronaMesh.visible = inSurface && star.stage !== 'black_hole';
     this.heroSolarCoronaMesh.position.copy(this.heroHostStarGroup.position);
@@ -5533,7 +5596,17 @@ export class UniverseSceneController {
     // Align planet, clouds, and equatorial rings cleanly onto the tilted rotational axis
     this.heroPlanetTiltPivot.rotation.set(0, 0, -axialTiltRad);
 
-    this.heroTerrainMesh.scale.setScalar(1.0);
+    const activeRocheRd = THREE.MathUtils.clamp(
+      trackedMoon ? trackedMoon.rocheDisruption ?? 0 : hostPlanet.rocheDisruption ?? 0,
+      0,
+      1
+    );
+    const activeRdScale = 1.0 - activeRocheRd * 0.54;
+    this.heroTerrainMesh.scale.set(
+      activeRdScale * (1.0 + activeRocheRd * 0.14),
+      activeRdScale * (1.0 - activeRocheRd * 0.08),
+      activeRdScale * (1.0 - activeRocheRd * 0.06)
+    );
     this.heroTerrainMesh.rotation.y = spin;
     const tUni = this.heroTerrainMat.uniforms;
     tUni.uTime.value = elapsedSec;
@@ -5568,9 +5641,12 @@ export class UniverseSceneController {
     tUni.uCloudShadowEnabled.value = inSurface ? 0.65 : 1.0;
     tUni.uSeasonShiftNorth.value = atmo.seasonShiftNorth;
     tUni.uSeasonalTempDelta.value = atmo.seasonalTempDeltaK;
+    if (tUni.uRocheDisruption) {
+      tUni.uRocheDisruption.value = activeRocheRd;
+    }
 
     this.heroCloudMesh.visible = atmo.cloudDensity > 0.015 && atmo.totalPressureBar > 0.002;
-    this.heroCloudMesh.scale.setScalar(inSurface ? 1.032 : 1.012);
+    this.heroCloudMesh.scale.setScalar((inSurface ? 1.032 : 1.012) * activeRdScale);
     this.heroCloudMesh.rotation.y = cloudRotY;
     const cUni = this.heroCloudMat.uniforms;
     cUni.uTime.value = elapsedSec;
@@ -5654,7 +5730,7 @@ export class UniverseSceneController {
       rUni.uPreset.value = rSpec.code;
       rUni.uColorInner.value.set(rSpec.colorInner);
       rUni.uColorOuter.value.set(rSpec.colorOuter);
-      rUni.uOpacity.value = rSpec.opacity;
+      rUni.uOpacity.value = Math.min(0.98, rSpec.opacity + (planet.ringOpacityBoost ?? 0) * 0.34);
       rUni.uScatterGain.value = rSpec.scatterGain;
       rUni.uSunDir.value.copy(_sunDir);
       rUni.uSunColor.value.set(effectiveSunHex);
@@ -5839,7 +5915,7 @@ export class UniverseSceneController {
         hprU.uPreset.value = rSpec.code;
         hprU.uColorInner.value.set(rSpec.colorInner);
         hprU.uColorOuter.value.set(rSpec.colorOuter);
-        hprU.uOpacity.value = rSpec.opacity;
+        hprU.uOpacity.value = Math.min(0.98, rSpec.opacity + (hostPlanet.ringOpacityBoost ?? 0) * 0.34);
         hprU.uScatterGain.value = rSpec.scatterGain;
         hprU.uSunDir.value.copy(_sunDir);
         hprU.uSunColor.value.set(effectiveSunHex);
@@ -5909,14 +5985,20 @@ export class UniverseSceneController {
         const mSeed = ((hashString32(sib.id) % 997) + 1) * 0.17;
         const mSpin = sib.tidallyLocked ? Math.atan2(-smz, -smx) : sib.axialSpinAngle ?? 0;
 
+        const sibRd = THREE.MathUtils.clamp(sib.rocheDisruption ?? 0, 0, 1);
+        const sibDrawScale = drawScale * (1.0 - sibRd * 0.54);
         rig.group.visible = true;
         rig.group.position.set(drawX, drawY, drawZ);
-        rig.group.scale.setScalar(drawScale);
+        rig.group.scale.set(
+          sibDrawScale * (1.0 + sibRd * 0.16),
+          sibDrawScale * (1.0 - sibRd * 0.08),
+          sibDrawScale * (1.0 - sibRd * 0.06)
+        );
         rig.terrainMesh.rotation.y = mSpin;
 
-        const mCamX = (localCamX - drawX) / Math.max(1e-5, drawScale);
-        const mCamY = (localCamY - drawY) / Math.max(1e-5, drawScale);
-        const mCamZ = (localCamZ - drawZ) / Math.max(1e-5, drawScale);
+        const mCamX = (localCamX - drawX) / Math.max(1e-5, sibDrawScale);
+        const mCamY = (localCamY - drawY) / Math.max(1e-5, sibDrawScale);
+        const mCamZ = (localCamZ - drawZ) / Math.max(1e-5, sibDrawScale);
 
         const mtU = rig.terrainMat.uniforms;
         mtU.uTime.value = elapsedSec;
@@ -5953,6 +6035,9 @@ export class UniverseSceneController {
         mtU.uSeasonalTempDelta.value = 0.0;
         mtU.uEclipseDim.value = 1.0;
         mtU.uLunarEclipse.value = lunarEclipse;
+        if (mtU.uRocheDisruption) {
+          mtU.uRocheDisruption.value = sibRd;
+        }
 
         const hasMoonClouds = mAtmo.cloudDensity > 0.015 && mAtmo.totalPressureBar > 0.002;
         rig.cloudMesh.visible = hasMoonClouds;
@@ -6103,14 +6188,20 @@ export class UniverseSceneController {
           ? Math.atan2(-mz, -mx)
           : moon.axialSpinAngle ?? 0;
 
+        const moonRd = THREE.MathUtils.clamp(moon.rocheDisruption ?? 0, 0, 1);
+        const moonDrawScale = drawScale * (1.0 - moonRd * 0.54);
         rig.group.visible = true;
         rig.group.position.set(drawX, drawY, drawZ);
-        rig.group.scale.setScalar(drawScale);
+        rig.group.scale.set(
+          moonDrawScale * (1.0 + moonRd * 0.16),
+          moonDrawScale * (1.0 - moonRd * 0.08),
+          moonDrawScale * (1.0 - moonRd * 0.06)
+        );
         rig.terrainMesh.rotation.y = mSpin;
 
-        const mCamX = (localCamX - drawX) / Math.max(1e-5, drawScale);
-        const mCamY = (localCamY - drawY) / Math.max(1e-5, drawScale);
-        const mCamZ = (localCamZ - drawZ) / Math.max(1e-5, drawScale);
+        const mCamX = (localCamX - drawX) / Math.max(1e-5, moonDrawScale);
+        const mCamY = (localCamY - drawY) / Math.max(1e-5, moonDrawScale);
+        const mCamZ = (localCamZ - drawZ) / Math.max(1e-5, moonDrawScale);
 
         const mtU = rig.terrainMat.uniforms;
         mtU.uTime.value = elapsedSec;
@@ -6147,6 +6238,9 @@ export class UniverseSceneController {
         mtU.uSeasonalTempDelta.value = 0.0;
         mtU.uEclipseDim.value = 1.0;
         mtU.uLunarEclipse.value = lunarEclipse;
+        if (mtU.uRocheDisruption) {
+          mtU.uRocheDisruption.value = moonRd;
+        }
 
         const hasMoonClouds = mAtmo.cloudDensity > 0.015 && mAtmo.totalPressureBar > 0.002;
         rig.cloudMesh.visible = hasMoonClouds;
@@ -6233,6 +6327,83 @@ export class UniverseSceneController {
       this.heroSolarCoronaMat.uniforms.uOpacity.value = THREE.MathUtils.clamp(coronaAlpha, 0, 1);
     } else {
       this.heroSolarCoronaMesh.visible = false;
+    }
+
+    // Update orbital tidal-disruption debris particle stream around disrupting moons or active body
+    {
+      let debrisSource: {
+        rd: number;
+        axis: number;
+        angle: number;
+        inc: number;
+        isSelf: boolean;
+        colorHex: string;
+      } | null = null;
+
+      if (!trackedMoon) {
+        for (let mIdx = 0; mIdx < moons.length; mIdx += 1) {
+          const m = moons[mIdx];
+          const mRd = m.rocheDisruption ?? 0;
+          if (mRd > 0.02 && (!debrisSource || mRd > debrisSource.rd)) {
+            debrisSource = {
+              rd: mRd,
+              axis: m.semiMajorAxis,
+              angle: m.angle,
+              inc: m.inclination,
+              isSelf: false,
+              colorHex: resolveMoonBaseColorHex(m),
+            };
+          }
+        }
+      }
+      if (!debrisSource && activeRocheRd > 0.02) {
+        debrisSource = {
+          rd: activeRocheRd,
+          axis: 1.55 + activeRocheRd * 0.65,
+          angle: elapsedSec * 0.35,
+          inc: 0.06,
+          isSelf: true,
+          colorHex: effectiveBaseColor,
+        };
+      }
+
+      if (debrisSource && !inSurface) {
+        this.heroDebrisPoints.visible = true;
+        const posArr = this.heroDebrisPos;
+        const colArr = this.heroDebrisCol;
+        const count = posArr.length / 3;
+        const baseC = new THREE.Color(debrisSource.colorHex);
+        const moltenC = new THREE.Color(0xff7a2f);
+        const rd = THREE.MathUtils.clamp(debrisSource.rd, 0, 1);
+        const arcSpan = 0.45 + rd * Math.PI * 1.95; // gradually stretches into full ring!
+        const sinInc = Math.sin(debrisSource.inc);
+        const rCenter = debrisSource.axis;
+
+        for (let i = 0; i < count; i += 1) {
+          const h1 = ((i * 2654435761) >>> 0) / 4294967296;
+          const h2 = (((i + 7919) * 1597334677) >>> 0) / 4294967296;
+          const h3 = (((i + 104729) * 2246822519) >>> 0) / 4294967296;
+          const offset = (h1 - 0.5) * arcSpan + Math.sin(elapsedSec * 0.4 + h2 * 6.28) * 0.03;
+          const a = debrisSource.angle + offset;
+          const rSpread = (h2 - 0.5) * (0.14 + rd * 0.55);
+          const r = Math.max(1.12, rCenter + rSpread);
+          const ySpread = (h3 - 0.5) * (0.04 + (1.0 - rd) * 0.08);
+          posArr[i * 3] = Math.cos(a) * r;
+          posArr[i * 3 + 1] = Math.sin(a) * r * sinInc + ySpread;
+          posArr[i * 3 + 2] = Math.sin(a) * r;
+
+          const heat = Math.max(0, 1.0 - Math.abs(h1 - 0.5) * 3.0) * (0.35 + rd * 0.65);
+          colArr[i * 3] = THREE.MathUtils.lerp(baseC.r, moltenC.r, heat);
+          colArr[i * 3 + 1] = THREE.MathUtils.lerp(baseC.g, moltenC.g, heat);
+          colArr[i * 3 + 2] = THREE.MathUtils.lerp(baseC.b, moltenC.b, heat);
+        }
+        (this.heroDebrisGeo.getAttribute('position') as THREE.BufferAttribute).needsUpdate = true;
+        (this.heroDebrisGeo.getAttribute('color') as THREE.BufferAttribute).needsUpdate = true;
+        this.heroDebrisMat.opacity = Math.min(0.95, 0.28 + rd * 0.72);
+        this.heroDebrisMat.size = debrisSource.isSelf ? 0.075 : 0.095 + rd * 0.05;
+      } else {
+        this.heroDebrisPoints.visible = false;
+      }
     }
 
     // Update Magnetosphere & Composition-Driven Polar Aurora (STRICTLY planet_orbit of a planet ONLY)
@@ -6904,6 +7075,17 @@ export class UniverseSceneController {
           bundle.supernovaMesh.visible = false;
         }
 
+        if (bundle.starDebrisRing && bundle.starDebrisRingMat) {
+          const dInt = s.debrisRingIntensity ?? 0;
+          bundle.starDebrisRing.visible = dInt > 0.01;
+          if (dInt > 0.01) {
+            bundle.starDebrisRing.rotation.z = elapsedSec * 0.035;
+            bundle.starDebrisRingMat.color.set(s.debrisRingColor || '#e2a36e');
+            bundle.starDebrisRingMat.opacity =
+              Math.min(0.75, 0.22 + dInt * 0.5) * Math.max(0.25, detailAlpha);
+          }
+        }
+
         const maxOrbitAxis = s.planets.reduce((m, p) => Math.max(m, p.semiMajorAxis), 0);
         const starPlanetVisMax = Math.max(PLANET_VISIBILITY_MAX_DIST, maxOrbitAxis * 2.6);
         const showPlanets = isTrackedHost || camDist < starPlanetVisMax;
@@ -6921,8 +7103,9 @@ export class UniverseSceneController {
           const py = Math.sin(p.angle) * p.semiMajorAxis * Math.sin(p.inclination);
           const pz = Math.sin(p.angle) * p.semiMajorAxis;
           const isTrackedPlanet = isTrackedHost && p.id === this.trackedPlanetId;
+          const pRd = THREE.MathUtils.clamp(p.rocheDisruption ?? 0, 0, 1);
           pMesh.position.set(px, py, pz);
-          pMesh.scale.setScalar(p.radius * (0.4 + 0.6 * planetFade));
+          pMesh.scale.setScalar(p.radius * (0.4 + 0.6 * planetFade) * (1.0 - pRd * 0.54));
           pMesh.rotation.y = p.axialSpinAngle ?? pMesh.rotation.y + 0.008;
           pMesh.visible = showPlanets && !isTrackedPlanet;
 
@@ -7267,6 +7450,24 @@ export class UniverseSceneController {
       group.add(binaryOrbitLoop);
     }
 
+    let starDebrisRing: THREE.Mesh | undefined;
+    let starDebrisRingMat: THREE.MeshBasicMaterial | undefined;
+    if ((s.debrisRingIntensity ?? 0) > 0.01) {
+      const dRad = Math.max(s.radius * 2.1, s.debrisRingRadius ?? s.radius * 3.0);
+      starDebrisRingMat = new THREE.MeshBasicMaterial({
+        color: new THREE.Color(s.debrisRingColor || '#e2a36e'),
+        transparent: true,
+        opacity: Math.min(0.75, 0.22 + (s.debrisRingIntensity ?? 0) * 0.5),
+        side: THREE.DoubleSide,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      });
+      starDebrisRing = new THREE.Mesh(this.ringGeometry, starDebrisRingMat);
+      starDebrisRing.scale.setScalar(dRad);
+      starDebrisRing.rotation.x = Math.PI * 0.5;
+      group.add(starDebrisRing);
+    }
+
     return {
       group,
       coreMesh,
@@ -7285,6 +7486,8 @@ export class UniverseSceneController {
       lensingMesh,
       lensingMaterial,
       binaryOrbitLoop,
+      starDebrisRing,
+      starDebrisRingMat,
       stage: s.stage,
     };
   }
@@ -7302,6 +7505,7 @@ export class UniverseSceneController {
       bundle.binaryOrbitLoop.geometry.dispose();
       (bundle.binaryOrbitLoop.material as THREE.Material).dispose();
     }
+    bundle.starDebrisRingMat?.dispose();
     bundle.planetsGroup.traverse((obj) => {
       if ((obj as THREE.Mesh).isMesh || (obj as THREE.Line).isLine) {
         const m = obj as THREE.Mesh;
@@ -7372,6 +7576,10 @@ export class UniverseSceneController {
       rig.orbitMat.dispose();
     }
     this.heroMoonRigs = [];
+    this.heroDebrisGeo?.dispose();
+    this.heroDebrisMat?.dispose();
+    this.heroHostStarDebrisGeo?.dispose();
+    this.heroHostStarDebrisMat?.dispose();
     this.heroSolarCoronaGeo?.dispose();
     this.heroSolarCoronaMat?.dispose();
     this.heroAuroraNorthGeo.dispose();

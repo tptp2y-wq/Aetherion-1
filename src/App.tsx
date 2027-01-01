@@ -900,6 +900,16 @@ export default function App() {
     controllerRef.current?.exitPlanetView(true);
   }, []);
 
+  const handleAlignEclipse = useCallback(
+    (starId: string, planetId: string, mode: 'solar' | 'lunar', moonId?: string) => {
+      const engine = engineRef.current;
+      if (!engine) return;
+      engine.alignEclipse(starId, planetId, mode, moonId);
+      controllerRef.current?.emitTelemetryNow();
+    },
+    []
+  );
+
   const handleToggleOrbitalAutoTour = useCallback((enabled: boolean) => {
     controllerRef.current?.setOrbitalAutoTour(enabled);
   }, []);
@@ -1972,6 +1982,25 @@ export default function App() {
           onToggleMagnetotail={handleToggleMagnetotail}
           onToggleAurora={handleToggleAurora}
           onToggleConstellations={handleToggleConstellations}
+          canAlignEclipse={Boolean(
+            trackedMoonContext || (trackedPlanetContext.planet.moons?.length ?? 0) > 0
+          )}
+          onAlignEclipse={(mode) => {
+            if (trackedMoonContext) {
+              handleAlignEclipse(
+                trackedMoonContext.star.id,
+                trackedMoonContext.planet.id,
+                mode,
+                trackedMoonContext.moon.id
+              );
+            } else {
+              handleAlignEclipse(
+                trackedPlanetContext.star.id,
+                trackedPlanetContext.planet.id,
+                mode
+              );
+            }
+          }}
         />
       )}
 
@@ -2000,6 +2029,7 @@ export default function App() {
           onEnterPlanetSurface={handleEnterPlanetSurface}
           onEnterMoonOrbit={handleEnterMoonOrbit}
           onEnterMoonSurface={handleEnterMoonSurface}
+          onAlignEclipse={handleAlignEclipse}
           onExitPlanetView={handleExitPlanetView}
           onUpdateStar={handleUpdateStar}
           onUpdateGalaxy={handleUpdateGalaxy}

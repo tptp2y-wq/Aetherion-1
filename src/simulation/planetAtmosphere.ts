@@ -730,7 +730,7 @@ export function computeWaterBoilingPointK(pressureBar: number): {
 export function computeKeplerAngularSpeed(starMass: number, semiMajorAxis: number): number {
   const au = Math.max(0.08, semiMajorAxis / SCENE_UNITS_PER_AU);
   const raw = 0.045 * Math.sqrt(Math.max(0.05, starMass) / Math.pow(au, 3));
-  return Math.max(0.005, Math.min(32.0, Number(raw.toFixed(4))));
+  return Math.max(0.0001, Math.min(32.0, Number(raw.toFixed(5))));
 }
 
 function clamp01(v: number): number {
@@ -877,20 +877,38 @@ export function solvePlanetAtmosphere(
 
   const phaseBoiling = computeWaterBoilingPointK(totalPressureBar);
 
+  const isGiant = pType === 'gas_giant' || pType === 'ice_giant';
+
   // Moist Clausius-Clapeyron water-vapor feedback when oceans / humid H2O reservoir exist
   const vaporFeedbackRaw =
-    hasWaterReservoir && phaseBoiling.isAboveTriplePoint && pType !== 'gas_giant' && pType !== 'ice_giant'
+    hasWaterReservoir && phaseBoiling.isAboveTriplePoint && !isGiant
       ? smoothstepJS(232, 295, pass1EqK) * (pType === 'ocean' ? 0.38 : 0.24)
       : 0;
 
-  const tauEff = Math.min(
-    220,
-    (traceTauRaw + vaporFeedbackRaw) * pressureBroadening + continuumTauRaw * pressureBroadening + ciaBackground
-  );
+  // Solid-surface worlds accumulate full column greenhouse depth (Earth ~288K, Venus runaway CO2).
+  // Giant planets lack a solid floor: reported temperature reflects the ~0.1-1 bar radiative cloud deck,
+  // where greenhouse bands saturate logarithmically rather than exploding linearly with deep pressure.
+  const tauEff = isGiant
+    ? Math.min(
+        2.6,
+        (Math.log1p(traceTauRaw * 0.72) * 0.36 +
+          Math.log1p(continuumTauRaw * 0.12) * 0.30 +
+          Math.log1p(ciaBackground * 0.18) * 0.18) *
+          Math.min(1.28, pressureBroadening)
+      )
+    : Math.min(
+        220,
+        (traceTauRaw + vaporFeedbackRaw) * pressureBroadening +
+          continuumTauRaw * pressureBroadening +
+          ciaBackground
+      );
 
   // Ice coverage feedback refines Bond Albedo in pass 2
-  const approxSurfK =
-    Math.pow((insolationWm2 * (1 - initAlbedo) * (1 + 0.75 * tauEff)) / (4 * STEFAN_BOLTZMANN) + internalFluxWm2 / STEFAN_BOLTZMANN, 0.25);
+  const approxSurfK = Math.pow(
+    (insolationWm2 * (1 - initAlbedo) * (1 + 0.75 * tauEff)) / (4 * STEFAN_BOLTZMANN) +
+      internalFluxWm2 / STEFAN_BOLTZMANN,
+    0.25
+  );
 
   let iceCoverage = 0;
   if (approxSurfK < 292) {

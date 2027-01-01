@@ -6,6 +6,7 @@ import {
   Globe,
   LogOut,
   Magnet,
+  Moon,
   Orbit,
   Pause,
   Play,
@@ -40,6 +41,8 @@ interface SurfaceSkyHudProps {
   onToggleMagnetotail: (enabled: boolean) => void;
   onToggleAurora: (enabled: boolean) => void;
   onToggleConstellations: () => void;
+  canAlignEclipse?: boolean;
+  onAlignEclipse?: (mode: 'solar' | 'lunar') => void;
 }
 
 export const SurfaceSkyHud: React.FC<SurfaceSkyHudProps> = ({
@@ -60,6 +63,8 @@ export const SurfaceSkyHud: React.FC<SurfaceSkyHudProps> = ({
   onToggleMagnetotail,
   onToggleAurora,
   onToggleConstellations,
+  canAlignEclipse = false,
+  onAlignEclipse,
 }) => {
   const mode = telemetry.planetViewMode;
   if (mode === 'none') return null;
@@ -234,7 +239,47 @@ export const SurfaceSkyHud: React.FC<SurfaceSkyHudProps> = ({
             방위 {az}° · 고도 {el >= 0 ? `+${el}` : el}° · 배속{' '}
             {formatPlanetTimeSpeed(telemetry.planetTimeSpeedSecPerSec)}
           </span>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {onAlignEclipse && (
+              <>
+                <button
+                  type="button"
+                  disabled={!canAlignEclipse}
+                  onClick={() => onAlignEclipse('solar')}
+                  title={
+                    canAlignEclipse
+                      ? '카메라 유지 상태로 위성을 일식(0°) 위치에 정렬'
+                      : '정렬할 위성이 없습니다'
+                  }
+                  className={`flex items-center gap-1 px-2 py-0.5 rounded border text-[10px] font-medium transition-colors whitespace-nowrap ${
+                    canAlignEclipse
+                      ? 'bg-amber-500/15 border-amber-400/45 text-amber-200 hover:bg-amber-500/25 cursor-pointer'
+                      : 'bg-slate-900/60 border-slate-800 text-slate-500 cursor-not-allowed'
+                  }`}
+                >
+                  <Sun className="w-3 h-3" />
+                  <span>일식 보기</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={!canAlignEclipse}
+                  onClick={() => onAlignEclipse('lunar')}
+                  title={
+                    canAlignEclipse
+                      ? '카메라 유지 상태로 위성을 월식(180°) 위치에 정렬'
+                      : '정렬할 위성이 없습니다'
+                  }
+                  className={`flex items-center gap-1 px-2 py-0.5 rounded border text-[10px] font-medium transition-colors whitespace-nowrap ${
+                    canAlignEclipse
+                      ? 'bg-rose-500/15 border-rose-400/45 text-rose-200 hover:bg-rose-500/25 cursor-pointer'
+                      : 'bg-slate-900/60 border-slate-800 text-slate-500 cursor-not-allowed'
+                  }`}
+                >
+                  <Moon className="w-3 h-3" />
+                  <span>월식 보기</span>
+                </button>
+              </>
+            )}
             {telemetry.activePresetId === 'virgo_supercluster' && (
               <button
                 type="button"
@@ -257,7 +302,7 @@ export const SurfaceSkyHud: React.FC<SurfaceSkyHudProps> = ({
       ) : (
         <div className="mt-2 pt-2 border-t border-slate-800/80 space-y-2 text-[11px]">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
               <button
                 type="button"
                 onClick={() => onToggleOrbitalAutoTour(!telemetry.orbitalAutoTour)}
@@ -295,6 +340,47 @@ export const SurfaceSkyHud: React.FC<SurfaceSkyHudProps> = ({
                   조명 각도: {telemetry.orbitalIlluminationAuto ? '실제 항성 방향' : '수동 위상'}
                 </span>
               </button>
+
+              {onAlignEclipse && (
+                <>
+                  <button
+                    type="button"
+                    disabled={!canAlignEclipse}
+                    onClick={() => onAlignEclipse('solar')}
+                    title={
+                      canAlignEclipse
+                        ? '카메라 유지 상태로 위성을 일식(0°) 위치에 정렬'
+                        : '정렬할 위성이 없습니다'
+                    }
+                    className={`flex items-center gap-1 px-2 py-1 rounded border text-[10px] font-medium transition-colors whitespace-nowrap ${
+                      canAlignEclipse
+                        ? 'bg-amber-500/15 border-amber-400/45 text-amber-200 hover:bg-amber-500/25 cursor-pointer'
+                        : 'bg-slate-900/60 border-slate-800 text-slate-500 cursor-not-allowed'
+                    }`}
+                  >
+                    <Sun className="w-3 h-3" />
+                    <span>일식 보기</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!canAlignEclipse}
+                    onClick={() => onAlignEclipse('lunar')}
+                    title={
+                      canAlignEclipse
+                        ? '카메라 유지 상태로 위성을 월식(180°) 위치에 정렬'
+                        : '정렬할 위성이 없습니다'
+                    }
+                    className={`flex items-center gap-1 px-2 py-1 rounded border text-[10px] font-medium transition-colors whitespace-nowrap ${
+                      canAlignEclipse
+                        ? 'bg-rose-500/15 border-rose-400/45 text-rose-200 hover:bg-rose-500/25 cursor-pointer'
+                        : 'bg-slate-900/60 border-slate-800 text-slate-500 cursor-not-allowed'
+                    }`}
+                  >
+                    <Moon className="w-3 h-3" />
+                    <span>월식 보기</span>
+                  </button>
+                </>
+              )}
             </div>
 
             <span className="text-[10px] text-slate-500">드래그 회전 · 휠 확대 · Esc 복귀</span>

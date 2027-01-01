@@ -291,63 +291,63 @@ const MULTI_BAND_STAR_FRAG_FN = `
       accumAlpha += shapeMask * (isStellarBH ? 0.28 : clamp(0.18 + optLum * 0.56, 0.14, 1.15));
     }
 
-    // 2. Infrared (2.2 um K-band): Planck IR excess + dusty YSOs (BD & M dwarfs dominate; hot O/B fade sharply)
+    // 2. Infrared (2.2 um K-band): Planck IR excess + dusty YSOs (BD & M dwarfs dominate; hot O/B fade yet stay visible)
     if (needIR) {
       float coolBoost = 1.0 - smoothstep(4200.0, 11500.0, effT);
       float irSignal = isStellarBH
-        ? 0.05
-        : clamp(irExcess * 0.85 + coolBoost * 0.34 + (isYoung ? 0.32 : 0.0) + gasWeight * 0.14 + (isSN ? 0.42 : 0.0), 0.03, 1.0);
-      float irW = isStellarBH ? 0.08 : (effT > 9500.0 && !isYoung && !isSN ? 0.14 + irSignal * 0.42 : 0.28 + irSignal * 1.55);
-      vec3 irCol = useFalse ? irHeatMap(irSignal) : vec3(0.28 + irSignal * 0.72);
+        ? 0.08
+        : clamp(irExcess * 0.85 + coolBoost * 0.34 + (isYoung ? 0.32 : 0.0) + gasWeight * 0.14 + (isSN ? 0.42 : 0.0), 0.05, 1.0);
+      float irW = isStellarBH ? 0.22 : (effT > 9500.0 && !isYoung && !isSN ? 0.26 + irSignal * 0.42 : 0.32 + irSignal * 1.52);
+      vec3 irCol = useFalse ? irHeatMap(irSignal) : vec3(0.34 + irSignal * 0.66);
       accumCol += irCol * irW;
-      accumAlpha += shapeMask * clamp(irW, 0.12, 1.2);
+      accumAlpha += shapeMask * clamp(irW, 0.22, 1.2);
     }
 
-    // 3. Ultraviolet (0.16 um FUV): Strict Wien cutoff eliminates cool M/K/BD orange/yellow stars; O/B/WD/SN blaze
+    // 3. Ultraviolet (0.16 um FUV): O/B/WD/SN blaze; cool M/K/BD dim strongly yet keep a readable minimum glow
     if (needUV) {
       float hotFactor = smoothstep(4800.0, 14000.0, effT);
       float uvSignal = isCompactHE
-        ? (isSN ? 1.0 : isNS ? 0.94 : isCoreBH ? 0.76 : 0.12)
-        : clamp(uvExcess * 0.78 + hotFactor * 0.46 + (isYoung ? 0.24 : 0.0), 0.0, 1.0);
+        ? (isSN ? 1.0 : isNS ? 0.94 : isCoreBH ? 0.76 : 0.18)
+        : clamp(uvExcess * 0.78 + hotFactor * 0.46 + (isYoung ? 0.24 : 0.0), 0.05, 1.0);
       float uvW = (effT < 4800.0 && !isCompactHE)
-        ? 0.02
-        : (0.12 + uvSignal * (0.68 + 1.38 * hotFactor));
-      vec3 uvCol = useFalse ? uvHeatMap(uvSignal) : vec3(0.22 + uvSignal * 0.78);
+        ? 0.22 + uvSignal * 0.14
+        : (0.24 + uvSignal * (0.64 + 1.32 * hotFactor));
+      vec3 uvCol = useFalse ? uvHeatMap(uvSignal) : vec3(0.30 + uvSignal * 0.70);
       accumCol += uvCol * uvW;
-      accumAlpha += shapeMask * clamp(uvW, 0.06, 1.2);
+      accumAlpha += shapeMask * clamp(uvW, 0.20, 1.2);
     }
 
-    // 4. X-ray (0.5 - 10 keV): Bremsstrahlung / accretion / pulsar / SN shock emission
+    // 4. X-ray (0.5 - 10 keV): Bremsstrahlung / accretion / pulsar / SN shock dominate; regular stars retain faint corona floor
     if (hasBand(wavelengthMask, 8.0)) {
       float xSignal = isCompactHE
         ? (isSN ? 1.0 : isNS ? 0.95 : isCoreBH ? 0.92 : 0.84)
-        : clamp(pow(clamp(effT / 45000.0, 0.0, 1.0), 2.8) * 0.56, 0.02, 0.56);
-      float xW = isCompactHE ? 2.25 : (0.03 + xSignal * 0.54);
-      vec3 xCol = useFalse ? xrayHeatMap(xSignal) : vec3(0.24 + xSignal * 0.76);
+        : clamp(pow(clamp(effT / 45000.0, 0.0, 1.0), 2.8) * 0.56, 0.05, 0.56);
+      float xW = isCompactHE ? 2.25 : (0.22 + xSignal * 0.52);
+      vec3 xCol = useFalse ? xrayHeatMap(xSignal) : vec3(0.30 + xSignal * 0.70);
       accumCol += xCol * xW;
-      accumAlpha += shapeMask * clamp(xW, 0.08, 1.25);
+      accumAlpha += shapeMask * clamp(xW, 0.20, 1.25);
     }
 
-    // 5. Radio (21 cm / Synchrotron): ionized gas, star-forming regions, pulsars, and relativistic jets
+    // 5. Radio (21 cm / Synchrotron): ionized gas, star-forming regions, pulsars, and jets dominate; quiet stars stay visible
     if (hasBand(wavelengthMask, 16.0)) {
       float rSignal = clamp(
         gasWeight * 0.58 + (isYoung ? 0.44 : 0.0) + (isNS ? 0.78 : 0.0) + (isCoreBH || isStellarBH ? 0.68 : 0.0) + (isSN ? 0.90 : 0.0),
-        0.02,
+        0.05,
         1.0
       );
-      float rW = 0.12 + rSignal * 1.48;
-      vec3 rCol = useFalse ? radioHeatMap(rSignal) : vec3(0.26 + rSignal * 0.74);
+      float rW = 0.24 + rSignal * 1.38;
+      vec3 rCol = useFalse ? radioHeatMap(rSignal) : vec3(0.32 + rSignal * 0.68);
       accumCol += rCol * rW;
-      accumAlpha += shapeMask * clamp(rW, 0.12, 1.2);
+      accumAlpha += shapeMask * clamp(rW, 0.22, 1.2);
     }
 
-    // 6. Gamma (>100 MeV): Strictly non-thermal inverse-Compton / jets / SN / pulsars
+    // 6. Gamma (>100 MeV): Non-thermal compact sources blaze brightest; normal stars preserve a faint minimum floor
     if (hasBand(wavelengthMask, 32.0)) {
-      float gSignal = isSN ? 1.0 : isNS ? 0.94 : isCoreBH ? 0.90 : isStellarBH ? 0.78 : 0.02;
-      float gW = isCompactHE ? 2.45 : 0.02;
-      vec3 gCol = useFalse ? gammaHeatMap(gSignal) : vec3(0.22 + gSignal * 0.78);
+      float gSignal = isSN ? 1.0 : isNS ? 0.94 : isCoreBH ? 0.90 : isStellarBH ? 0.78 : 0.05;
+      float gW = isCompactHE ? 2.45 : 0.20;
+      vec3 gCol = useFalse ? gammaHeatMap(gSignal) : vec3(0.28 + gSignal * 0.72);
       accumCol += gCol * gW;
-      accumAlpha += shapeMask * clamp(gW, 0.05, 1.25);
+      accumAlpha += shapeMask * clamp(gW, 0.18, 1.25);
     }
 
     float bandCount = countBands(wavelengthMask);
@@ -436,19 +436,19 @@ export function createCosmicParticleMaterial(baseSize: number): THREE.ShaderMate
           waveBoost = max(waveBoost, isBD ? 1.55 : isCoolM ? 1.28 : isYoung ? 1.35 : (aTemp < 5200.0 && aTemp > 100.0 ? 1.08 : 0.62));
         }
         if (hasBand(uWavelengthMask, 4.0)) {
-          waveBoost = max(waveBoost, (aTemp > 7500.0 || isYoung || isSN) ? 1.52 : (isBD || isCoolM) ? 0.25 : 0.55);
+          waveBoost = max(waveBoost, (aTemp > 7500.0 || isYoung || isSN) ? 1.52 : (isBD || isCoolM) ? 0.38 : 0.58);
         }
         if (hasBand(uWavelengthMask, 8.0)) {
-          waveBoost = max(waveBoost, (isSN || isNS || isStellarBH || isCoreBH) ? 1.95 : 0.35);
+          waveBoost = max(waveBoost, (isSN || isNS || isStellarBH || isCoreBH) ? 1.95 : 0.44);
         }
         if (hasBand(uWavelengthMask, 16.0)) {
-          waveBoost = max(waveBoost, isYoung ? 1.42 : 0.55 + aFlags.y * 0.55);
+          waveBoost = max(waveBoost, isYoung ? 1.42 : 0.58 + aFlags.y * 0.55);
         }
         if (hasBand(uWavelengthMask, 32.0)) {
-          waveBoost = max(waveBoost, (isSN || isNS || isStellarBH || isCoreBH) ? 2.15 : 0.22);
+          waveBoost = max(waveBoost, (isSN || isNS || isStellarBH || isCoreBH) ? 2.15 : 0.38);
         }
 
-        waveBoost = max(0.28, waveBoost);
+        waveBoost = max(0.36, waveBoost);
 
         // Exact 1:1 pinpoint parity + energy-conserving sub-pixel AA (stops <1px rotation twinkling)
         float closeZoom = smoothstep(4.5, 0.35, dist);
@@ -829,19 +829,19 @@ export function createGpuGalaxyStarsMaterial(texSize: number): THREE.ShaderMater
           waveBoost = max(waveBoost, isBD ? 1.55 : isCoolM ? 1.28 : isYoung ? 1.32 : 0.66);
         }
         if (hasBand(uWavelengthMask, 4.0)) {
-          waveBoost = max(waveBoost, (vTemp > 7500.0 || isYoung) ? 1.52 : (isBD || isCoolM) ? 0.22 : 0.5);
+          waveBoost = max(waveBoost, (vTemp > 7500.0 || isYoung) ? 1.52 : (isBD || isCoolM) ? 0.38 : 0.56);
         }
         if (hasBand(uWavelengthMask, 8.0)) {
-          waveBoost = max(waveBoost, 0.32);
+          waveBoost = max(waveBoost, 0.44);
         }
         if (hasBand(uWavelengthMask, 16.0)) {
-          waveBoost = max(waveBoost, isYoung ? 1.38 : 0.52 + vGasWeight * 0.52);
+          waveBoost = max(waveBoost, isYoung ? 1.38 : 0.58 + vGasWeight * 0.52);
         }
         if (hasBand(uWavelengthMask, 32.0)) {
-          waveBoost = max(waveBoost, 0.20);
+          waveBoost = max(waveBoost, 0.38);
         }
 
-        waveBoost = max(0.28, waveBoost);
+        waveBoost = max(0.36, waveBoost);
         float closeZoom = smoothstep(4.5, 0.35, dist);
         float scaleNum = mix(20.0, 38.0, closeZoom);
         float ptSize = starSize * sizeShock * waveBoost * uPixelRatio * (scaleNum / dist);
@@ -1796,23 +1796,23 @@ export function createMobileImpostorMaterial(atlas: GalaxyImpostorAtlas): THREE.
           accum += useFalse ? mix(vec3(0.45, 0.06, 0.02), vec3(1.0, 0.72, 0.18), irVal) * (0.45 + texLum * 0.9) : vec3(texLum * 0.92);
         }
         if (hasBand(uWavelengthMask, 4.0)) {
-          float uvBias = isSpiralLike ? 1.28 : 0.32;
+          float uvBias = isSpiralLike ? 1.28 : 0.46;
           accum += useFalse
-            ? mix(vec3(0.14, 0.06, 0.52), vec3(0.48, 0.90, 1.0), clamp(texLum * uvBias, 0.0, 1.0)) * (0.35 + texLum * uvBias)
-            : vec3(texLum * uvBias);
+            ? mix(vec3(0.14, 0.06, 0.52), vec3(0.48, 0.90, 1.0), clamp(texLum * uvBias, 0.0, 1.0)) * (0.38 + texLum * uvBias)
+            : vec3(max(0.14, texLum * uvBias));
         }
         if (hasBand(uWavelengthMask, 8.0)) {
           float corePeak = pow(tex.a, 2.6);
-          accum += (useFalse ? vec3(0.12, 0.68, 1.0) : vec3(0.88)) * (0.06 + corePeak * 1.65);
+          accum += (useFalse ? vec3(0.12, 0.68, 1.0) : vec3(0.88)) * (0.18 + corePeak * 1.55);
         }
         if (hasBand(uWavelengthMask, 16.0)) {
           accum += useFalse
-            ? mix(vec3(0.03, 0.42, 0.38), vec3(0.95, 0.22, 0.68), clamp(texLum * (isSpiralLike ? 1.2 : 0.45), 0.0, 1.0)) * (0.32 + texLum * 0.95)
-            : vec3(texLum * (isSpiralLike ? 0.95 : 0.72));
+            ? mix(vec3(0.03, 0.42, 0.38), vec3(0.95, 0.22, 0.68), clamp(texLum * (isSpiralLike ? 1.2 : 0.52), 0.0, 1.0)) * (0.34 + texLum * 0.95)
+            : vec3(max(0.16, texLum * (isSpiralLike ? 0.95 : 0.72)));
         }
         if (hasBand(uWavelengthMask, 32.0)) {
           float corePeak = pow(tex.a, 3.2);
-          accum += (useFalse ? vec3(0.92, 0.20, 0.96) : vec3(0.94)) * (0.03 + corePeak * 1.85);
+          accum += (useFalse ? vec3(0.92, 0.20, 0.96) : vec3(0.94)) * (0.16 + corePeak * 1.75);
         }
 
         vec3 finalCol = accum / pow(max(1.0, countBands(uWavelengthMask)), 0.45);
@@ -2376,15 +2376,15 @@ export function createStarSurfaceMaterial(colorHex: string): THREE.ShaderMateria
           accumW += w;
         }
         if (hasBand(uWavelengthMask, 4.0)) {
-          float w = uTemp > 7500.0 ? 1.32 : isBD ? 0.1 : 0.48;
+          float w = uTemp > 7500.0 ? 1.32 : isBD ? 0.28 : 0.52;
           vec3 uvCol = useFalse
             ? mix(vec3(0.45, 0.30, 1.0), vec3(0.75, 0.95, 1.0), limb)
-            : vec3(mix(0.42, 0.96, limb));
+            : vec3(mix(0.46, 0.96, limb));
           accumTint += uvCol * w;
           accumW += w;
         }
         if (hasBand(uWavelengthMask, 8.0)) {
-          float w = uTemp > 100000.0 ? 1.45 : uIsWhiteDwarf > 0.5 ? 0.85 : 0.24;
+          float w = uTemp > 100000.0 ? 1.45 : uIsWhiteDwarf > 0.5 ? 0.85 : 0.36;
           vec3 xCol = useFalse
             ? mix(vec3(0.25, 0.6, 1.0), vec3(0.95, 0.98, 1.0), flare)
             : vec3(mix(0.55, 1.0, flare));
@@ -2392,15 +2392,15 @@ export function createStarSurfaceMaterial(colorHex: string): THREE.ShaderMateria
           accumW += w;
         }
         if (hasBand(uWavelengthMask, 16.0)) {
-          float w = 0.72;
+          float w = 0.76;
           vec3 rCol = useFalse
             ? mix(vec3(0.12, 0.88, 0.72), vec3(0.96, 0.35, 0.78), flare)
-            : vec3(mix(0.48, 0.9, flare));
+            : vec3(mix(0.50, 0.92, flare));
           accumTint += rCol * w;
           accumW += w;
         }
         if (hasBand(uWavelengthMask, 32.0)) {
-          float w = uTemp > 100000.0 ? 1.55 : 0.1;
+          float w = uTemp > 100000.0 ? 1.55 : 0.32;
           vec3 gCol = useFalse
             ? mix(vec3(0.86, 0.25, 1.0), vec3(1.0, 0.96, 1.0), flare)
             : vec3(mix(0.55, 1.0, flare));
@@ -2410,8 +2410,8 @@ export function createStarSurfaceMaterial(colorHex: string): THREE.ShaderMateria
 
         float bandCount = countBands(uWavelengthMask);
         vec3 tint = accumTint / max(0.01, accumW);
-        // Solid photospheres (especially brown dwarfs) are NEVER translucent
-        float alphaMul = (hasOpt || hasIR || isBD) ? 1.0 : clamp(accumW / pow(bandCount, 0.4), 0.35, 1.0);
+        // Solid photospheres remain unmistakably visible across every observation band
+        float alphaMul = (hasOpt || hasIR || isBD) ? 1.0 : clamp(accumW / pow(bandCount, 0.4), 0.62, 1.0);
 
         // Preserve vivid photosphere hue from deep crimson brown dwarfs to violet-blue O-stars
         float coreMix = isBD ? (0.01 + flare * 0.04) : uIsWhiteDwarf > 0.5 ? (0.08 + flare * 0.12) : (0.02 + flare * 0.07);
@@ -2866,6 +2866,7 @@ export function createPlanetTerrainMaterial(): THREE.ShaderMaterial {
       uSeasonalTempDelta: { value: 0.0 },
       uEclipseDim: { value: 1.0 },
       uLunarEclipse: { value: 0.0 },
+      uRocheDisruption: { value: 0.0 },
     },
     vertexShader: `
       uniform float uSeed;
@@ -2939,6 +2940,7 @@ export function createPlanetTerrainMaterial(): THREE.ShaderMaterial {
       uniform float uSeasonalTempDelta;
       uniform float uEclipseDim;
       uniform float uLunarEclipse;
+      uniform float uRocheDisruption;
 
       varying vec3 vUnitPos;
       varying vec3 vWorldUnitPos;
@@ -3159,6 +3161,21 @@ export function createPlanetTerrainMaterial(): THREE.ShaderMaterial {
         float ndotv = max(0.0, dot(N, V));
         float atmoScale = smoothstep(0.0, 0.3, uTotalPressure) * clamp(0.42 + 0.30 * log(1.0 + uTotalPressure), 0.32, 0.95);
         float fresnel = pow(1.0 - ndotv, 3.0) * atmoScale * smoothstep(-0.22, 0.45, max(ndotl, uSunWeight2 > 0.05 ? dot(N, L2) : -1.0)) * uEclipseDim * (1.0 - clamp(uLunarEclipse, 0.0, 1.0) * 0.82);
+
+        // Tidal disruption fracture glow & molten magma seams inside the Roche limit
+        if (uRocheDisruption > 0.005) {
+          float rd = clamp(uRocheDisruption, 0.0, 1.0);
+          float crackNoiseA = abs(sin((vUnitPos.x * 11.5 + vUnitPos.y * 7.2 + uSeed * 3.1) + pFbm(vUnitPos * 5.2 + vec3(uSeed)) * 4.4));
+          float crackNoiseB = abs(sin((vUnitPos.z * 13.0 - vUnitPos.x * 8.4 + uSeed * 1.7) + pFbm(vUnitPos * 8.6 - vec3(uSeed)) * 3.8));
+          float fissure = pow(clamp(1.0 - min(crackNoiseA, crackNoiseB), 0.0, 1.0), mix(14.0, 3.2, rd));
+          float glowMask = smoothstep(0.25, 0.95, fissure) * (0.35 + 0.65 * rd);
+          vec3 magmaCol = mix(vec3(0.95, 0.24, 0.04), vec3(1.0, 0.88, 0.42), clamp(glowMask * 1.2 + rd * 0.35, 0.0, 1.0));
+          emissive += magmaCol * glowMask * (0.8 + rd * 2.2);
+          // Slight scorching & glowing rim along stretched equator
+          float eqStress = pow(1.0 - abs(vUnitPos.y), 2.5) * rd * 0.35;
+          emissive += vec3(0.85, 0.22, 0.05) * eqStress;
+        }
+
         vec3 finalCol = mix(lit, uScatterColor * 1.12, clamp(fresnel * 0.44, 0.0, 0.44)) + emissive;
 
         gl_FragColor = vec4(finalCol, 1.0);

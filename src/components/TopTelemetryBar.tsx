@@ -141,43 +141,45 @@ export const TopTelemetryBar: React.FC<TopTelemetryBarProps> = ({
 
   return (
     <header
-      className={`pointer-events-none fixed top-0 left-0 right-0 z-20 flex items-center justify-between gap-2 ${
-        isMobileActive ? 'px-2.5 py-2' : 'px-5 py-3.5 gap-4'
+      className={`pointer-events-none fixed top-0 left-0 right-0 z-20 flex flex-wrap items-start justify-between gap-2 max-w-full ${
+        isMobileActive ? 'px-2.5 py-2' : 'px-4 py-2.5'
       }`}
     >
       <div
-        className={`pointer-events-auto flex items-center gap-x-3 bg-[#0B0F19]/92 border border-slate-800/90 rounded-lg ${
-          isMobileActive ? 'px-2.5 py-1.5 min-w-0' : 'px-4 py-2 flex-wrap gap-y-1'
+        className={`pointer-events-auto flex flex-wrap items-center gap-x-2.5 gap-y-0.5 bg-[#0B0F19]/92 border border-slate-800/90 rounded-lg min-w-0 max-w-full ${
+          isMobileActive ? 'px-2.5 py-1.5 flex-1' : 'px-3.5 py-1.5 flex-1 basis-[260px]'
         }`}
       >
         <span
           className={`font-display font-bold tracking-tight text-slate-100 whitespace-nowrap shrink-0 ${
-            isMobileActive ? 'text-xs' : 'text-base'
+            isMobileActive ? 'text-xs' : 'text-sm xl:text-base'
           }`}
         >
           {isMobileActive ? 'Aetherion' : 'Aetherion Cosmos'}
         </span>
-        <span className="text-slate-700 hidden sm:inline" aria-hidden="true">
+        <span className="text-slate-700 hidden sm:inline shrink-0" aria-hidden="true">
           |
         </span>
-        <div className="flex items-center gap-2 text-xs text-slate-300 font-mono-tabular whitespace-nowrap overflow-hidden">
-          <span className="text-sky-400 font-medium">{SCALE_LABELS[telemetry.scale]}</span>
+        <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] xl:text-xs text-slate-300 font-mono-tabular min-w-0">
+          <span className="text-sky-400 font-medium whitespace-nowrap">
+            {SCALE_LABELS[telemetry.scale]}
+          </span>
           <span className="text-slate-600" aria-hidden="true">
             ·
           </span>
-          <span>{telemetry.distanceLabel}</span>
+          <span className="whitespace-nowrap">{telemetry.distanceLabel}</span>
           <span className="text-slate-600 hidden md:inline" aria-hidden="true">
             ·
           </span>
-          <span className="hidden md:inline text-slate-300">
+          <span className="hidden md:inline text-slate-300 whitespace-nowrap">
             은하 {telemetry.galaxyCount.toLocaleString()} · 실렌더{' '}
-            {formatLargeStarCount(telemetry.renderedGpuStarCount ?? 0)} / 카탈로그 {totalStarLabel}{' '}
+            {formatLargeStarCount(telemetry.renderedGpuStarCount ?? 0)} / {totalStarLabel}{' '}
             (편집 {telemetry.starCount.toLocaleString()})
           </span>
-          <span className="text-slate-600 hidden lg:inline" aria-hidden="true">
+          <span className="text-slate-600 hidden xl:inline" aria-hidden="true">
             ·
           </span>
-          <span className="hidden lg:inline text-slate-400">
+          <span className="hidden xl:inline text-slate-400 whitespace-nowrap">
             {telemetry.cosmicAgeGyr.toFixed(3)} Gyr (+
             {formatCosmicTimeSpan(telemetry.timeline.currentTime)}) · a{' '}
             {telemetry.scaleFactor.toFixed(3)} · {waveLabel}
@@ -193,13 +195,13 @@ export const TopTelemetryBar: React.FC<TopTelemetryBarProps> = ({
         </div>
       </div>
 
-      <div className="pointer-events-auto flex items-center gap-1.5 shrink-0">
+      <div className="pointer-events-auto flex flex-wrap items-center justify-end gap-1.5 max-w-full min-w-0">
         <button
           type="button"
           onClick={onToggleMobileQuick}
           title="모바일 최적화 모드 빠른 전환"
-          className={`flex items-center gap-1.5 ${
-            isMobileActive ? 'px-2 min-h-[40px]' : 'px-2.5 py-2'
+          className={`flex items-center gap-1 ${
+            isMobileActive ? 'px-2 min-h-[38px]' : 'px-2 py-1.5'
           } rounded-lg text-xs font-medium border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
             isMobileActive
               ? 'bg-teal-500/20 border-teal-500/45 text-teal-200'
@@ -207,28 +209,29 @@ export const TopTelemetryBar: React.FC<TopTelemetryBarProps> = ({
           }`}
         >
           <Smartphone className="w-3.5 h-3.5 text-teal-400" />
-          <span className="hidden sm:inline">모바일</span>
+          <span className="hidden 2xl:inline">모바일</span>
         </button>
 
         <button
           type="button"
           onClick={onStartAdMode}
           title="자동 카메라 광고 영상 재생"
-          className={`flex items-center gap-1.5 ${
-            isMobileActive ? 'px-2.5 min-h-[40px]' : 'px-3 py-2'
+          className={`flex items-center gap-1 ${
+            isMobileActive ? 'px-2 min-h-[38px]' : 'px-2.5 py-1.5'
           } rounded-lg text-xs font-medium bg-sky-500/15 border border-sky-400/40 text-sky-200 hover:bg-sky-500/25 hover:text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer`}
         >
           <Film className="w-3.5 h-3.5 text-sky-300" />
-          <span>광고 영상</span>
+          <span className="hidden lg:inline">광고 영상</span>
+          <span className="hidden sm:inline lg:hidden">광고</span>
         </button>
 
         <div
           className={`flex items-center rounded-lg bg-[#0B0F19]/92 border border-slate-800/90 overflow-hidden shrink-0 ${
-            isMobileActive ? 'h-[40px]' : 'h-[34px]'
+            isMobileActive ? 'h-[38px]' : 'h-[32px]'
           }`}
           title="전체 우주 시드 (은하·항성·행성 전체 재생성)"
         >
-          <span className="hidden xl:inline pl-2.5 pr-1 text-[10px] font-medium text-slate-400 whitespace-nowrap select-none">
+          <span className="hidden 2xl:inline pl-2 pr-1 text-[10px] font-medium text-slate-400 whitespace-nowrap select-none">
             시드
           </span>
           <input
@@ -247,7 +250,7 @@ export const TopTelemetryBar: React.FC<TopTelemetryBarProps> = ({
             }}
             aria-label="전체 우주 시드 번호"
             className={`${
-              isMobileActive ? 'w-[62px] text-[11px] px-1.5' : 'w-[76px] text-xs px-2'
+              isMobileActive ? 'w-[58px] text-[11px] px-1.5' : 'w-[70px] text-xs px-1.5'
             } h-full bg-transparent text-slate-100 font-mono-tabular text-right focus:outline-none focus:bg-slate-900/90`}
           />
           <button
@@ -255,9 +258,7 @@ export const TopTelemetryBar: React.FC<TopTelemetryBarProps> = ({
             onClick={onRandomizeUniverseSeed}
             aria-label="전체 우주 시드 무작위 변경"
             title="전체 우주 시드 무작위 변경"
-            className={`${
-              isMobileActive ? 'px-2 h-full' : 'px-2 h-full'
-            } border-l border-slate-800/90 text-emerald-300 hover:bg-emerald-500/20 hover:text-emerald-200 transition-colors flex items-center justify-center cursor-pointer`}
+            className="px-2 h-full border-l border-slate-800/90 text-emerald-300 hover:bg-emerald-500/20 hover:text-emerald-200 transition-colors flex items-center justify-center cursor-pointer"
           >
             <Dices className="w-3.5 h-3.5" />
           </button>
@@ -266,8 +267,8 @@ export const TopTelemetryBar: React.FC<TopTelemetryBarProps> = ({
         <button
           type="button"
           onClick={onOpenPresets}
-          className={`flex items-center gap-1.5 ${
-            isMobileActive ? 'px-2.5 min-h-[40px]' : 'px-3 py-2'
+          className={`flex items-center gap-1 ${
+            isMobileActive ? 'px-2 min-h-[38px]' : 'px-2.5 py-1.5'
           } rounded-lg text-xs font-medium bg-[#0B0F19]/92 border border-slate-800/90 text-slate-200 hover:text-white hover:border-slate-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer`}
         >
           <Sparkles className="w-3.5 h-3.5 text-amber-400" />
@@ -277,24 +278,25 @@ export const TopTelemetryBar: React.FC<TopTelemetryBarProps> = ({
         <button
           type="button"
           onClick={onOpenSaveModal}
-          className={`flex items-center gap-1.5 ${
-            isMobileActive ? 'px-2.5 min-h-[40px]' : 'px-3 py-2'
+          className={`flex items-center gap-1 ${
+            isMobileActive ? 'px-2 min-h-[38px]' : 'px-2.5 py-1.5'
           } rounded-lg text-xs font-medium bg-[#0B0F19]/92 border border-slate-800/90 text-slate-200 hover:text-white hover:border-slate-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer`}
         >
           <Bookmark className="w-3.5 h-3.5 text-sky-400" />
-          <span className="hidden sm:inline">저장 / 불러오기</span>
-          <span className="sm:hidden">저장</span>
+          <span className="hidden 2xl:inline">저장 / 불러오기</span>
+          <span className="2xl:hidden">저장</span>
         </button>
 
         <button
           type="button"
           onClick={onOpenSettings}
-          className={`flex items-center gap-1.5 ${
-            isMobileActive ? 'px-2.5 min-h-[40px]' : 'px-3 py-2'
+          title="설정"
+          className={`flex items-center gap-1 ${
+            isMobileActive ? 'px-2 min-h-[38px]' : 'px-2.5 py-1.5'
           } rounded-lg text-xs font-medium bg-[#0B0F19]/92 border border-slate-800/90 text-slate-200 hover:text-white hover:border-slate-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer`}
         >
           <Settings className="w-3.5 h-3.5 text-indigo-400" />
-          <span className="hidden sm:inline">설정</span>
+          <span className="hidden lg:inline">설정</span>
         </button>
 
         <button
@@ -303,7 +305,7 @@ export const TopTelemetryBar: React.FC<TopTelemetryBarProps> = ({
           aria-label="조작 안내"
           title="조작 안내"
           className={`flex items-center justify-center ${
-            isMobileActive ? 'w-10 h-10' : 'w-8 h-8'
+            isMobileActive ? 'w-[38px] h-[38px]' : 'w-8 h-8'
           } rounded-lg bg-[#0B0F19]/92 border border-slate-800/90 text-slate-300 hover:text-white hover:border-slate-700 transition-colors shrink-0 cursor-pointer`}
         >
           <HelpCircle className="w-4 h-4" />
@@ -315,7 +317,7 @@ export const TopTelemetryBar: React.FC<TopTelemetryBarProps> = ({
           aria-label="전체 UI 숨기기"
           title="전체 UI 숨기기 (H)"
           className={`flex items-center justify-center ${
-            isMobileActive ? 'w-10 h-10' : 'w-8 h-8'
+            isMobileActive ? 'w-[38px] h-[38px]' : 'w-8 h-8'
           } rounded-lg bg-[#0B0F19]/92 border border-slate-800/90 text-slate-300 hover:text-white hover:border-slate-700 transition-colors shrink-0 cursor-pointer`}
         >
           <EyeOff className="w-4 h-4" />
@@ -327,7 +329,7 @@ export const TopTelemetryBar: React.FC<TopTelemetryBarProps> = ({
           aria-label="상단 바 접기"
           title="상단 바 접기"
           className={`flex items-center justify-center ${
-            isMobileActive ? 'w-10 h-10' : 'w-8 h-8'
+            isMobileActive ? 'w-[38px] h-[38px]' : 'w-8 h-8'
           } rounded-lg bg-[#0B0F19]/92 border border-slate-800/90 text-slate-300 hover:text-white hover:border-slate-700 transition-colors shrink-0 cursor-pointer`}
         >
           <ChevronUp className="w-4 h-4" />

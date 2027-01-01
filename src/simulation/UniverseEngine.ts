@@ -82,6 +82,7 @@ import {
 import { PLANET_RING_ORDER } from './planetRings';
 import {
   computeMoonKeplerAngularSpeed,
+  computeRocheLimitRp,
   createDefaultMoon,
   MAX_MOON_ANGULAR_SPEED,
   MAX_MOON_RADIUS_RP,
@@ -92,6 +93,7 @@ import {
   normalizeMoonOrbit,
   resolveMoonBaseColorHex,
 } from './planetMoons';
+import { computeStarRocheLimitScene } from './planetMoons';
 import {
   BULGE_RING_EDGES,
   computeSpiralLogCoord,
@@ -1117,13 +1119,16 @@ export class UniverseEngine {
       }
       this.stepBinaryStarOrbits(6.0 * dtYears);
 
-      if (this.direction === 1 && dtMyr > 1e-12) {
-        if (dtMyr > 1e-9) {
-          this.stepPhysics(dtMyr, 0, false);
-          this.flushBackgroundGalaxySync(clampedReal);
+      if (this.direction === 1) {
+        this.stepRocheDisruption(clampedReal, 1.0);
+        if (dtMyr > 1e-12) {
+          if (dtMyr > 1e-9) {
+            this.stepPhysics(dtMyr, 0, false);
+            this.flushBackgroundGalaxySync(clampedReal);
+          }
+          this.currentTime += dtMyr;
+          this.maxTime = Math.max(this.maxTime, this.currentTime);
         }
-        this.currentTime += dtMyr;
-        this.maxTime = Math.max(this.maxTime, this.currentTime);
       } else if (this.direction === -1) {
         this.currentTime = Math.max(0, this.currentTime + dtMyr);
       }
@@ -1159,6 +1164,10 @@ export class UniverseEngine {
     for (let s = 0; s < subSteps; s += 1) {
       this.stepPhysics(subMyr, visualPlanetDt);
     }
+    this.stepRocheDisruption(
+      clampedReal,
+      Math.min(2.2, Math.max(0.8, Math.pow(Math.max(0.1, this.speed), 0.15)))
+    );
     this.flushBackgroundGalaxySync(clampedReal);
 
     this.currentTime += dtMyr;
@@ -4675,6 +4684,146 @@ export class UniverseEngine {
     }
     this.planetDirtyStarIds.add(s.id);
     this.topologyDirty = true;
+    this.renderDirty = true;
+    return true;
+  }
+
+  private stepRocheDisruption(realDtSec: number, visualBoost: number): void {
+    const dt = Math.min(0.05, Math.max(0.001, realDtSec));
+    const boost = Math.max(0.6, Math.min(2.4, visualBoost));
+
+    for (let sIdx = 0; sIdx < this.stars.length; sIdx += 1) {
+      const s = this.stars[sIdx];
+      if (!s.planets || s.planets.length === 0) continue;
+
+      let starChanged = false;
+      for (let pIdx = s.planets.length - 1; pIdx >= 0; pIdx -= 1) {
+        const p = s.planets[pIdx];
+
+        // 1. Check planet inside host star Roche limit -> tidal breakup into star debris ring
+        const starRoche = computeStarRocheLimitScene(s, p);
+        if (p.semiMajorAxis < starRoche.fluidAuScene) {
+          const depth = Math.max(
+            0.05,
+            (starRoche.fluidAuScene - p.semiMajorAxis) / Math.max(1e-6, starRoche.fluidAuScene)
+          );
+          const isRigid = p.semiMajorAxis < starRoche.rigidAuScene;
+          const baseRate = isRigid ? 0.044 * (0.8 + depth * 1.4) : 0.017 * (0.7 + depth * 1.1);
+          const nextRd = Math.min(1, (p.rocheDisruption ?? 0) + dt * baseRate * boost);
+          p.rocheDisruption = nextRd;
+          if (nextRd >= 1) {
+            s.debrisRingIntensity = Math.min(1, (s.debrisRingIntensity ?? 0) + 0.55);
+            s.debrisRingRadius = Math.max(Math.max(0.006, s.radius * 1.9), p.semiMajorAxis);
+            s.debrisRingColor = resolvePlanetBaseColorHex(p);
+            s.planets.splice(pIdx, 1);
+            if (this.selectedPlanetId === p.id) {
+              this.selectedPlanetId = s.planets[0]?.id ?? null;
+            }
+            if (s.virtualKey) {
+              s.isPersistentEdit = true;
+              this.persistentVirtualKeys.add(s.virtualKey);
+              this.activeVirtualStarByKey.delete(s.virtualKey);
+              this.virtualMaskDirty = true;
+              this.syncVirtualStarOverride(s, false);
+            }
+            starChanged = true;
+            continue;
+          }
+        } else if ((p.rocheDisruption ?? 0) > 0) {
+          const nextRd = Math.max(0, (p.rocheDisruption ?? 0) - dt * 0.08);
+          p.rocheDisruption = nextRd > 0.001 ? nextRd : undefined;
+        }
+
+        // 2. Check moons inside host planet Roche limit -> tidal breakup into planetary ring
+        if (p.moons && p.moons.length > 0) {
+          for (let mIdx = p.moons.length - 1; mIdx >= 0; mIdx -= 1) {
+            const m = p.moons[mIdx];
+            const mRoche = computeRocheLimitRp(p, m);
+            if (m.semiMajorAxis < mRoche.fluidRp) {
+              const depth = Math.max(
+                0.08,
+                (mRoche.fluidRp - m.semiMajorAxis) / Math.max(0.1, mRoche.fluidRp)
+              );
+              const isRigid = m.semiMajorAxis < mRoche.rigidRp;
+              const baseRate = isRigid
+                ? 0.052 * (0.8 + depth * 1.45)
+                : 0.02 * (0.7 + depth * 1.15);
+              const nextRd = Math.min(1, (m.rocheDisruption ?? 0) + dt * baseRate * boost);
+              m.rocheDisruption = nextRd;
+              if (nextRd >= 1) {
+                p.hasRing = true;
+                p.ringOpacityBoost = Math.min(1, (p.ringOpacityBoost ?? 0) + 0.35);
+                p.moons.splice(mIdx, 1);
+                if (s.virtualKey) {
+                  s.isPersistentEdit = true;
+                  this.persistentVirtualKeys.add(s.virtualKey);
+                  this.activeVirtualStarByKey.delete(s.virtualKey);
+                  this.virtualMaskDirty = true;
+                  this.syncVirtualStarOverride(s, false);
+                }
+                starChanged = true;
+              }
+            } else if ((m.rocheDisruption ?? 0) > 0) {
+              const nextRd = Math.max(0, (m.rocheDisruption ?? 0) - dt * 0.08);
+              m.rocheDisruption = nextRd > 0.001 ? nextRd : undefined;
+            }
+          }
+        }
+      }
+
+      if (starChanged) {
+        this.planetDirtyStarIds.add(s.id);
+        this.topologyDirty = true;
+        this.renderDirty = true;
+      }
+    }
+  }
+
+  /**
+   * Aligns a planet's moon precisely to a solar eclipse (0°) or lunar eclipse (180°)
+   * along the exact 3D star-planet line WITHOUT moving the camera or changing view mode.
+   */
+  public alignEclipse(
+    starId: string,
+    planetId: string,
+    mode: 'solar' | 'lunar',
+    moonId?: string
+  ): boolean {
+    const idx = this.starIndexById.get(starId);
+    if (idx === undefined) return false;
+    const s = this.stars[idx];
+    const p = s?.planets.find((pl) => pl.id === planetId);
+    if (!s || !p || !p.moons || p.moons.length === 0) return false;
+    const m = (moonId ? p.moons.find((mn) => mn.id === moonId) : undefined) ?? p.moons[0];
+    if (!m) return false;
+
+    const px = Math.cos(p.angle) * p.semiMajorAxis;
+    const py = Math.sin(p.angle) * p.semiMajorAxis * Math.sin(p.inclination);
+    const pz = Math.sin(p.angle) * p.semiMajorAxis;
+    const dist = Math.hypot(px, py, pz);
+    if (dist < 1e-9) return false;
+
+    // Unit direction from planet to star (+S for solar eclipse, -S for lunar eclipse)
+    const sign = mode === 'solar' ? -1 : 1;
+    const tx = (px / dist) * sign;
+    const ty = (py / dist) * sign;
+    const tz = (pz / dist) * sign;
+
+    m.angle = Math.atan2(tz, tx);
+    const horiz = Math.hypot(tx, tz);
+    const sinA = Math.sin(m.angle);
+    if (Math.abs(sinA) > 0.08 && horiz > 1e-4) {
+      const reqSinInc = (ty / horiz) / sinA;
+      m.inclination = Math.asin(Math.max(-0.84, Math.min(0.84, reqSinInc)));
+    } else {
+      m.inclination = 0;
+    }
+
+    if (m.tidallyLocked) {
+      m.axialSpinAngle = (((-m.angle) % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2);
+    }
+
+    this.planetDirtyStarIds.add(s.id);
     this.renderDirty = true;
     return true;
   }
