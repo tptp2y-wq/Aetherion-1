@@ -190,6 +190,7 @@ export const BottomControlDock: React.FC<BottomControlDockProps> = ({
       }`}
     >
       <div
+        data-safe-bottom="true"
         className="pointer-events-auto flex w-full max-w-[1120px] flex-col items-center transition-transform duration-300 ease-out"
         style={{
           transform: collapsed ? 'translateY(calc(100% - 28px))' : 'translateY(0)',

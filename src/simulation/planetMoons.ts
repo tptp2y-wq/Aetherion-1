@@ -469,3 +469,111 @@ export function computeLunarEclipseFactor(
   const t = 1 - (perp - umbraR) / Math.max(1e-4, penumbraR - umbraR);
   return t * t * (3 - 2 * t);
 }
+
+/**
+ * Shared apparent angular radius (radians) of the host star matching the rendered 3D beacon disk.
+ */
+export function computeHostStarApparentRadiusRad(
+  starX: number,
+  starY: number,
+  starZ: number,
+  starLumSun: number,
+  starTempK: number,
+  isBlackHole: boolean,
+  planetX: number,
+  planetY: number,
+  planetZ: number,
+  sceneUnitsPerAu: number,
+  inSurface: boolean
+): number {
+  const distScene = Math.max(
+    0.0005,
+    Math.hypot(starX - planetX, starY - planetY, starZ - planetZ)
+  );
+  const distAu = Math.max(0.05, distScene / sceneUnitsPerAu);
+  const rSolar =
+    Math.sqrt(Math.max(1e-6, starLumSun)) *
+    Math.pow(5778 / Math.max(700, starTempK || 5778), 2);
+  const physAng = Math.asin(Math.min(0.42, (rSolar * 0.00465047) / distAu));
+  if (isBlackHole) {
+    return Math.max(
+      inSurface ? 0.026 : 0.024,
+      Math.min(0.14, physAng * (inSurface ? 1.4 : 1.35))
+    );
+  }
+  return Math.max(
+    inSurface ? 0.020 : 0.024,
+    Math.min(inSurface ? 0.135 : 0.18, physAng * 1.12)
+  );
+}
+
+/**
+ * Computes lunar eclipse totality [0..1] strictly when the moon is deep inside the host umbra.
+ * Stays 0 during penumbra and partial eclipse so blood-moon reddening appears ONLY at totality.
+ */
+export function computeLunarEclipseTotality(
+  sunDirX: number,
+  sunDirY: number,
+  sunDirZ: number,
+  moonPosX: number,
+  moonPosY: number,
+  moonPosZ: number,
+  moonRadiusRp: number,
+  planetRadius = 1.0
+): number {
+  const proj = -(moonPosX * sunDirX + moonPosY * sunDirY + moonPosZ * sunDirZ);
+  if (proj <= 0) return 0;
+  const perpSq = Math.max(
+    0,
+    moonPosX * moonPosX + moonPosY * moonPosY + moonPosZ * moonPosZ - proj * proj
+  );
+  const perp = Math.sqrt(perpSq);
+  const umbraR = planetRadius * 0.96;
+  const rM = Math.max(0.02, moonRadiusRp);
+  const deepInner = Math.max(0.05, umbraR - rM * 0.72);
+  const deepOuter = Math.max(deepInner + 0.04, umbraR - rM * 0.08);
+  if (perp >= deepOuter) return 0;
+  if (perp <= deepInner) return 1.0;
+  const t = 1 - (perp - deepInner) / Math.max(1e-4, deepOuter - deepInner);
+  return t * t * (3 - 2 * t);
+}
+
+/**
+ * Places a surface observer directly on the day-side intersection of the moon's shadow axis
+ * with the host planet sphere (radius obsRadiusRp), eliminating lateral parallax miss during eclipses.
+ */
+export function computeSolarEclipseObserverRp(
+  sunDirX: number,
+  sunDirY: number,
+  sunDirZ: number,
+  moonPosX: number,
+  moonPosY: number,
+  moonPosZ: number,
+  out: [number, number, number],
+  obsRadiusRp = 1.008
+): void {
+  const proj = moonPosX * sunDirX + moonPosY * sunDirY + moonPosZ * sunDirZ;
+  const px = moonPosX - proj * sunDirX;
+  const py = moonPosY - proj * sunDirY;
+  const pz = moonPosZ - proj * sunDirZ;
+  const perpSq = px * px + py * py + pz * pz;
+  const rSq = obsRadiusRp * obsRadiusRp;
+
+  if (perpSq < rSq) {
+    const along = Math.sqrt(Math.max(0, rSq - perpSq));
+    out[0] = px + sunDirX * along;
+    out[1] = py + sunDirY * along;
+    out[2] = pz + sunDirZ * along;
+  } else {
+    // Shadow ray narrowly misses the planet sphere: pick closest day-hemisphere point facing the axis
+    const pLen = Math.max(1e-6, Math.sqrt(perpSq));
+    const nx = (px / pLen) * 0.985 + sunDirX * 0.172;
+    const ny = (py / pLen) * 0.985 + sunDirY * 0.172;
+    const nz = (pz / pLen) * 0.985 + sunDirZ * 0.172;
+    const nLen = Math.max(1e-6, Math.hypot(nx, ny, nz));
+    out[0] = (nx / nLen) * obsRadiusRp;
+    out[1] = (ny / nLen) * obsRadiusRp;
+    out[2] = (nz / nLen) * obsRadiusRp;
+  }
+}
+

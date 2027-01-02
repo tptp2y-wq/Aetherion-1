@@ -10,6 +10,7 @@ import { UniverseEngine } from '../simulation/UniverseEngine';
 import {
   buildSpacecraftRig,
   createAllSkyFisheyeMaterial,
+  createSurfaceFrameMaskMaterial,
   SpacecraftRig,
 } from './spacecraftRig';
 import {
@@ -40,9 +41,12 @@ import {
 import { solvePlanetMagnetosphere } from '../simulation/planetMagnetosphere';
 import {
   buildMoonAsVirtualPlanet,
+  computeHostStarApparentRadiusRad,
   computeLunarEclipseFactor,
+  computeLunarEclipseTotality,
   computeMoonLocalPosRp,
   computeSolarEclipseFactor,
+  computeSolarEclipseObserverRp,
   resolveMoonBaseColorHex,
 } from '../simulation/planetMoons';
 import {
@@ -579,20 +583,28 @@ export class UniverseSceneController {
   private isOrbitDragging = false;
   private lastTouchPinchDist: number | null = null;
 
-  // Continuous 95°..360° all-sky fisheye camera-space 3x2 atlas pipeline (lazy-allocated)
+  // Unified 28°..360° surface HDR pipeline (direct linear RT <=94.5°, camera-space 3x2 atlas >94.5° -> reproject -> bloom -> frame mask -> ACESFilmic OutputPass)
   private fisheyeAtlasRT: THREE.WebGLRenderTarget | null = null;
-  private fisheyeFaceRes = 512;
+  private surfaceSceneRT: THREE.WebGLRenderTarget | null = null;
+  private surfaceComposer: EffectComposer | null = null;
+  private surfaceReprojectPass: ShaderPass | null = null;
+  private surfaceBloomPass: UnrealBloomPass | null = null;
+  private surfaceFramePass: ShaderPass | null = null;
+  private surfaceFrameMat: THREE.ShaderMaterial | null = null;
+  private fisheyeFaceRes = 960;
   private fisheyeFaceQuats: THREE.Quaternion[] = [];
   private fisheyeBgFaceCam: THREE.PerspectiveCamera | null = null;
   private fisheyeHeroFaceCam: THREE.PerspectiveCamera | null = null;
-  private fisheyeScene: THREE.Scene | null = null;
-  private fisheyeOrthoCam: THREE.OrthographicCamera | null = null;
-  private fisheyeQuadGeo: THREE.PlaneGeometry | null = null;
   private fisheyeMat: THREE.ShaderMaterial | null = null;
-  private fisheyeMesh: THREE.Mesh | null = null;
   private fisheyePrevViewport = new THREE.Vector4();
   private fisheyePrevScissor = new THREE.Vector4();
   private fisheyeSavedCoronaQuat = new THREE.Quaternion();
+  private surfaceSafeTopPx = 92;
+  private surfaceSafeBottomPx = 148;
+  private surfaceInvCamQuat = new THREE.Quaternion();
+  private surfaceLocalObsUp = new THREE.Vector3(0, 1, 0);
+  private surfaceLocalFwdH = new THREE.Vector3(0, 0, -1);
+  private surfaceLocalRightH = new THREE.Vector3(1, 0, 0);
 
   // Multi-scale 3D Spacecraft Flight Rig (surface <-> system <-> interstellar <-> intergalactic)
   private spacecraftRig: SpacecraftRig | null = null;
@@ -2880,7 +2892,7 @@ export class UniverseSceneController {
 
     this.syncSceneFromEngine(camDist, elapsedSec);
 
-    if (this.engine.planetViewMode === 'planet_surface' && this.surfaceFov > 94.5) {
+    if (this.engine.planetViewMode === 'planet_surface') {
       this.renderSurfaceFisheye();
     } else {
       if (this.composer && !this.isSoftwareGl && !this.isMobileActive) {
@@ -3079,6 +3091,25 @@ export class UniverseSceneController {
     if (this.composer) {
       this.composer.setSize(safeW, safeH);
       this.composer.setPixelRatio(dpr);
+    }
+    if (this.surfaceSceneRT) {
+      const rtW = Math.max(1, Math.floor(safeW * dpr));
+      const rtH = Math.max(1, Math.floor(safeH * dpr));
+      this.surfaceSceneRT.setSize(rtW, rtH);
+      const desiredFaceRes = this.isSoftwareGl
+        ? 384
+        : THREE.MathUtils.clamp(Math.ceil(Math.max(rtW, rtH) * 0.7), 640, 1024);
+      if (this.fisheyeAtlasRT && desiredFaceRes !== this.fisheyeFaceRes) {
+        this.fisheyeFaceRes = desiredFaceRes;
+        this.fisheyeAtlasRT.setSize(desiredFaceRes * 3, desiredFaceRes * 2);
+      }
+    }
+    if (this.surfaceComposer) {
+      this.surfaceComposer.setSize(safeW, safeH);
+      this.surfaceComposer.setPixelRatio(dpr);
+    }
+    if (this.surfaceBloomPass) {
+      this.surfaceBloomPass.resolution.set(safeW, safeH);
     }
     if (this.bloomPass) this.bloomPass.resolution.set(safeW, safeH);
     if (this.lensingPass) {
@@ -3427,7 +3458,7 @@ export class UniverseSceneController {
 
       this.syncSceneFromEngine(camDist, now / 1000);
 
-      if (this.engine.planetViewMode === 'planet_surface' && this.surfaceFov > 94.5) {
+      if (this.engine.planetViewMode === 'planet_surface') {
         this.renderSurfaceFisheye();
       } else {
         if (this.composer && !this.isSoftwareGl && !this.isMobileActive) {
@@ -5652,27 +5683,20 @@ export class UniverseSceneController {
 
     // Position crisp origin-centered host star beacon + corona in the real orbital light direction
     const beaconDist = 95;
-    const realSunDirLen = Math.max(
-      0.0005,
-      Math.hypot(star.x - _planetPos.x, star.y - _planetPos.y, star.z - _planetPos.z)
-    );
-    const distAu = Math.max(0.05, realSunDirLen / SCENE_UNITS_PER_AU);
     const lum1 = Math.max(1e-6, computeStellarLuminositySun(star));
-    const rSolar1 =
-      Math.sqrt(lum1) * Math.pow(5778 / Math.max(700, star.temperature || 5778), 2);
-    const physAng1 = Math.asin(Math.min(0.42, (rSolar1 * 0.00465047) / distAu));
-    const starVisAng1 =
-      star.stage === 'black_hole'
-        ? THREE.MathUtils.clamp(
-            physAng1 * (inSurface ? 1.4 : 1.35),
-            inSurface ? 0.026 : 0.024,
-            inSurface ? 0.14 : 0.14
-          )
-        : THREE.MathUtils.clamp(
-            physAng1 * (inSurface ? 1.12 : 1.12),
-            inSurface ? 0.020 : 0.024,
-            inSurface ? 0.135 : 0.18
-          );
+    const starVisAng1 = computeHostStarApparentRadiusRad(
+      star.x,
+      star.y,
+      star.z,
+      lum1,
+      star.temperature || 5778,
+      star.stage === 'black_hole',
+      _planetPos.x,
+      _planetPos.y,
+      _planetPos.z,
+      SCENE_UNITS_PER_AU,
+      inSurface
+    );
     const starDiskRadius1 = beaconDist * Math.tan(starVisAng1);
 
     // Unified high-pressure extinction (>= 8-10 bar begins dimming; strong attenuation at 20-30+ bar)
@@ -5811,6 +5835,7 @@ export class UniverseSceneController {
     const activeStretch = Math.min(1, activeRocheRd / 0.55);
     const activeCoreFade = THREE.MathUtils.smoothstep(activeRocheRd, 0.42, 1.0);
     const activeCoreShrink = 1.0 - activeCoreFade * 0.72;
+    this.heroTerrainMesh.visible = !inSurface || this.engine.showSurfaceGround;
     this.heroTerrainMesh.scale.set(
       activeCoreShrink * (1.0 + activeStretch * 0.88),
       activeCoreShrink * (1.0 - activeStretch * 0.28),
@@ -5864,7 +5889,14 @@ export class UniverseSceneController {
       tUni.uRocheDisruption.value = activeRocheRd;
     }
 
-    this.heroCloudMesh.visible = atmo.cloudDensity > 0.015 && atmo.totalPressureBar > 0.002;
+    if (tUni.uInsolation) {
+      tUni.uInsolation.value = atmo.stellarFluxEarth;
+    }
+
+    this.heroCloudMesh.visible =
+      (!inSurface || this.engine.showSurfaceGround) &&
+      atmo.cloudDensity > 0.015 &&
+      atmo.totalPressureBar > 0.002;
     this.heroCloudMesh.scale.setScalar((inSurface ? 1.032 : 1.012) * activeRdScale);
     this.heroCloudMesh.rotation.y = cloudRotY;
     const cUni = this.heroCloudMat.uniforms;
@@ -5932,6 +5964,12 @@ export class UniverseSceneController {
     );
     sUni.uTotalPressure.value = atmo.totalPressureBar;
     sUni.uHazeDensity.value = atmo.hazeDensity;
+    if (sUni.uShowGround) {
+      sUni.uShowGround.value = this.engine.showSurfaceGround ? 1.0 : 0.0;
+    }
+    if (sUni.uInsolation) {
+      sUni.uInsolation.value = atmo.stellarFluxEarth;
+    }
 
     this.heroRingMesh.visible = Boolean(planet.hasRing);
     if (planet.hasRing) {
@@ -5967,6 +6005,7 @@ export class UniverseSceneController {
     const moons = hostPlanet.moons ?? [];
     let maxSolarEclipse = 0;
     let selfLunarEclipse = 0;
+    let selfLunarTotality = 0;
 
     if (trackedMoon) {
       // 1. Compute moon's own lunar eclipse inside the host planet's shadow cone
@@ -5977,6 +6016,16 @@ export class UniverseSceneController {
         activeMoonLocalX,
         activeMoonLocalY,
         activeMoonLocalZ,
+        1.0
+      );
+      selfLunarTotality = computeLunarEclipseTotality(
+        _sunDir.x,
+        _sunDir.y,
+        _sunDir.z,
+        activeMoonLocalX,
+        activeMoonLocalY,
+        activeMoonLocalZ,
+        trackedMoon.radius,
         1.0
       );
 
@@ -6068,6 +6117,8 @@ export class UniverseSceneController {
       hptU.uSeasonalTempDelta.value = hAtmo.seasonalTempDeltaK;
       hptU.uEclipseDim.value = 1.0;
       hptU.uLunarEclipse.value = 0.0;
+      hptU.uLunarShadowActive.value = 0.0;
+      hptU.uLunarTotality.value = 0.0;
 
       const hasHostClouds = hAtmo.cloudDensity > 0.015 && hAtmo.totalPressureBar > 0.002;
       this.heroHostPlanetCloudMesh.visible = hasHostClouds;
@@ -6097,6 +6148,8 @@ export class UniverseSceneController {
         hpcU.uInsideSurface.value = 0.0;
         hpcU.uEclipseDim.value = 1.0;
         hpcU.uLunarEclipse.value = 0.0;
+        hpcU.uLunarShadowActive.value = 0.0;
+        hpcU.uLunarTotality.value = 0.0;
       }
 
       const hasHostAtmo = hAtmo.totalPressureBar > 0.002;
@@ -6172,6 +6225,16 @@ export class UniverseSceneController {
           smx,
           smy,
           smz,
+          1.0
+        );
+        const lunarTotality = computeLunarEclipseTotality(
+          _sunDir.x,
+          _sunDir.y,
+          _sunDir.z,
+          smx,
+          smy,
+          smz,
+          sib.radius,
           1.0
         );
 
@@ -6262,6 +6325,10 @@ export class UniverseSceneController {
         mtU.uSeasonalTempDelta.value = 0.0;
         mtU.uEclipseDim.value = 1.0;
         mtU.uLunarEclipse.value = lunarEclipse;
+        mtU.uLunarShadowActive.value = 1.0;
+        mtU.uLunarMoonCenterRp.value.set(smx, smy, smz);
+        mtU.uLunarMoonRadiusRp.value = sib.radius;
+        mtU.uLunarTotality.value = lunarTotality;
         if (mtU.uRocheDisruption) {
           mtU.uRocheDisruption.value = sibRd;
         }
@@ -6294,6 +6361,10 @@ export class UniverseSceneController {
           mcU.uInsideSurface.value = 0.0;
           mcU.uEclipseDim.value = 1.0;
           mcU.uLunarEclipse.value = lunarEclipse;
+          mcU.uLunarShadowActive.value = 1.0;
+          mcU.uLunarMoonCenterRp.value.set(smx, smy, smz);
+          mcU.uLunarMoonRadiusRp.value = sib.radius;
+          mcU.uLunarTotality.value = lunarTotality;
         }
 
         const hasMoonAtmo = mAtmo.totalPressureBar > 0.002;
@@ -6319,7 +6390,7 @@ export class UniverseSceneController {
           );
           mlU.uTotalPressure.value = mAtmo.totalPressureBar;
           mlU.uHazeDensity.value = mAtmo.hazeDensity;
-          mlU.uEclipseDim.value = 1.0 - lunarEclipse * 0.85;
+          mlU.uEclipseDim.value = 1.0 - lunarTotality * 0.85;
         }
       }
       for (let i = rigCursor; i < this.heroMoonRigs.length; i += 1) {
@@ -6342,7 +6413,7 @@ export class UniverseSceneController {
         const my = _moonPosScratch[1];
         const mz = _moonPosScratch[2];
 
-        // Host planet shadow umbra/penumbra check for lunar eclipse (blood moon)
+        // Host planet shadow umbra/penumbra check for real lunar eclipse shadow cone
         const lunarEclipse = computeLunarEclipseFactor(
           _sunDir.x,
           _sunDir.y,
@@ -6350,6 +6421,16 @@ export class UniverseSceneController {
           mx,
           my,
           mz,
+          1.0
+        );
+        const lunarTotality = computeLunarEclipseTotality(
+          _sunDir.x,
+          _sunDir.y,
+          _sunDir.z,
+          mx,
+          my,
+          mz,
+          moon.radius,
           1.0
         );
 
@@ -6484,6 +6565,10 @@ export class UniverseSceneController {
         mtU.uSeasonalTempDelta.value = 0.0;
         mtU.uEclipseDim.value = 1.0;
         mtU.uLunarEclipse.value = lunarEclipse;
+        mtU.uLunarShadowActive.value = 1.0;
+        mtU.uLunarMoonCenterRp.value.set(mx, my, mz);
+        mtU.uLunarMoonRadiusRp.value = moon.radius;
+        mtU.uLunarTotality.value = lunarTotality;
         if (mtU.uRocheDisruption) {
           mtU.uRocheDisruption.value = moonRd;
         }
@@ -6516,6 +6601,10 @@ export class UniverseSceneController {
           mcU.uInsideSurface.value = 0.0;
           mcU.uEclipseDim.value = 1.0;
           mcU.uLunarEclipse.value = lunarEclipse;
+          mcU.uLunarShadowActive.value = 1.0;
+          mcU.uLunarMoonCenterRp.value.set(mx, my, mz);
+          mcU.uLunarMoonRadiusRp.value = moon.radius;
+          mcU.uLunarTotality.value = lunarTotality;
         }
 
         const hasMoonAtmo = mAtmo.totalPressureBar > 0.002;
@@ -6541,18 +6630,33 @@ export class UniverseSceneController {
           );
           mlU.uTotalPressure.value = mAtmo.totalPressureBar;
           mlU.uHazeDensity.value = mAtmo.hazeDensity;
-          mlU.uEclipseDim.value = 1.0 - lunarEclipse * 0.85;
+          mlU.uEclipseDim.value = 1.0 - lunarTotality * 0.85;
         }
       }
     }
 
-    // Apply solar eclipse dimming & blood-moon lunar eclipse tint to hero body, clouds, sky dome, and sunlight
+    // Apply solar eclipse dimming & blood-moon lunar eclipse shadow cone to hero body, clouds, sky dome, and sunlight
     const solarEclipseDim = inSurface ? 1.0 - maxSolarEclipse * 0.94 : 1.0;
-    const effectiveSkyEclipse = Math.min(solarEclipseDim, 1.0 - selfLunarEclipse * 0.86);
+    const effectiveSkyEclipse = Math.min(solarEclipseDim, 1.0 - selfLunarTotality * 0.86);
     tUni.uEclipseDim.value = solarEclipseDim;
     tUni.uLunarEclipse.value = selfLunarEclipse;
     cUni.uEclipseDim.value = solarEclipseDim;
     cUni.uLunarEclipse.value = selfLunarEclipse;
+    if (trackedMoon) {
+      tUni.uLunarShadowActive.value = 1.0;
+      tUni.uLunarMoonCenterRp.value.set(activeMoonLocalX, activeMoonLocalY, activeMoonLocalZ);
+      tUni.uLunarMoonRadiusRp.value = trackedMoon.radius;
+      tUni.uLunarTotality.value = selfLunarTotality;
+      cUni.uLunarShadowActive.value = 1.0;
+      cUni.uLunarMoonCenterRp.value.set(activeMoonLocalX, activeMoonLocalY, activeMoonLocalZ);
+      cUni.uLunarMoonRadiusRp.value = trackedMoon.radius;
+      cUni.uLunarTotality.value = selfLunarTotality;
+    } else {
+      tUni.uLunarShadowActive.value = 0.0;
+      tUni.uLunarTotality.value = 0.0;
+      cUni.uLunarShadowActive.value = 0.0;
+      cUni.uLunarTotality.value = 0.0;
+    }
     lUni.uEclipseDim.value = effectiveSkyEclipse;
     sUni.uEclipseDim.value = effectiveSkyEclipse;
     this.heroSunLight.intensity =
@@ -8087,16 +8191,34 @@ export class UniverseSceneController {
       _vec3A.set(_moonPosScratch[0], _moonPosScratch[1], _moonPosScratch[2]).normalize();
     }
 
-    // Place observer so the target sits ~42° above the local horizon (day hemisphere for solar, night for lunar)
-    _surfEast.set(-_vec3A.z, 0, _vec3A.x);
-    if (_surfEast.lengthSq() < 1e-4) _surfEast.set(1, 0, 0);
-    _surfEast.normalize();
-    _surfNorth.crossVectors(_vec3A, _surfEast).normalize();
-    const worldObsNormal = _vec3B
-      .copy(_vec3A)
-      .multiplyScalar(0.67)
-      .addScaledVector(_surfNorth, 0.74)
-      .normalize();
+    // Place observer directly on the exact shadow axis for solar eclipses (zero parallax miss!),
+    // or ~42° elevation facing the moon on the night hemisphere for lunar eclipses.
+    const worldObsNormal = _vec3B;
+    if (mode === 'solar' && moon && !this.trackedMoonId) {
+      computeMoonLocalPosRp(moon, _moonPosScratch);
+      const obsOut: [number, number, number] = [0, 0, 0];
+      computeSolarEclipseObserverRp(
+        _sunDir.x,
+        _sunDir.y,
+        _sunDir.z,
+        _moonPosScratch[0],
+        _moonPosScratch[1],
+        _moonPosScratch[2],
+        obsOut,
+        1.008
+      );
+      worldObsNormal.set(obsOut[0], obsOut[1], obsOut[2]).normalize();
+    } else {
+      _surfEast.set(-_vec3A.z, 0, _vec3A.x);
+      if (_surfEast.lengthSq() < 1e-4) _surfEast.set(1, 0, 0);
+      _surfEast.normalize();
+      _surfNorth.crossVectors(_vec3A, _surfEast).normalize();
+      worldObsNormal
+        .copy(_vec3A)
+        .multiplyScalar(0.67)
+        .addScaledVector(_surfNorth, 0.74)
+        .normalize();
+    }
 
     const bodySpin = this.trackedMoonId && moon
       ? moon.tidallyLocked
@@ -8112,30 +8234,57 @@ export class UniverseSceneController {
     _surfEast.normalize();
     _surfNorth.crossVectors(worldObsNormal, _surfEast).normalize();
 
-    const dotN = THREE.MathUtils.clamp(_vec3A.dot(worldObsNormal), -0.99, 0.99);
+    const dotN = THREE.MathUtils.clamp(_vec3A.dot(worldObsNormal), -0.9998, 0.9998);
     const lookNorth = _vec3A.dot(_surfNorth);
     const lookEast = _vec3A.dot(_surfEast);
     this.surfaceElevationRad = THREE.MathUtils.clamp(
       Math.asin(dotN),
-      THREE.MathUtils.degToRad(10),
-      THREE.MathUtils.degToRad(78)
+      THREE.MathUtils.degToRad(6),
+      THREE.MathUtils.degToRad(89)
     );
     this.surfaceAzimuthRad = ((Math.atan2(lookEast, lookNorth) % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2);
     this.emitTelemetryNow();
   }
 
+  public setSurfaceSafeInsets(topPx: number, bottomPx: number): void {
+    this.surfaceSafeTopPx = Math.max(0, topPx);
+    this.surfaceSafeBottomPx = Math.max(0, bottomPx);
+  }
+
+  public setShowSurfaceGround(show: boolean): void {
+    this.engine.showSurfaceGround = show;
+    this.emitTelemetryNow();
+  }
+
   private ensureFisheyePipeline(): void {
-    if (this.fisheyeAtlasRT) return;
-    const faceRes = this.isSoftwareGl ? 256 : 640;
-    this.fisheyeFaceRes = faceRes;
+    if (this.surfaceComposer && this.fisheyeAtlasRT && this.surfaceSceneRT) return;
     const useHalfFloat =
       !this.isSoftwareGl &&
       this.renderer.capabilities.isWebGL2 &&
       (this.renderer.extensions.has('EXT_color_buffer_float') ||
         this.renderer.extensions.has('EXT_color_buffer_half_float'));
+    const rtType = useHalfFloat ? THREE.HalfFloatType : THREE.UnsignedByteType;
+    const dpr = this.renderer.getPixelRatio();
+    const w = Math.max(1, this.lastViewportW || this.container.clientWidth || 1280);
+    const h = Math.max(1, this.lastViewportH || this.container.clientHeight || 720);
+    const rtW = Math.max(1, Math.floor(w * dpr));
+    const rtH = Math.max(1, Math.floor(h * dpr));
+    const faceRes = this.isSoftwareGl
+      ? 384
+      : THREE.MathUtils.clamp(Math.ceil(Math.max(rtW, rtH) * 0.7), 640, 1024);
+    this.fisheyeFaceRes = faceRes;
 
     this.fisheyeAtlasRT = new THREE.WebGLRenderTarget(faceRes * 3, faceRes * 2, {
-      type: useHalfFloat ? THREE.HalfFloatType : THREE.UnsignedByteType,
+      type: rtType,
+      generateMipmaps: false,
+      minFilter: THREE.LinearFilter,
+      magFilter: THREE.LinearFilter,
+      depthBuffer: true,
+      stencilBuffer: false,
+    });
+
+    this.surfaceSceneRT = new THREE.WebGLRenderTarget(rtW, rtH, {
+      type: rtType,
       generateMipmaps: false,
       minFilter: THREE.LinearFilter,
       magFilter: THREE.LinearFilter,
@@ -8167,23 +8316,49 @@ export class UniverseSceneController {
 
     this.fisheyeBgFaceCam = new THREE.PerspectiveCamera(90, 1, this.camera.near, this.camera.far);
     this.fisheyeHeroFaceCam = new THREE.PerspectiveCamera(90, 1, 0.002, 200);
-    this.fisheyeScene = new THREE.Scene();
-    this.fisheyeOrthoCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
-    this.fisheyeQuadGeo = new THREE.PlaneGeometry(2, 2);
+
+    const composerRT = new THREE.WebGLRenderTarget(rtW, rtH, {
+      type: rtType,
+      generateMipmaps: false,
+      minFilter: THREE.LinearFilter,
+      magFilter: THREE.LinearFilter,
+      depthBuffer: false,
+      stencilBuffer: false,
+    });
+    this.surfaceComposer = new EffectComposer(this.renderer, composerRT);
     this.fisheyeMat = createAllSkyFisheyeMaterial();
     this.fisheyeMat.uniforms.uAtlas.value = this.fisheyeAtlasRT.texture;
+    this.fisheyeMat.uniforms.uDirectTex.value = this.surfaceSceneRT.texture;
     this.fisheyeMat.uniforms.uFaceRes.value = faceRes;
-    this.fisheyeMesh = new THREE.Mesh(this.fisheyeQuadGeo, this.fisheyeMat);
-    this.fisheyeMesh.frustumCulled = false;
-    this.fisheyeScene.add(this.fisheyeMesh);
+
+    this.surfaceReprojectPass = new ShaderPass(this.fisheyeMat);
+    this.surfaceComposer.addPass(this.surfaceReprojectPass);
+
+    // High threshold keeps snow/ice ground from blooming white while letting bright stars & sun glow gently
+    this.surfaceBloomPass = new UnrealBloomPass(
+      new THREE.Vector2(w, h),
+      0.16,
+      0.28,
+      0.96
+    );
+    this.surfaceComposer.addPass(this.surfaceBloomPass);
+
+    // Apply circular dome mask AFTER bloom so outer dark corners stay crisp pure space dark
+    this.surfaceFrameMat = createSurfaceFrameMaskMaterial();
+    this.surfaceFramePass = new ShaderPass(this.surfaceFrameMat);
+    this.surfaceComposer.addPass(this.surfaceFramePass);
+
+    this.surfaceComposer.addPass(new OutputPass());
   }
 
   private renderSurfaceFisheye(): void {
     this.ensureFisheyePipeline();
+    const surfaceRT = this.surfaceSceneRT!;
     const atlasRT = this.fisheyeAtlasRT!;
     const faceRes = this.fisheyeFaceRes;
     const bgCam = this.fisheyeBgFaceCam!;
     const heroCam = this.fisheyeHeroFaceCam!;
+    const useAtlas = this.surfaceFov > 94.5;
 
     const prevTarget = this.renderer.getRenderTarget();
     const prevAutoClear = this.renderer.autoClear;
@@ -8192,46 +8367,73 @@ export class UniverseSceneController {
     this.renderer.getScissor(this.fisheyePrevScissor);
     this.fisheyeSavedCoronaQuat.copy(this.heroSolarCoronaMesh.quaternion);
 
-    bgCam.near = this.camera.near;
-    bgCam.far = this.camera.far;
-    bgCam.fov = 90;
-    bgCam.aspect = 1;
-    bgCam.updateProjectionMatrix();
-
-    heroCam.near = this.heroCamera.near;
-    heroCam.far = this.heroCamera.far;
-    heroCam.fov = 90;
-    heroCam.aspect = 1;
-    heroCam.updateProjectionMatrix();
-
-    // Always draw all 6 faces so widescreen/ultrawide edges never sample empty tiles
     this.renderer.autoClear = false;
-    this.renderer.setRenderTarget(atlasRT);
-    this.renderer.setScissorTest(true);
 
-    for (let face = 0; face < 6; face += 1) {
-      const col = face % 3;
-      const row = Math.floor(face / 3);
-      const vx = col * faceRes;
-      const vy = row * faceRes;
-
-      bgCam.position.copy(this.camera.position);
-      bgCam.quaternion.copy(this.camera.quaternion).multiply(this.fisheyeFaceQuats[face]);
-      bgCam.updateMatrixWorld(true);
-
-      heroCam.position.copy(this.heroCamera.position);
-      heroCam.quaternion.copy(bgCam.quaternion);
-      heroCam.updateMatrixWorld(true);
-      this.heroSolarCoronaMesh.quaternion.copy(heroCam.quaternion);
-
-      this.renderer.setViewport(vx, vy, faceRes, faceRes);
-      this.renderer.setScissor(vx, vy, faceRes, faceRes);
+    if (!useAtlas) {
+      // Exact full-res linear HDR render (<= 94.5°) into the SAME bloom + ACES OutputPass as wide/360°
+      this.renderer.setScissorTest(false);
+      this.renderer.setRenderTarget(surfaceRT);
       this.renderer.clear(true, true, true);
-      this.renderer.render(this.scene, bgCam);
+      this.renderer.render(this.scene, this.camera);
       if (this.heroPlanetGroup.visible) {
         this.renderer.clearDepth();
-        this.renderer.render(this.heroScene, heroCam);
+        this.renderer.render(this.heroScene, this.heroCamera);
       }
+    } else {
+      bgCam.near = this.camera.near;
+      bgCam.far = this.camera.far;
+      bgCam.fov = 90;
+      bgCam.aspect = 1;
+      bgCam.updateProjectionMatrix();
+
+      heroCam.near = this.heroCamera.near;
+      heroCam.far = this.heroCamera.far;
+      heroCam.fov = 90;
+      heroCam.aspect = 1;
+      heroCam.updateProjectionMatrix();
+
+      // Match star angular pixel size between full-res surfaceSceneRT and 90° atlas faces
+      const rtH = Math.max(1, surfaceRT.height);
+      const atlasDpr = Math.max(0.55, this.appliedDpr * (faceRes / rtH));
+      const prevAllDpr = this.allStarsMat.uniforms.uPixelRatio.value;
+      const prevGalDpr = this.gpuGalaxyMat.uniforms.uPixelRatio.value;
+      const prevBgDpr = this.bgStarsMat.uniforms.uPixelRatio.value;
+      this.allStarsMat.uniforms.uPixelRatio.value = atlasDpr;
+      this.gpuGalaxyMat.uniforms.uPixelRatio.value = atlasDpr;
+      this.bgStarsMat.uniforms.uPixelRatio.value = atlasDpr;
+
+      // Always draw all 6 faces so widescreen/ultrawide edges never sample empty tiles
+      this.renderer.setRenderTarget(atlasRT);
+      this.renderer.setScissorTest(true);
+
+      for (let face = 0; face < 6; face += 1) {
+        const col = face % 3;
+        const row = Math.floor(face / 3);
+        const vx = col * faceRes;
+        const vy = row * faceRes;
+
+        bgCam.position.copy(this.camera.position);
+        bgCam.quaternion.copy(this.camera.quaternion).multiply(this.fisheyeFaceQuats[face]);
+        bgCam.updateMatrixWorld(true);
+
+        heroCam.position.copy(this.heroCamera.position);
+        heroCam.quaternion.copy(bgCam.quaternion);
+        heroCam.updateMatrixWorld(true);
+        this.heroSolarCoronaMesh.quaternion.copy(heroCam.quaternion);
+
+        this.renderer.setViewport(vx, vy, faceRes, faceRes);
+        this.renderer.setScissor(vx, vy, faceRes, faceRes);
+        this.renderer.clear(true, true, true);
+        this.renderer.render(this.scene, bgCam);
+        if (this.heroPlanetGroup.visible) {
+          this.renderer.clearDepth();
+          this.renderer.render(this.heroScene, heroCam);
+        }
+      }
+
+      this.allStarsMat.uniforms.uPixelRatio.value = prevAllDpr;
+      this.gpuGalaxyMat.uniforms.uPixelRatio.value = prevGalDpr;
+      this.bgStarsMat.uniforms.uPixelRatio.value = prevBgDpr;
     }
 
     this.heroSolarCoronaMesh.quaternion.copy(this.fisheyeSavedCoronaQuat);
@@ -8240,15 +8442,61 @@ export class UniverseSceneController {
     this.renderer.setViewport(this.fisheyePrevViewport);
     this.renderer.setScissor(this.fisheyePrevScissor);
 
-    // Reproject camera-space atlas onto screen with seamless rectilinear -> stereographic -> 360° fisheye
+    // Express true local orthonormal horizon basis (_surfNorth/_surfEast/_surfNormal + azimuth)
+    // in camera space so projection math has zero singularity even at elevation = 89°
+    this.surfaceInvCamQuat.copy(this.camera.quaternion).invert();
+    this.surfaceLocalObsUp.copy(_surfNormal).applyQuaternion(this.surfaceInvCamQuat).normalize();
+    _vec3A
+      .set(0, 0, 0)
+      .addScaledVector(_surfNorth, Math.cos(this.surfaceAzimuthRad))
+      .addScaledVector(_surfEast, Math.sin(this.surfaceAzimuthRad))
+      .normalize();
+    this.surfaceLocalFwdH.copy(_vec3A).applyQuaternion(this.surfaceInvCamQuat).normalize();
+    _vec3B.crossVectors(_vec3A, _surfNormal).normalize();
+    this.surfaceLocalRightH.copy(_vec3B).applyQuaternion(this.surfaceInvCamQuat).normalize();
+
+    const safeH = Math.max(1, this.lastViewportH || this.container.clientHeight || 720);
+    const aspect = this.camera.aspect || 1;
+    const fovRad = THREE.MathUtils.degToRad(this.surfaceFov);
+    const safeTop = THREE.MathUtils.clamp(this.surfaceSafeTopPx / safeH, 0.0, 0.30);
+    const safeBottom = THREE.MathUtils.clamp(this.surfaceSafeBottomPx / safeH, 0.0, 0.36);
+
     const u = this.fisheyeMat!.uniforms;
+    u.uUseAtlas.value = useAtlas ? 1.0 : 0.0;
+    u.uDirectTex.value = surfaceRT.texture;
     u.uAtlas.value = atlasRT.texture;
     u.uFaceRes.value = faceRes;
-    u.uAspect.value = this.camera.aspect || 1;
-    u.uFovRad.value = THREE.MathUtils.degToRad(this.surfaceFov);
+    u.uAspect.value = aspect;
+    u.uFovRad.value = fovRad;
+    u.uObsUp.value.copy(this.surfaceLocalObsUp);
+    u.uFwdH.value.copy(this.surfaceLocalFwdH);
+    u.uRightH.value.copy(this.surfaceLocalRightH);
+    u.uLookEl.value = this.surfaceElevationRad;
+    u.uSafeTop.value = safeTop;
+    u.uSafeBottom.value = safeBottom;
+    u.uShowGround.value = this.engine.showSurfaceGround ? 1.0 : 0.0;
 
-    this.renderer.clear(true, true, true);
-    this.renderer.render(this.fisheyeScene!, this.fisheyeOrthoCam!);
+    if (this.surfaceFrameMat) {
+      this.surfaceFrameMat.uniforms.uAspect.value = aspect;
+      this.surfaceFrameMat.uniforms.uFovRad.value = fovRad;
+      this.surfaceFrameMat.uniforms.uSafeTop.value = safeTop;
+      this.surfaceFrameMat.uniforms.uSafeBottom.value = safeBottom;
+    }
+
+    if (this.surfaceBloomPass) {
+      this.surfaceBloomPass.enabled =
+        !this.isMobileActive && !this.isSoftwareGl && this.graphicsConfig.bloomEnabled;
+      this.surfaceBloomPass.strength = THREE.MathUtils.clamp(
+        this.graphicsConfig.bloomStrength * 0.16,
+        0.0,
+        0.24
+      );
+      this.surfaceBloomPass.radius = 0.28;
+      this.surfaceBloomPass.threshold = 0.96;
+    }
+
+    this.renderer.autoClear = true;
+    this.surfaceComposer!.render();
     this.renderer.autoClear = prevAutoClear;
   }
 
@@ -8612,8 +8860,11 @@ export class UniverseSceneController {
     window.removeEventListener('keyup', this.handleKeyUp);
 
     this.fisheyeAtlasRT?.dispose();
-    this.fisheyeQuadGeo?.dispose();
+    this.surfaceSceneRT?.dispose();
+    this.surfaceBloomPass?.dispose();
+    this.surfaceComposer?.dispose();
     this.fisheyeMat?.dispose();
+    this.surfaceFrameMat?.dispose();
     this.spacecraftRig?.dispose();
 
     for (const bundle of this.detailBundles.values()) {

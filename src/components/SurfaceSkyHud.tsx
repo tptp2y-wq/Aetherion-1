@@ -3,6 +3,8 @@ import {
   ChevronDown,
   ChevronUp,
   Compass,
+  Eye,
+  EyeOff,
   Globe,
   LogOut,
   Magnet,
@@ -45,6 +47,7 @@ interface SurfaceSkyHudProps {
   canAlignEclipse?: boolean;
   onAlignEclipse?: (mode: 'solar' | 'lunar') => void;
   onSetSurfaceFov?: (deg: number) => void;
+  onToggleSurfaceGround?: () => void;
   onEnterSpacecraft?: () => void;
 }
 
@@ -69,6 +72,7 @@ export const SurfaceSkyHud: React.FC<SurfaceSkyHudProps> = ({
   canAlignEclipse = false,
   onAlignEclipse,
   onSetSurfaceFov,
+  onToggleSurfaceGround,
   onEnterSpacecraft,
 }) => {
   const mode = telemetry.planetViewMode;
@@ -93,7 +97,7 @@ export const SurfaceSkyHud: React.FC<SurfaceSkyHudProps> = ({
         className={`pointer-events-auto fixed z-20 rounded-xl bg-[#0B0F19]/95 border border-slate-800/90 shadow-2xl ${
           isMobileActive
             ? 'inset-x-2.5 top-12 px-3 py-2'
-            : 'top-16 right-5 px-3 py-2'
+            : 'top-[4.75rem] right-5 px-3 py-2'
         }`}
       >
         <div className="flex items-center justify-between gap-2.5">
@@ -134,7 +138,7 @@ export const SurfaceSkyHud: React.FC<SurfaceSkyHudProps> = ({
       className={`pointer-events-auto fixed z-20 rounded-xl bg-[#0B0F19]/95 border border-slate-800/90 shadow-2xl ${
         isMobileActive
           ? 'inset-x-2.5 top-12 px-3 py-2'
-          : 'top-16 right-5 w-auto max-w-[490px] px-3.5 py-2.5'
+          : 'top-[4.75rem] right-5 w-auto max-w-[490px] px-3.5 py-2.5'
       }`}
     >
       <div className="flex items-center justify-between gap-3">
@@ -297,6 +301,25 @@ export const SurfaceSkyHud: React.FC<SurfaceSkyHudProps> = ({
                     <span>월식 보기</span>
                   </button>
                 </>
+              )}
+              {onToggleSurfaceGround && (
+                <button
+                  type="button"
+                  onClick={onToggleSurfaceGround}
+                  title="360° 전천구 관측 시 지표면 표시 또는 숨김"
+                  className={`flex items-center gap-1 px-2 py-0.5 rounded border text-[10px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                    telemetry.showSurfaceGround
+                      ? 'bg-slate-900 border-slate-700 text-slate-300 hover:text-white'
+                      : 'bg-sky-500/25 border-sky-400/55 text-sky-200'
+                  }`}
+                >
+                  {telemetry.showSurfaceGround ? (
+                    <Eye className="w-3 h-3" />
+                  ) : (
+                    <EyeOff className="w-3 h-3" />
+                  )}
+                  <span>{telemetry.showSurfaceGround ? '지표면 표시' : '지표면 숨김'}</span>
+                </button>
               )}
               {telemetry.activePresetId === 'virgo_supercluster' && (
                 <button

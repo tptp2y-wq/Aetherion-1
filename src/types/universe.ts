@@ -529,6 +529,7 @@ export interface TelemetrySnapshot {
   surfaceAzimuthDeg: number;
   surfaceElevationDeg: number;
   surfaceFovDeg: number;
+  showSurfaceGround: boolean;
   eclipseSeek: EclipseSeekState | null;
   spacecraftActive: boolean;
   spacecraftView: 'cockpit' | 'chase';

@@ -109,6 +109,7 @@ export const TopTelemetryBar: React.FC<TopTelemetryBarProps> = ({
   if (collapsed) {
     return (
       <header
+        data-safe-top="true"
         className={`pointer-events-none fixed top-0 left-0 right-0 z-20 flex items-center justify-between gap-2 ${
           isMobileActive ? 'px-2.5 py-2' : 'px-5 py-3.5'
         }`}
@@ -144,6 +145,7 @@ export const TopTelemetryBar: React.FC<TopTelemetryBarProps> = ({
 
   return (
     <header
+      data-safe-top="true"
       className={`pointer-events-none fixed top-0 left-0 right-0 z-20 flex flex-wrap items-start justify-between gap-2 max-w-full ${
         isMobileActive ? 'px-2.5 py-2' : 'px-4 py-2.5'
       }`}

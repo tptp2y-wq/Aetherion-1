@@ -220,6 +220,7 @@ export default function App() {
     surfaceAzimuthDeg: 0,
     surfaceElevationDeg: 42,
     surfaceFovDeg: 56,
+    showSurfaceGround: true,
     eclipseSeek: null,
     spacecraftActive: false,
     spacecraftView: 'chase',
@@ -944,6 +945,74 @@ export default function App() {
     controllerRef.current?.setSurfaceFov(deg);
     controllerRef.current?.emitTelemetryNow();
   }, []);
+
+  const handleToggleSurfaceGround = useCallback(() => {
+    const engine = engineRef.current;
+    const ctrl = controllerRef.current;
+    if (!engine || !ctrl) return;
+    ctrl.setShowSurfaceGround(!engine.showSurfaceGround);
+  }, []);
+
+  useEffect(() => {
+    const ctrl = controllerRef.current;
+    if (!ctrl) return;
+    if (allUiHidden) {
+      ctrl.setSurfaceSafeInsets(14, 14);
+      return;
+    }
+
+    const measure = () => {
+      const topEl = document.querySelector<HTMLElement>('[data-safe-top="true"]');
+      const botEl = document.querySelector<HTMLElement>('[data-safe-bottom="true"]');
+      const topFallback = telemetry.isMobileActive
+        ? topBarCollapsed
+          ? 44
+          : 68
+        : topBarCollapsed
+        ? 52
+        : 92;
+      const botFallback = telemetry.isMobileActive
+        ? dockCollapsed
+          ? 48
+          : 152
+        : dockCollapsed
+        ? 52
+        : 146;
+
+      const vh = window.innerHeight || 720;
+      let topPx = topFallback;
+      if (topEl) {
+        const r = topEl.getBoundingClientRect();
+        if (r.height > 0) {
+          topPx = Math.max(12, Math.ceil(r.bottom + 8));
+        }
+      }
+      let bottomPx = botFallback;
+      if (botEl) {
+        const r = botEl.getBoundingClientRect();
+        if (r.height > 0) {
+          bottomPx = Math.max(12, Math.ceil(vh - r.top + 8));
+        }
+      }
+      ctrl.setSurfaceSafeInsets(topPx, bottomPx);
+    };
+
+    const rafId = window.requestAnimationFrame(measure);
+    const timerId = window.setTimeout(measure, 340);
+    window.addEventListener('resize', measure);
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(measure) : null;
+    const topEl = document.querySelector<HTMLElement>('[data-safe-top="true"]');
+    const botEl = document.querySelector<HTMLElement>('[data-safe-bottom="true"]');
+    if (ro && topEl) ro.observe(topEl);
+    if (ro && botEl) ro.observe(botEl);
+
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      window.clearTimeout(timerId);
+      window.removeEventListener('resize', measure);
+      ro?.disconnect();
+    };
+  }, [topBarCollapsed, dockCollapsed, allUiHidden, telemetry.isMobileActive, telemetry.planetViewMode]);
 
   const handleToggleSpacecraft = useCallback(() => {
     const ctrl = controllerRef.current;
@@ -2053,6 +2122,7 @@ export default function App() {
             }
           }}
           onSetSurfaceFov={handleSetSurfaceFov}
+          onToggleSurfaceGround={handleToggleSurfaceGround}
           onEnterSpacecraft={handleEnterSpacecraft}
         />
       )}

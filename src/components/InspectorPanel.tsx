@@ -531,7 +531,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
 
   const containerClass = isMobileActive
     ? 'fixed inset-x-0 bottom-0 z-30 max-h-[62vh] overflow-y-auto cosmos-scroll rounded-t-2xl bg-[#0B0F19]/96 border-t border-slate-700/90 px-4 pt-2.5 pb-5 shadow-2xl'
-    : 'fixed top-20 left-5 z-20 w-80 max-h-[calc(100vh-14.5rem)] overflow-y-auto cosmos-scroll rounded-xl bg-[#0B0F19]/95 border border-slate-800/90 p-4 shadow-2xl';
+    : 'fixed top-[5.75rem] left-5 z-20 w-80 max-h-[calc(100vh-15.5rem)] overflow-y-auto cosmos-scroll rounded-xl bg-[#0B0F19]/95 border border-slate-800/90 p-4 shadow-2xl';
 
   if (collapsed) {
     return (
@@ -539,7 +539,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
         className={
           isMobileActive
             ? 'fixed bottom-16 left-1/2 -translate-x-1/2 z-30'
-            : 'fixed top-20 left-5 z-20'
+            : 'fixed top-[5.75rem] left-5 z-20'
         }
       >
         <button
@@ -1197,9 +1197,16 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                                           </span>
                                         </span>
                                         <div className="flex items-center gap-1 shrink-0">
-                                          <span className="font-mono-tabular text-sky-300">
-                                            {formatBarShort(pVal)} bar
-                                          </span>
+                                          <CompactNumberInput
+                                            value={pVal}
+                                            decimals={pVal < 1 ? 3 : pVal < 10 ? 2 : 1}
+                                            min={0}
+                                            max={250}
+                                            step={pVal < 1 ? 0.01 : 0.1}
+                                            unit="bar"
+                                            ariaLabel={`${spec?.nameKo ?? gId} 부분압 (bar)`}
+                                            onCommit={(val) => updateGasPartialPressure(gId, val)}
+                                          />
                                           <button
                                             type="button"
                                             onClick={() => updateGasPartialPressure(gId, 0)}
@@ -1680,12 +1687,23 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                       <span className="text-[11px] font-semibold text-slate-200">
                         자전축 기울기 · 자동 계절
                       </span>
-                      <span className="font-mono-tabular text-[11px] text-amber-300 font-semibold">
-                        {(
+                      <CompactNumberInput
+                        value={
                           activePlanet.axialTiltDeg ??
                           getDefaultAxialTiltDeg(activePlanet.planetType)
-                        ).toFixed(1)}°
-                      </span>
+                        }
+                        decimals={1}
+                        min={0}
+                        max={180}
+                        step={0.5}
+                        unit="°"
+                        ariaLabel="자전축 기울기 (도)"
+                        onCommit={(val) =>
+                          onUpdatePlanet(inspected.id, activePlanet.id, {
+                            axialTiltDeg: val,
+                          })
+                        }
+                      />
                     </div>
 
                     <input
@@ -1835,11 +1853,22 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   </div>
 
                   <div>
-                    <div className="flex justify-between mb-0.5">
+                    <div className="flex items-center justify-between mb-0.5">
                       <span className="text-slate-400">궤도 경사각</span>
-                      <span className="font-mono-tabular text-slate-200">
-                        {((activePlanet.inclination * 180) / Math.PI).toFixed(1)}°
-                      </span>
+                      <CompactNumberInput
+                        value={(activePlanet.inclination * 180) / Math.PI}
+                        decimals={1}
+                        min={-43}
+                        max={43}
+                        step={0.5}
+                        unit="°"
+                        ariaLabel="행성 궤도 경사각 (도)"
+                        onCommit={(deg) =>
+                          onUpdatePlanet(inspected.id, activePlanet.id, {
+                            inclination: (deg * Math.PI) / 180,
+                          })
+                        }
+                      />
                     </div>
                     <input
                       type="range"
@@ -1964,9 +1993,27 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                                 aria-label={`${share.nameKo} 비율`}
                                 className="cosmos-slider flex-1"
                               />
-                              <span className="w-8 text-right font-mono-tabular text-[10px] text-sky-300 shrink-0">
-                                {share.percent}%
-                              </span>
+                              <CompactNumberInput
+                                value={Math.round(share.weight)}
+                                decimals={0}
+                                min={0}
+                                max={100}
+                                step={1}
+                                unit="%"
+                                ariaLabel={`${share.nameKo} 비중`}
+                                onCommit={(val) => {
+                                  const next = { ...rawMinerals };
+                                  if (val <= 0) {
+                                    delete next[share.id];
+                                  } else {
+                                    next[share.id] = val;
+                                  }
+                                  onUpdatePlanet(inspected.id, activePlanet.id, {
+                                    surfaceMinerals: next,
+                                    surfaceColorAuto: true,
+                                  });
+                                }}
+                              />
                               {mineralInfo.shares.length > 1 && (
                                 <button
                                   type="button"
@@ -2478,9 +2525,23 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                                     <div>
                                       <div className="flex items-center justify-between text-[10px] mb-0.5">
                                         <span className="text-slate-400">궤도 반지름</span>
-                                        <span className="font-mono-tabular text-slate-200">
-                                          {activeMoon.semiMajorAxis.toFixed(2)} Rp
-                                        </span>
+                                        <CompactNumberInput
+                                          value={activeMoon.semiMajorAxis}
+                                          decimals={2}
+                                          min={MIN_MOON_SEMI_MAJOR_RP}
+                                          max={MAX_MOON_SEMI_MAJOR_RP}
+                                          step={0.05}
+                                          unit="Rp"
+                                          ariaLabel="위성 궤도 반지름 (Rp)"
+                                          onCommit={(val) =>
+                                            onUpdateMoon(
+                                              inspected.id,
+                                              activePlanet.id,
+                                              activeMoon.id,
+                                              { semiMajorAxis: val }
+                                            )
+                                          }
+                                        />
                                       </div>
                                       <input
                                         type="range"
@@ -2503,9 +2564,23 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                                     <div>
                                       <div className="flex items-center justify-between text-[10px] mb-0.5">
                                         <span className="text-slate-400">위성 크기</span>
-                                        <span className="font-mono-tabular text-slate-200">
-                                          {activeMoon.radius.toFixed(2)} Rp
-                                        </span>
+                                        <CompactNumberInput
+                                          value={activeMoon.radius}
+                                          decimals={2}
+                                          min={MIN_MOON_RADIUS_RP}
+                                          max={MAX_MOON_RADIUS_RP}
+                                          step={0.01}
+                                          unit="Rp"
+                                          ariaLabel="위성 크기 (Rp)"
+                                          onCommit={(val) =>
+                                            onUpdateMoon(
+                                              inspected.id,
+                                              activePlanet.id,
+                                              activeMoon.id,
+                                              { radius: val }
+                                            )
+                                          }
+                                        />
                                       </div>
                                       <input
                                         type="range"
@@ -2528,9 +2603,23 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                                     <div>
                                       <div className="flex items-center justify-between text-[10px] mb-0.5">
                                         <span className="text-slate-400">궤도 경사각</span>
-                                        <span className="font-mono-tabular text-slate-200">
-                                          {((activeMoon.inclination * 180) / Math.PI).toFixed(1)}°
-                                        </span>
+                                        <CompactNumberInput
+                                          value={(activeMoon.inclination * 180) / Math.PI}
+                                          decimals={1}
+                                          min={-43}
+                                          max={43}
+                                          step={0.5}
+                                          unit="°"
+                                          ariaLabel="위성 궤도 경사각 (도)"
+                                          onCommit={(deg) =>
+                                            onUpdateMoon(
+                                              inspected.id,
+                                              activePlanet.id,
+                                              activeMoon.id,
+                                              { inclination: (deg * Math.PI) / 180 }
+                                            )
+                                          }
+                                        />
                                       </div>
                                       <input
                                         type="range"
@@ -2649,9 +2738,23 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                                       <div>
                                         <div className="flex items-center justify-between text-[10px] mb-0.5">
                                           <span className="text-slate-400">자전 주기</span>
-                                          <span className="font-mono-tabular text-slate-200">
-                                            {(activeMoon.axialRotationPeriodHours ?? 28).toFixed(0)} h
-                                          </span>
+                                          <CompactNumberInput
+                                            value={Math.abs(activeMoon.axialRotationPeriodHours ?? 28)}
+                                            decimals={0}
+                                            min={4}
+                                            max={240}
+                                            step={1}
+                                            unit="h"
+                                            ariaLabel="위성 자전 주기 (시간)"
+                                            onCommit={(val) =>
+                                              onUpdateMoon(
+                                                inspected.id,
+                                                activePlanet.id,
+                                                activeMoon.id,
+                                                { axialRotationPeriodHours: val }
+                                              )
+                                            }
+                                          />
                                         </div>
                                         <input
                                           type="range"
@@ -2761,9 +2864,16 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                                               <span className="text-slate-400">
                                                 {gMeta.formula} ({gMeta.nameKo})
                                               </span>
-                                              <span className="font-mono-tabular text-slate-200">
-                                                {formatBarShort(curBar)} bar
-                                              </span>
+                                              <CompactNumberInput
+                                                value={curBar}
+                                                decimals={curBar < 1 ? 3 : curBar < 10 ? 2 : 1}
+                                                min={0}
+                                                max={250}
+                                                step={curBar < 1 ? 0.01 : 0.1}
+                                                unit="bar"
+                                                ariaLabel={`${gMeta.nameKo} 부분압 (bar)`}
+                                                onCommit={(val) => updateMoonGas(gid, val)}
+                                              />
                                             </div>
                                             <input
                                               type="range"

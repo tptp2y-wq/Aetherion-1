@@ -63,6 +63,7 @@ import {
   PLANET_TYPE_ORDER,
   PLANET_TYPE_PRESETS,
   sampleTemperatureInClass,
+  SCENE_UNITS_PER_AU,
   SPECTRAL_ORDER,
   SPECTRAL_PRESETS,
   STAGE_INDEX,
@@ -85,11 +86,13 @@ import {
 import { PLANET_RING_ORDER } from './planetRings';
 import {
   computeDefaultNodalPrecessionRate,
+  computeHostStarApparentRadiusRad,
   computeLunarEclipseFactor,
   computeMoonKeplerAngularSpeed,
   computeMoonLocalPosRp,
   computeRocheLimitRp,
   computeSolarEclipseFactor,
+  computeSolarEclipseObserverRp,
   computeStarRocheLimitScene,
   createDefaultMoon,
   MAX_MOON_ANGULAR_SPEED,
@@ -360,6 +363,7 @@ export class UniverseEngine {
   public surfaceAzimuthDeg = 0;
   public surfaceElevationDeg = 42;
   public surfaceFovDeg = 56;
+  public showSurfaceGround = true;
   public eclipseSeek: EclipseSeekState | null = null;
   private eclipseSeekRealElapsed = 0;
   private eclipseSeekStartNodeErr = 1;
@@ -4941,7 +4945,7 @@ export class UniverseEngine {
       m.nodalPrecessionRate = computeDefaultNodalPrecessionRate(m.angularSpeed);
     }
 
-    const metrics = this.computeEclipseSeekMetrics(p, m, mode);
+    const metrics = this.computeEclipseSeekMetrics(s, p, m, mode);
     this.eclipseSeekRealElapsed = 0;
     this.eclipseSeekStartNodeErr = Math.max(0.08, metrics.nodeErrRad);
     this.eclipseSeekStartPhaseErr = Math.max(0.15, metrics.phaseErrRad);
@@ -4973,6 +4977,7 @@ export class UniverseEngine {
   }
 
   private computeEclipseSeekMetrics(
+    s: StarEntity,
     p: PlanetOrbit,
     m: MoonOrbit,
     mode: 'solar' | 'lunar'
@@ -4993,6 +4998,11 @@ export class UniverseEngine {
     lunarOverlap: number;
     totalAngRad: number;
     targetNodeAngle: number;
+    sunAngRad: number;
+    obsMoonAngRad: number;
+    obsSepRad: number;
+    lunarPerpRp: number;
+    lunarProjRp: number;
   } {
     const px = Math.cos(p.angle) * p.semiMajorAxis;
     const py = Math.sin(p.angle) * p.semiMajorAxis * Math.sin(p.inclination);
@@ -5027,7 +5037,51 @@ export class UniverseEngine {
     const totalAngRad = Math.acos(dot3);
 
     // Ecliptic latitude difference relative to star-planet line
-    const eclipticLatRad = Math.abs(Math.asin(Math.max(-1, Math.min(1, moonDy))) - Math.asin(Math.max(-1, Math.min(1, ty))));
+    const eclipticLatRad = Math.abs(
+      Math.asin(Math.max(-1, Math.min(1, moonDy))) -
+        Math.asin(Math.max(-1, Math.min(1, ty)))
+    );
+
+    // Shared apparent host star angular radius matching UniverseSceneController exactly
+    const sunLum = computeStellarLuminositySun(s);
+    const sunAngRad = computeHostStarApparentRadiusRad(
+      s.x,
+      s.y,
+      s.z,
+      sunLum,
+      s.temperature || 5778,
+      s.stage === 'black_hole',
+      s.x + px,
+      s.y + py,
+      s.z + pz,
+      SCENE_UNITS_PER_AU,
+      true
+    );
+
+    // Compute exact surface observer position directly on the moon's shadow axis (eliminates parallax miss)
+    const obs: [number, number, number] = [0, 0, 0];
+    computeSolarEclipseObserverRp(sunDx, sunDy, sunDz, mScratch[0], mScratch[1], mScratch[2], obs, 1.008);
+    const omx = mScratch[0] - obs[0];
+    const omy = mScratch[1] - obs[1];
+    const omz = mScratch[2] - obs[2];
+    const omDist = Math.max(0.35, Math.hypot(omx, omy, omz));
+    const oDirX = omx / omDist;
+    const oDirY = omy / omDist;
+    const oDirZ = omz / omDist;
+    const obsDot = Math.max(-1, Math.min(1, oDirX * sunDx + oDirY * sunDy + oDirZ * sunDz));
+    const obsSepRad = Math.acos(obsDot);
+    const obsMoonAngRad = Math.asin(Math.min(0.45, m.radius / omDist));
+
+    // Lunar eclipse cylinder distance from anti-solar umbra axis
+    const lunarProjRp = -(mScratch[0] * sunDx + mScratch[1] * sunDy + mScratch[2] * sunDz);
+    const lunarPerpSq = Math.max(
+      0,
+      mScratch[0] * mScratch[0] +
+        mScratch[1] * mScratch[1] +
+        mScratch[2] * mScratch[2] -
+        lunarProjRp * lunarProjRp
+    );
+    const lunarPerpRp = Math.sqrt(lunarPerpSq);
 
     // Shortest distance from moon's line of nodes (Ω or Ω+π) to target syzygy azimuth
     const omega = m.ascendingNode ?? 0;
@@ -5037,8 +5091,25 @@ export class UniverseEngine {
       return r;
     };
     const rawNodeErr = Math.abs(m.inclination) < 0.015 ? 0 : wrapPi(omega - targetAz);
-    const solarOverlap = computeSolarEclipseFactor(sunDx, sunDy, sunDz, moonDx, moonDy, moonDz, 0.048, Math.max(0.03, Math.asin(Math.min(0.45, m.radius / mDist))));
-    const lunarOverlap = computeLunarEclipseFactor(sunDx, sunDy, sunDz, mScratch[0], mScratch[1], mScratch[2], 1.0);
+    const solarOverlap = computeSolarEclipseFactor(
+      sunDx,
+      sunDy,
+      sunDz,
+      oDirX,
+      oDirY,
+      oDirZ,
+      sunAngRad,
+      obsMoonAngRad
+    );
+    const lunarOverlap = computeLunarEclipseFactor(
+      sunDx,
+      sunDy,
+      sunDz,
+      mScratch[0],
+      mScratch[1],
+      mScratch[2],
+      1.0
+    );
 
     return {
       sunDx,
@@ -5057,6 +5128,11 @@ export class UniverseEngine {
       lunarOverlap,
       totalAngRad,
       targetNodeAngle: targetAz,
+      sunAngRad,
+      obsMoonAngRad,
+      obsSepRad,
+      lunarPerpRp,
+      lunarProjRp,
     };
   }
 
@@ -5074,7 +5150,7 @@ export class UniverseEngine {
     }
 
     this.eclipseSeekRealElapsed += clampedRealSec;
-    const preMetrics = this.computeEclipseSeekMetrics(p, m, seek.mode);
+    const preMetrics = this.computeEclipseSeekMetrics(s, p, m, seek.mode);
     const moonSpeed = Math.max(0.02, Math.abs(m.angularSpeed));
     const nodeRate =
       Math.abs(m.nodalPrecessionRate ?? 0) > 1e-4
@@ -5083,9 +5159,9 @@ export class UniverseEngine {
     const absNodeRate = Math.max(0.015, Math.abs(nodeRate));
 
     // Adaptive visual fast-forward speed:
-    // - Phase 1 (seeking): smoothly precess Ω across the ecliptic line over ~1.4-2.2s
-    // - Phase 2 (approaching): decelerate cleanly so the moon visibly approaches first contact
-    const needsNode = Math.abs(m.inclination) >= 0.018 && preMetrics.nodeErrRad > 0.045;
+    // - Phase 1 (seeking): smoothly precess Ω across the ecliptic line
+    // - Phase 2 (approaching): decelerate finely so disks kiss at exact first contact (< 0.1° error)
+    const needsNode = Math.abs(m.inclination) >= 0.015 && preMetrics.nodeErrRad > 0.02;
     let targetMoonRadPerRealSec: number;
     let dtNodeFactor = 1.0;
 
@@ -5093,13 +5169,12 @@ export class UniverseEngine {
       seek.status = 'seeking';
       const targetOmegaRadPerSec = Math.max(0.28, Math.min(0.95, preMetrics.nodeErrRad * 1.65));
       const dtYearsPerRealSec = targetOmegaRadPerSec / (6.0 * absNodeRate);
-      // Clamp visual moon angular speed so the orbit visibly sweeps cleanly instead of strobing randomly
       targetMoonRadPerRealSec = Math.min(24.0, moonSpeed * 6.0 * dtYearsPerRealSec);
       dtNodeFactor = targetOmegaRadPerSec / Math.max(0.001, targetMoonRadPerRealSec * (absNodeRate / moonSpeed));
       dtNodeFactor = Math.max(1.0, Math.min(18.0, dtNodeFactor));
     } else {
       seek.status = 'approaching';
-      targetMoonRadPerRealSec = Math.max(0.32, Math.min(3.6, preMetrics.phaseErrRad * 3.1));
+      targetMoonRadPerRealSec = Math.max(0.14, Math.min(3.2, preMetrics.phaseErrRad * 3.0));
       dtNodeFactor = 0.0;
     }
 
@@ -5141,17 +5216,16 @@ export class UniverseEngine {
             mn.nodalPrecessionRate ?? computeDefaultNodalPrecessionRate(mn.angularSpeed);
           if (isTarget) {
             if (needsNode) {
-              // Check node error before stepping so we stop cleanly at the crossing instead of overshooting
-              const mBefore = this.computeEclipseSeekMetrics(p, mn, seek.mode);
-              if (mBefore.nodeErrRad <= 0.042) {
-                // Hold right on the ecliptic node while moon finishes closing phase to first contact
+              const mBefore = this.computeEclipseSeekMetrics(s, p, mn, seek.mode);
+              if (mBefore.nodeErrRad <= 0.018) {
+                // Hold right on the ecliptic node while moon closes to exact first contact
               } else {
                 const stepNode = baseNodeRate * 6.0 * subYears * dtNodeFactor;
                 mn.ascendingNode = (mn.ascendingNode ?? 0) + stepNode;
               }
             } else {
-              // Keep nodal alignment gently locked right at crossing during final contact approach
-              const mNow = this.computeEclipseSeekMetrics(p, mn, seek.mode);
+              // Lock nodal crossing cleanly during final first-contact approach
+              const mNow = this.computeEclipseSeekMetrics(s, p, mn, seek.mode);
               const tAz = mNow.targetNodeAngle;
               const curO = mn.ascendingNode ?? 0;
               const candA = tAz;
@@ -5159,7 +5233,7 @@ export class UniverseEngine {
               const dA = Math.atan2(Math.sin(candA - curO), Math.cos(candA - curO));
               const dB = Math.atan2(Math.sin(candB - curO), Math.cos(candB - curO));
               const bestD = Math.abs(dA) <= Math.abs(dB) ? dA : dB;
-              mn.ascendingNode = curO + bestD * 0.25;
+              mn.ascendingNode = curO + bestD * 0.4;
             }
           } else {
             mn.ascendingNode = (mn.ascendingNode ?? 0) + baseNodeRate * 6.0 * subYears;
@@ -5186,46 +5260,48 @@ export class UniverseEngine {
       }
 
       seek.simDaysElapsed += subRealSec / 86400;
-      const post = this.computeEclipseSeekMetrics(p, m, seek.mode);
+      const post = this.computeEclipseSeekMetrics(s, p, m, seek.mode);
       bestMetrics = post;
 
-      // Exact eclipse entry (first contact!) detection
-      const moonAngRad = Math.asin(Math.min(0.45, m.radius / Math.max(1e-4, m.semiMajorAxis)));
+      // Exact disk-limb first contact detection (stop right when disks touch!)
+      const solarContactRad = post.sunAngRad + post.obsMoonAngRad;
       const solarEntry =
         seek.mode === 'solar' &&
-        (post.solarOverlap >= 0.04 ||
-          (post.totalAngRad <= Math.max(0.06, moonAngRad + 0.045) &&
-            post.eclipticLatRad <= 0.085));
+        post.obsSepRad <= solarContactRad + 0.002 &&
+        post.obsSepRad >= Math.abs(post.obsMoonAngRad - post.sunAngRad) * 0.5;
       const lunarEntry =
         seek.mode === 'lunar' &&
-        (post.lunarOverlap >= 0.06 ||
-          (post.phaseErrRad <= 0.14 && post.eclipticLatRad <= 0.085));
+        post.lunarProjRp > 0 &&
+        post.lunarPerpRp <= 0.96 + m.radius + 0.015;
 
       if (!needsNode && (solarEntry || lunarEntry)) {
         hit = true;
         break;
       }
-      if (needsNode && post.nodeErrRad <= 0.042 && (solarEntry || lunarEntry)) {
+      if (needsNode && post.nodeErrRad <= 0.02 && (solarEntry || lunarEntry)) {
         hit = true;
         break;
       }
     }
 
-    // Safety cap: if an extreme orbit hasn't crossed within 6.8 real seconds, finish smoothly right at contact
+    // Safety cap: finish cleanly right at exact first contact (zero 10° miss!)
     if (!hit && this.eclipseSeekRealElapsed > 6.8) {
-      const mNow = this.computeEclipseSeekMetrics(p, m, seek.mode);
+      const mNow = this.computeEclipseSeekMetrics(s, p, m, seek.mode);
       const tAz = mNow.targetNodeAngle;
       const curO = m.ascendingNode ?? 0;
       const dA = Math.atan2(Math.sin(tAz - curO), Math.cos(tAz - curO));
       const dB = Math.atan2(Math.sin(tAz + Math.PI - curO), Math.cos(tAz + Math.PI - curO));
       m.ascendingNode = curO + (Math.abs(dA) <= Math.abs(dB) ? dA : dB);
-      // Place moon right at first contact offset (0.04 rad before exact syzygy so user watches entry)
-      const entryOffset = seek.mode === 'solar' ? -0.04 : -0.07;
-      m.angle = tAz + entryOffset;
+      // Place moon limb right at exact geometric first contact on the ecliptic plane
+      const contactAngleOffset =
+        seek.mode === 'solar'
+          ? -Math.max(0.015, (mNow.sunAngRad + mNow.obsMoonAngRad) * 0.98)
+          : -Math.asin(Math.min(0.95, (0.96 + m.radius) / Math.max(1.2, m.semiMajorAxis)));
+      m.angle = tAz + contactAngleOffset;
       if (m.tidallyLocked) {
         m.axialSpinAngle = (((-m.angle) % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2);
       }
-      bestMetrics = this.computeEclipseSeekMetrics(p, m, seek.mode);
+      bestMetrics = this.computeEclipseSeekMetrics(s, p, m, seek.mode);
       hit = true;
     }
 
@@ -5372,6 +5448,7 @@ export class UniverseEngine {
       surfaceAzimuthDeg: this.surfaceAzimuthDeg,
       surfaceElevationDeg: this.surfaceElevationDeg,
       surfaceFovDeg: this.surfaceFovDeg,
+      showSurfaceGround: this.showSurfaceGround,
       eclipseSeek: this.eclipseSeek ? { ...this.eclipseSeek } : null,
       spacecraftActive: this.spacecraftActive,
       spacecraftView: this.spacecraftView,
