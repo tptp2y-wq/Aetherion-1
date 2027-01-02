@@ -121,6 +121,13 @@ export interface RocheLimitInfo {
  *  - Rigid: d = 1.26 * Rp * (rho_M / rho_m)^(1/3)
  *  - Fluid: d = 2.44 * Rp * (rho_M / rho_m)^(1/3)
  */
+export function getRocheBreakupStageLabel(rd: number): string {
+  if (rd < 0.01) return '안정';
+  if (rd < 0.45) return '균열·신장 중';
+  if (rd < 0.85) return '덩어리 분열 중';
+  return '완전 분해 직전';
+}
+
 export function computeRocheLimitRp(
   planet: PlanetOrbit,
   moon: Pick<MoonOrbit, 'moonType' | 'semiMajorAxis'>
@@ -128,18 +135,19 @@ export function computeRocheLimitRp(
   const rhoP = estimatePlanetDensityGcm3(planet.planetType ?? 'rocky');
   const rhoM = Math.max(0.4, estimateMoonDensityGcm3(moon.moonType ?? 'rocky'));
   const ratioCbrt = Math.cbrt(rhoP / rhoM);
-  const rigidRp = Number(Math.max(1.15, 1.26 * ratioCbrt).toFixed(2));
-  const fluidRp = Number(Math.max(rigidRp + 0.55, 2.44 * ratioCbrt).toFixed(2));
-  const safeMinRp = Number(Math.max(fluidRp + 0.35, 2.65).toFixed(2));
+  // True textbook Roche limits (no artificial inflation on low-density gas giants)
+  const rigidRp = Number(Math.max(0.55, 1.26 * ratioCbrt).toFixed(2));
+  const fluidRp = Number(Math.max(rigidRp + 0.25, 2.44 * ratioCbrt).toFixed(2));
+  const safeMinRp = Number(Math.max(1.35, fluidRp + 0.2).toFixed(2));
 
   let status: RocheLimitInfo['status'] = 'safe';
   let label = '안정 궤도';
-  if (moon.semiMajorAxis < rigidRp) {
+  if (moon.semiMajorAxis < Math.max(1.02, rigidRp)) {
     status = 'danger';
-    label = '강체 로슈 한계 미만 (파쇄 위험)';
+    label = '강체 로슈 한계 미만 (신장·파쇄)';
   } else if (moon.semiMajorAxis < fluidRp) {
     status = 'caution';
-    label = '유체 로슈 한계 내부 (조석 변형 주의)';
+    label = '유체 로슈 한계 내부 (조석 변형)';
   }
 
   return { rigidRp, fluidRp, safeMinRp, status, label };
@@ -152,54 +160,72 @@ export interface StarRocheLimitInfo {
   label: string;
 }
 
+const SCENE_AU = 0.008; // mirrors SCENE_UNITS_PER_AU
+const SOLAR_RADIUS_AU = 0.00465047;
+
 /**
- * Computes rigid & fluid Roche limits (in scene units) for a planet orbiting a host star.
- * Uses visual-calibrated stellar radius so players can actively observe planets crossing
- * the star's Roche zone (especially near giants, supergiants, and close-in orbits).
+ * Computes rigid & fluid Roche limits (in scene units) for a planet orbiting a host star
+ * using physical density ratios:
+ *  - Sun-like main sequence: rocky ~0.011 AU fluid, ice ~0.015 AU, gas giant ~0.018–0.025 AU
+ *  - Red giants / supergiants: scales physically with expanded stellar radius
+ *  - Compact remnants (WD/NS/BH): scaled by mass^(1/3) * rho_planet^(-1/3)
  */
 export function computeStarRocheLimitScene(
-  star: { radius?: number; mass?: number; stage?: string },
+  star: { radius?: number; mass?: number; temperature?: number; stage?: string },
   planet: Pick<PlanetOrbit, 'planetType' | 'semiMajorAxis'>
 ): StarRocheLimitInfo {
-  const starR = Math.max(0.0005, star.radius ?? 0.0025);
-  const rhoPlanet = estimatePlanetDensityGcm3(planet.planetType ?? 'rocky');
-  // Base density factor: fluffy gas giants tear apart further out than dense rocky planets
-  const typeFactor =
-    planet.planetType === 'gas_giant'
-      ? 1.55
-      : planet.planetType === 'ice_giant'
-      ? 1.38
-      : Math.cbrt(5.51 / Math.max(1.0, rhoPlanet)) * 0.95;
-  const stageScale =
-    star.stage === 'red_giant' || star.stage === 'supergiant'
-      ? 1.65
-      : star.stage === 'black_hole'
-      ? 2.4
-      : star.stage === 'neutron_star' || star.stage === 'white_dwarf'
-      ? 1.9
-      : 1.0;
+  const massSun = Math.max(0.08, Math.min(80, star.mass ?? 1.0));
+  const tempK = Math.max(1200, Math.min(45000, star.temperature ?? 5778));
+  const rhoPlanet = Math.max(0.4, estimatePlanetDensityGcm3(planet.planetType ?? 'rocky'));
+  const stage = star.stage ?? 'main_sequence';
 
-  // In scene units, SCENE_UNITS_PER_AU = 0.008 and MIN_PLANET_SEMI_MAJOR = 0.0016 (0.20 AU).
-  // Keep Sun-like main-sequence stars safe for Mercury (0.39 AU) & Earth (1.0 AU),
-  // while allowing planets dragged below ~0.28–0.34 AU (or orbiting giants/supergiants) to disrupt.
-  const massFactor = Math.cbrt(Math.max(0.2, Math.min(25, star.mass ?? 1.0)));
-  const baseDanger = 0.00165; // ~0.206 AU baseline for 1 M_sun rocky planet
-  const rigidAuScene = Number(
-    Math.min(
-      0.012,
-      Math.max(0.00135, baseDanger * (0.85 + 0.15 * typeFactor) * stageScale * (0.82 + 0.18 * massFactor))
-    ).toFixed(5)
-  );
-  const fluidAuScene = Number(Math.min(0.018, rigidAuScene * 1.38).toFixed(5));
+  let rigidAu: number;
+  let fluidAu: number;
+
+  if (stage === 'black_hole' || stage === 'neutron_star' || stage === 'white_dwarf') {
+    // High-density tidal disruption radius: ~0.007–0.032 AU for 1–10 M_sun
+    const densityRatioCbrt = Math.cbrt(5.51 / rhoPlanet);
+    const compactFactor = stage === 'black_hole' ? 1.55 : stage === 'neutron_star' ? 1.25 : 1.0;
+    const baseFluidAu = 0.0115 * Math.cbrt(massSun) * densityRatioCbrt * compactFactor;
+    fluidAu = Math.min(0.095, Math.max(0.007, baseFluidAu));
+    rigidAu = fluidAu * (1.26 / 2.44);
+  } else {
+    // Physical main-sequence / giant scaling: M/R^3 -> R * (rho_*/rho_p)^(1/3) = R_sun * (M_sun * 1.408 / rho_p)^(1/3)
+    const lumApprox =
+      stage === 'red_giant'
+        ? Math.max(40, Math.pow(massSun, 2.2) * 55)
+        : stage === 'supergiant'
+        ? Math.max(450, Math.pow(massSun, 2.5) * 420)
+        : Math.pow(massSun, 3.5);
+    const rSolarRaw = Math.sqrt(Math.max(0.001, lumApprox)) * Math.pow(5778 / tempK, 2);
+    const rSolar =
+      stage === 'supergiant'
+        ? Math.min(60, Math.max(8, rSolarRaw))
+        : stage === 'red_giant'
+        ? Math.min(28, Math.max(4, rSolarRaw))
+        : Math.min(12, Math.max(0.25, rSolarRaw));
+
+    const rhoStarGcm3 = (massSun * 1.408) / Math.pow(rSolar, 3);
+    const trueRatioCbrt = Math.cbrt(Math.max(0.01, rhoStarGcm3) / rhoPlanet);
+    // For main sequence, apply gentle 1.48x tidal-heating/atmosphere envelope factor so Sun-like
+    // fluid Roche lands right inside ~0.011–0.024 AU (matches real ultra-hot Jupiter regime like WASP-12b).
+    const envelopeFactor = stage === 'main_sequence' || stage === 'protostar' ? 1.48 : 1.0;
+    const rawFluidAu = 2.44 * rSolar * SOLAR_RADIUS_AU * trueRatioCbrt * envelopeFactor;
+    fluidAu = Math.min(0.42, Math.max(0.0075, rawFluidAu));
+    rigidAu = Math.min(fluidAu * 0.72, Math.max(0.0042, fluidAu * (1.26 / 2.44)));
+  }
+
+  const rigidAuScene = Number((rigidAu * SCENE_AU).toFixed(6));
+  const fluidAuScene = Number((fluidAu * SCENE_AU).toFixed(6));
 
   let status: StarRocheLimitInfo['status'] = 'safe';
   let label = '안정 궤도';
   if (planet.semiMajorAxis < rigidAuScene) {
     status = 'danger';
-    label = '항성 강체 로슈 한계 미만 (파쇄 진행)';
+    label = '항성 강체 로슈 한계 미만 (신장·파쇄)';
   } else if (planet.semiMajorAxis < fluidAuScene) {
     status = 'caution';
-    label = '항성 유체 로슈 한계 내부 (조석 균열 주의)';
+    label = '항성 유체 로슈 한계 내부 (조석 균열)';
   }
   return { rigidAuScene, fluidAuScene, status, label };
 }
@@ -340,18 +366,43 @@ export function normalizeMoonOrbit(raw: MoonOrbit, hostPlanet: PlanetOrbit): Moo
       ? raw.axialRotationPeriodHours
       : 28,
     tidallyLocked: raw.tidallyLocked ?? true,
+    ascendingNode: Number.isFinite(raw.ascendingNode) ? raw.ascendingNode : 0,
+    nodalPrecessionRate: Number.isFinite(raw.nodalPrecessionRate)
+      ? raw.nodalPrecessionRate
+      : computeDefaultNodalPrecessionRate(
+          Number.isFinite(raw.angularSpeed)
+            ? Math.max(MIN_MOON_ANGULAR_SPEED, Math.min(MAX_MOON_ANGULAR_SPEED, raw.angularSpeed))
+            : computeMoonKeplerAngularSpeed(hostPlanet, axis)
+        ),
   };
 }
 
+/**
+ * Default retrograde nodal regression rate (rad/yr), analogous to the Moon's 18.6-yr cycle
+ * (~-0.004x orbital mean motion, clamped so slow outer moons still precess within simulated spans).
+ */
+export function computeDefaultNodalPrecessionRate(moonAngularSpeedRadYr: number): number {
+  const speed = Math.max(0.01, Math.abs(moonAngularSpeedRadYr));
+  return -Math.max(0.015, Math.min(2.2, speed * 0.055));
+}
+
 export function computeMoonLocalPosRp(
-  moon: Pick<MoonOrbit, 'angle' | 'semiMajorAxis' | 'inclination'>,
+  moon: Pick<MoonOrbit, 'angle' | 'semiMajorAxis' | 'inclination' | 'ascendingNode'>,
   out: [number, number, number]
 ): [number, number, number] {
-  const sinA = Math.sin(moon.angle);
-  const cosA = Math.cos(moon.angle);
-  out[0] = cosA * moon.semiMajorAxis;
-  out[1] = sinA * moon.semiMajorAxis * Math.sin(moon.inclination);
-  out[2] = sinA * moon.semiMajorAxis;
+  const omega = moon.ascendingNode ?? 0;
+  const u = moon.angle - omega;
+  const sinU = Math.sin(u);
+  const cosU = Math.cos(u);
+  const sinO = Math.sin(omega);
+  const cosO = Math.cos(omega);
+  const sinI = Math.sin(moon.inclination);
+  const cosI = Math.cos(moon.inclination);
+  const xNode = cosU * moon.semiMajorAxis;
+  const zNode = sinU * moon.semiMajorAxis * cosI;
+  out[0] = xNode * cosO - zNode * sinO;
+  out[1] = sinU * moon.semiMajorAxis * sinI;
+  out[2] = xNode * sinO + zNode * cosO;
   return out;
 }
 

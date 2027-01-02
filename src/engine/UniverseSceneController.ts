@@ -8,6 +8,11 @@ import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { UniverseEngine } from '../simulation/UniverseEngine';
 import {
+  buildSpacecraftRig,
+  createAllSkyFisheyeMaterial,
+  SpacecraftRig,
+} from './spacecraftRig';
+import {
   computeWavelengthMask,
   DEFAULT_APPROACH_DISTANCE_SCALE,
   DEFAULT_GRAPHICS_CONFIG,
@@ -135,6 +140,8 @@ interface StarDetailBundle {
   binaryOrbitLoop?: THREE.LineLoop;
   starDebrisRing?: THREE.Mesh;
   starDebrisRingMat?: THREE.MeshBasicMaterial;
+  starChunksMesh?: THREE.InstancedMesh;
+  starChunksMat?: THREE.MeshStandardMaterial;
   stage: StarEntity['stage'];
 }
 
@@ -151,6 +158,7 @@ interface HeroMoonRig {
   orbitLoop: THREE.LineLoop;
   lastAxis: number;
   lastInc: number;
+  lastOmega: number;
 }
 
 const MAX_HERO_MOONS = 10;
@@ -511,6 +519,14 @@ export class UniverseSceneController {
   private heroHostStarDebrisGeo!: THREE.RingGeometry;
   private heroHostStarDebrisMat!: THREE.MeshBasicMaterial;
   private heroHostStarDebrisMesh!: THREE.Mesh;
+  private chunkGeo!: THREE.BufferGeometry;
+  private heroChunkMat!: THREE.MeshStandardMaterial;
+  private heroChunksMesh!: THREE.InstancedMesh;
+  private chunkDummy = new THREE.Object3D();
+  private chunkColor = new THREE.Color();
+  private chunkMolten = new THREE.Color(0xff7226);
+  private chunkAxisX = new THREE.Vector3(1, 0, 0);
+  private chunkHostDir = new THREE.Vector3();
 
   // Planetary Magnetosphere & Polar Aurora (planet_orbit ONLY)
   private heroMagRoot = new THREE.Group();
@@ -561,6 +577,41 @@ export class UniverseSceneController {
   private surfaceDragLast = { x: 0, y: 0 };
   private surfaceFov = 56;
   private isOrbitDragging = false;
+  private lastTouchPinchDist: number | null = null;
+
+  // Continuous 95°..360° all-sky fisheye camera-space 3x2 atlas pipeline (lazy-allocated)
+  private fisheyeAtlasRT: THREE.WebGLRenderTarget | null = null;
+  private fisheyeFaceRes = 512;
+  private fisheyeFaceQuats: THREE.Quaternion[] = [];
+  private fisheyeBgFaceCam: THREE.PerspectiveCamera | null = null;
+  private fisheyeHeroFaceCam: THREE.PerspectiveCamera | null = null;
+  private fisheyeScene: THREE.Scene | null = null;
+  private fisheyeOrthoCam: THREE.OrthographicCamera | null = null;
+  private fisheyeQuadGeo: THREE.PlaneGeometry | null = null;
+  private fisheyeMat: THREE.ShaderMaterial | null = null;
+  private fisheyeMesh: THREE.Mesh | null = null;
+  private fisheyePrevViewport = new THREE.Vector4();
+  private fisheyePrevScissor = new THREE.Vector4();
+  private fisheyeSavedCoronaQuat = new THREE.Quaternion();
+
+  // Multi-scale 3D Spacecraft Flight Rig (surface <-> system <-> interstellar <-> intergalactic)
+  private spacecraftRig: SpacecraftRig | null = null;
+  private spacecraftPos = new THREE.Vector3();
+  private spacecraftVel = new THREE.Vector3();
+  private spacecraftYaw = 0;
+  private spacecraftPitch = 0;
+  private spacecraftRoll = 0;
+  private spacecraftThrottle = 0;
+  private spacecraftKeys = new Set<string>();
+  private spacecraftVirtualInput = { forward: 0, strafe: 0, vertical: 0, boost: false };
+  private spacecraftAutopilotTarget: THREE.Vector3 | null = null;
+  private spacecraftAutopilotStopDist = 0.01;
+  private spacecraftSavedPrevMode: 'none' | 'planet_orbit' | 'planet_surface' = 'none';
+  private spacecraftNearestPlanet: { star: StarEntity; planet: PlanetOrbit; dist: number } | null = null;
+  private spacecraftDragActive = false;
+  private spacecraftDragLast = { x: 0, y: 0 };
+  private spacecraftLookQuat = new THREE.Quaternion();
+  private spacecraftEuler = new THREE.Euler(0, 0, 0, 'YXZ');
 
   // Tool, Pick Filter, Visualization & Pen Configuration
   public activeTool: InteractionTool = 'orbit';
@@ -1331,6 +1382,33 @@ export class UniverseSceneController {
     this.heroDebrisPoints.renderOrder = 5;
     this.heroScene.add(this.heroDebrisPoints);
 
+    // Reusable irregular fractured rock/ice chunk geometry for instanced tidal fragments
+    const rawChunkGeo = new THREE.IcosahedronGeometry(1, 0);
+    const chunkPosAttr = rawChunkGeo.getAttribute('position') as THREE.BufferAttribute;
+    for (let i = 0; i < chunkPosAttr.count; i += 1) {
+      const vx = chunkPosAttr.getX(i);
+      const vy = chunkPosAttr.getY(i);
+      const vz = chunkPosAttr.getZ(i);
+      const h = Math.sin(vx * 12.9898 + vy * 78.233 + vz * 37.719) * 43758.5453;
+      const jitter = 0.68 + (h - Math.floor(h)) * 0.56;
+      chunkPosAttr.setXYZ(i, vx * jitter, vy * jitter * 0.86, vz * jitter);
+    }
+    rawChunkGeo.computeVertexNormals();
+    this.chunkGeo = rawChunkGeo;
+    this.heroChunkMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      roughness: 0.78,
+      metalness: 0.14,
+      emissive: new THREE.Color(0x220c02),
+      emissiveIntensity: 0.35,
+    });
+    this.heroChunksMesh = new THREE.InstancedMesh(this.chunkGeo, this.heroChunkMat, 80);
+    this.heroChunksMesh.count = 0;
+    this.heroChunksMesh.frustumCulled = false;
+    this.heroChunksMesh.visible = false;
+    this.heroChunksMesh.renderOrder = 4;
+    this.heroScene.add(this.heroChunksMesh);
+
     // Surface-mode procedural GLSL organic solar corona & atmospheric glow (billboarded over sky dome, occluded by terrain/moons/host planet)
     this.heroSolarCoronaGeo = new THREE.PlaneGeometry(1, 1);
     this.heroSolarCoronaMat = createSolarCoronaShaderMaterial();
@@ -1391,6 +1469,7 @@ export class UniverseSceneController {
         orbitLoop,
         lastAxis: -1,
         lastInc: -99,
+        lastOmega: -99,
       });
     }
 
@@ -1552,8 +1631,13 @@ export class UniverseSceneController {
     dom.addEventListener('pointermove', this.handlePointerMove);
     dom.addEventListener('dblclick', this.handleDoubleClick);
     dom.addEventListener('wheel', this.handleWheel, { passive: true });
+    dom.addEventListener('touchstart', this.handleTouchStart, { passive: true });
+    dom.addEventListener('touchmove', this.handleTouchMove, { passive: true });
+    dom.addEventListener('touchend', this.handleTouchEnd, { passive: true });
     window.addEventListener('pointerup', this.handlePointerUp);
     window.addEventListener('resize', this.handleResize);
+    window.addEventListener('keydown', this.handleKeyDown);
+    window.addEventListener('keyup', this.handleKeyUp);
   }
 
   private handleContextLost = (e: Event): void => {
@@ -1592,18 +1676,84 @@ export class UniverseSceneController {
   }
 
   private handleWheel = (e: WheelEvent): void => {
+    if (this.engine.spacecraftActive) {
+      const next = THREE.MathUtils.clamp(this.spacecraftThrottle - e.deltaY * 0.0012, -1, 1);
+      this.spacecraftThrottle = next;
+      this.engine.spacecraftThrottle = next;
+      return;
+    }
     if (this.engine.planetViewMode !== 'planet_surface') return;
-    this.surfaceFov = THREE.MathUtils.clamp(this.surfaceFov + e.deltaY * 0.025, 28, 76);
-    if (Math.abs(this.camera.fov - this.surfaceFov) > 0.05) {
-      this.camera.fov = this.surfaceFov;
-      this.camera.updateProjectionMatrix();
+    this.setSurfaceFov(this.surfaceFov + e.deltaY * (this.surfaceFov > 110 ? 0.14 : 0.06));
+  };
+
+  private handleTouchStart = (e: TouchEvent): void => {
+    if (this.engine.planetViewMode === 'planet_surface' && e.touches.length === 2) {
+      const dx = e.touches[0].clientX - e.touches[1].clientX;
+      const dy = e.touches[0].clientY - e.touches[1].clientY;
+      this.lastTouchPinchDist = Math.hypot(dx, dy);
     }
   };
+
+  private handleTouchMove = (e: TouchEvent): void => {
+    if (
+      this.engine.planetViewMode === 'planet_surface' &&
+      e.touches.length === 2 &&
+      this.lastTouchPinchDist !== null
+    ) {
+      const dx = e.touches[0].clientX - e.touches[1].clientX;
+      const dy = e.touches[0].clientY - e.touches[1].clientY;
+      const d = Math.hypot(dx, dy);
+      const delta = this.lastTouchPinchDist - d;
+      this.lastTouchPinchDist = d;
+      this.setSurfaceFov(this.surfaceFov + delta * (this.surfaceFov > 110 ? 0.65 : 0.25));
+    }
+  };
+
+  private handleTouchEnd = (): void => {
+    this.lastTouchPinchDist = null;
+  };
+
+  private handleKeyDown = (e: KeyboardEvent): void => {
+    const tag = (e.target as HTMLElement | null)?.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+    if (!this.engine.spacecraftActive) return;
+    const key = e.key.toLowerCase();
+    this.spacecraftKeys.add(key);
+    if (key === 'v') {
+      this.toggleSpacecraftView();
+    } else if (key === 'r') {
+      this.triggerSpacecraftAutopilot();
+    } else if (key === 'escape') {
+      this.exitSpacecraftMode();
+    }
+  };
+
+  private handleKeyUp = (e: KeyboardEvent): void => {
+    this.spacecraftKeys.delete(e.key.toLowerCase());
+  };
+
+  public setSurfaceFov(deg: number): void {
+    const clamped = THREE.MathUtils.clamp(deg, 28, 360);
+    this.surfaceFov = clamped;
+    this.engine.surfaceFovDeg = clamped;
+    const perspFov = Math.min(clamped, 95);
+    if (Math.abs(this.camera.fov - perspFov) > 0.05) {
+      this.camera.fov = perspFov;
+      this.camera.updateProjectionMatrix();
+    }
+  }
 
   private handlePointerDown = (e: PointerEvent): void => {
     this.pointerDownPos = { x: e.clientX, y: e.clientY };
     this.lastPointerButton =
       e.button === 2 || e.shiftKey || (!e.isPrimary && e.pointerType === 'touch') ? 2 : e.button;
+
+    if (this.engine.spacecraftActive) {
+      this.spacecraftDragActive = true;
+      this.spacecraftDragLast = { x: e.clientX, y: e.clientY };
+      this.renderer.domElement.style.cursor = 'grabbing';
+      return;
+    }
 
     if (this.engine.planetViewMode === 'planet_surface') {
       this.surfaceDragActive = true;
@@ -1631,19 +1781,37 @@ export class UniverseSceneController {
   };
 
   private handlePointerMove = (e: PointerEvent): void => {
+    if (this.engine.spacecraftActive) {
+      this.brushReticle.visible = false;
+      if (this.spacecraftDragActive) {
+        const dx = e.clientX - this.spacecraftDragLast.x;
+        const dy = e.clientY - this.spacecraftDragLast.y;
+        this.spacecraftDragLast = { x: e.clientX, y: e.clientY };
+        this.spacecraftYaw -= dx * 0.0042;
+        this.spacecraftPitch = THREE.MathUtils.clamp(
+          this.spacecraftPitch - dy * 0.0042,
+          -Math.PI * 0.48,
+          Math.PI * 0.48
+        );
+        this.spacecraftAutopilotTarget = null;
+      }
+      return;
+    }
+
     if (this.engine.planetViewMode === 'planet_surface') {
       this.brushReticle.visible = false;
       if (this.surfaceDragActive) {
         const dx = e.clientX - this.surfaceDragLast.x;
         const dy = e.clientY - this.surfaceDragLast.y;
         this.surfaceDragLast = { x: e.clientX, y: e.clientY };
+        const sens = 0.0042 * THREE.MathUtils.clamp(this.surfaceFov / 56, 0.35, 1.55);
         this.surfaceAzimuthRad =
-          ((this.surfaceAzimuthRad - dx * 0.0042) % (Math.PI * 2) + Math.PI * 2) %
+          ((this.surfaceAzimuthRad - dx * sens) % (Math.PI * 2) + Math.PI * 2) %
           (Math.PI * 2);
         this.surfaceElevationRad = THREE.MathUtils.clamp(
-          this.surfaceElevationRad + dy * 0.0042,
-          THREE.MathUtils.degToRad(-6),
-          THREE.MathUtils.degToRad(88)
+          this.surfaceElevationRad + dy * sens,
+          THREE.MathUtils.degToRad(-24),
+          THREE.MathUtils.degToRad(89)
         );
       }
       return;
@@ -1690,6 +1858,12 @@ export class UniverseSceneController {
   };
 
   private handlePointerUp = (e: PointerEvent): void => {
+    if (this.engine.spacecraftActive) {
+      this.spacecraftDragActive = false;
+      this.lastCameraActivityMs = performance.now();
+      this.renderer.domElement.style.cursor = 'grab';
+      return;
+    }
     if (this.engine.planetViewMode === 'planet_surface') {
       this.surfaceDragActive = false;
       this.lastCameraActivityMs = performance.now();
@@ -2344,6 +2518,7 @@ export class UniverseSceneController {
     this.surfaceAzimuthRad = 0;
     this.surfaceElevationRad = THREE.MathUtils.degToRad(42);
     this.surfaceFov = 56;
+    this.engine.surfaceFovDeg = 56;
     this.camera.fov = this.surfaceFov;
     this.camera.updateProjectionMatrix();
 
@@ -2480,6 +2655,7 @@ export class UniverseSceneController {
     );
 
     this.surfaceFov = 58;
+    this.engine.surfaceFovDeg = 58;
     this.camera.fov = this.surfaceFov;
     this.camera.updateProjectionMatrix();
 
@@ -2704,18 +2880,22 @@ export class UniverseSceneController {
 
     this.syncSceneFromEngine(camDist, elapsedSec);
 
-    if (this.composer && !this.isSoftwareGl && !this.isMobileActive) {
-      this.composer.render();
+    if (this.engine.planetViewMode === 'planet_surface' && this.surfaceFov > 94.5) {
+      this.renderSurfaceFisheye();
     } else {
-      this.renderer.render(this.scene, this.camera);
-    }
+      if (this.composer && !this.isSoftwareGl && !this.isMobileActive) {
+        this.composer.render();
+      } else {
+        this.renderer.render(this.scene, this.camera);
+      }
 
-    if (this.heroPlanetGroup.visible) {
-      const prevAutoClear = this.renderer.autoClear;
-      this.renderer.autoClear = false;
-      this.renderer.clearDepth();
-      this.renderer.render(this.heroScene, this.heroCamera);
-      this.renderer.autoClear = prevAutoClear;
+      if (this.heroPlanetGroup.visible) {
+        const prevAutoClear = this.renderer.autoClear;
+        this.renderer.autoClear = false;
+        this.renderer.clearDepth();
+        this.renderer.render(this.heroScene, this.heroCamera);
+        this.renderer.autoClear = prevAutoClear;
+      }
     }
   }
 
@@ -3052,7 +3232,18 @@ export class UniverseSceneController {
 
       this.engine.advance(delta);
 
-      if (this.engine.planetViewMode !== 'none') {
+      // Consume pending surface observer relocation after time-progressing eclipse seek arrives
+      if (this.engine.pendingEclipseObserverMove) {
+        const move = this.engine.pendingEclipseObserverMove;
+        this.engine.pendingEclipseObserverMove = null;
+        if (this.engine.planetViewMode === 'planet_surface') {
+          this.relocateSurfaceObserverForEclipse(move.starId, move.planetId, move.moonId, move.mode);
+        }
+      }
+
+      if (this.engine.spacecraftActive) {
+        this.stepSpacecraftFlight(delta);
+      } else if (this.engine.planetViewMode !== 'none') {
         const tracked = this.getTrackedPlanet();
         if (!tracked) {
           this.exitPlanetView(false);
@@ -3236,18 +3427,22 @@ export class UniverseSceneController {
 
       this.syncSceneFromEngine(camDist, now / 1000);
 
-      if (this.composer && !this.isSoftwareGl && !this.isMobileActive) {
-        this.composer.render();
+      if (this.engine.planetViewMode === 'planet_surface' && this.surfaceFov > 94.5) {
+        this.renderSurfaceFisheye();
       } else {
-        this.renderer.render(this.scene, this.camera);
-      }
+        if (this.composer && !this.isSoftwareGl && !this.isMobileActive) {
+          this.composer.render();
+        } else {
+          this.renderer.render(this.scene, this.camera);
+        }
 
-      if (this.heroPlanetGroup.visible) {
-        const prevAutoClear = this.renderer.autoClear;
-        this.renderer.autoClear = false;
-        this.renderer.clearDepth();
-        this.renderer.render(this.heroScene, this.heroCamera);
-        this.renderer.autoClear = prevAutoClear;
+        if (this.heroPlanetGroup.visible) {
+          const prevAutoClear = this.renderer.autoClear;
+          this.renderer.autoClear = false;
+          this.renderer.clearDepth();
+          this.renderer.render(this.heroScene, this.heroCamera);
+          this.renderer.autoClear = prevAutoClear;
+        }
       }
 
       if (this.onFrameRendered) {
@@ -4646,24 +4841,26 @@ export class UniverseSceneController {
     this.backgroundGroup.position.copy(this.camera.position);
 
     // Smoothly bound near/far clip planes so far/near ratio stays strictly safe across all zoom scales
-    let targetNear: number;
-    let targetFar: number;
-    if (this.engine.planetViewMode === 'planet_surface' || this.engine.planetViewMode === 'planet_orbit') {
-      targetNear = 0.04;
-      targetFar = 28000;
-    } else {
-      targetNear = THREE.MathUtils.clamp(camDist * 0.045, 0.0008, 1.5);
-      // Keep stellar zooms tight (~18,000x ratio) for rock-solid 24-bit depth precision while keeping 38000 far at cosmic scale
-      targetFar = camDist < 4.0
-        ? Math.min(38000, Math.max(900, targetNear * 18000))
-        : 38000;
-    }
-    const nearDelta = Math.abs(this.camera.near - targetNear) / Math.max(1e-5, this.camera.near);
-    const farDelta = Math.abs(this.camera.far - targetFar) / Math.max(1, this.camera.far);
-    if (nearDelta > 0.04 || farDelta > 0.04) {
-      this.camera.near = THREE.MathUtils.lerp(this.camera.near, targetNear, 0.45);
-      this.camera.far = THREE.MathUtils.lerp(this.camera.far, targetFar, 0.45);
-      this.camera.updateProjectionMatrix();
+    if (!this.engine.spacecraftActive) {
+      let targetNear: number;
+      let targetFar: number;
+      if (this.engine.planetViewMode === 'planet_surface' || this.engine.planetViewMode === 'planet_orbit') {
+        targetNear = 0.04;
+        targetFar = 28000;
+      } else {
+        targetNear = THREE.MathUtils.clamp(camDist * 0.045, 0.0008, 1.5);
+        // Keep stellar zooms tight (~18,000x ratio) for rock-solid 24-bit depth precision while keeping 38000 far at cosmic scale
+        targetFar = camDist < 4.0
+          ? Math.min(38000, Math.max(900, targetNear * 18000))
+          : 38000;
+      }
+      const nearDelta = Math.abs(this.camera.near - targetNear) / Math.max(1e-5, this.camera.near);
+      const farDelta = Math.abs(this.camera.far - targetFar) / Math.max(1, this.camera.far);
+      if (nearDelta > 0.04 || farDelta > 0.04) {
+        this.camera.near = THREE.MathUtils.lerp(this.camera.near, targetNear, 0.45);
+        this.camera.far = THREE.MathUtils.lerp(this.camera.far, targetFar, 0.45);
+        this.camera.updateProjectionMatrix();
+      }
     }
 
     if (this.engine.planetViewMode === 'none') {
@@ -5467,14 +5664,14 @@ export class UniverseSceneController {
     const starVisAng1 =
       star.stage === 'black_hole'
         ? THREE.MathUtils.clamp(
-            physAng1 * (inSurface ? 1.65 : 1.4),
-            inSurface ? 0.032 : 0.026,
-            inSurface ? 0.18 : 0.14
+            physAng1 * (inSurface ? 1.4 : 1.35),
+            inSurface ? 0.026 : 0.024,
+            inSurface ? 0.14 : 0.14
           )
         : THREE.MathUtils.clamp(
-            physAng1 * (inSurface ? 1.72 : 1.15),
-            0.028,
-            inSurface ? 0.26 : 0.22
+            physAng1 * (inSurface ? 1.12 : 1.12),
+            inSurface ? 0.020 : 0.024,
+            inSurface ? 0.135 : 0.18
           );
     const starDiskRadius1 = beaconDist * Math.tan(starVisAng1);
 
@@ -5484,7 +5681,16 @@ export class UniverseSceneController {
       : 1.0;
 
     this.heroHostStarGroup.visible = true;
-    this.heroHostStarGroup.position.copy(_sunDir).multiplyScalar(beaconDist);
+    // In surface mode, anchor the star beacon relative to localCam (observer eye) so there is zero parallax error vs eclipsing moons!
+    if (inSurface) {
+      this.heroHostStarGroup.position.set(
+        localCamX + _sunDir.x * beaconDist,
+        localCamY + _sunDir.y * beaconDist,
+        localCamZ + _sunDir.z * beaconDist
+      );
+    } else {
+      this.heroHostStarGroup.position.copy(_sunDir).multiplyScalar(beaconDist);
+    }
     this.heroHostStarMesh.scale.setScalar(starDiskRadius1);
     // Keep depthWrite on only for solid black hole event horizons; luminous stars must not Z-cull their own corona center
     this.heroHostStarMat.depthWrite = star.stage === 'black_hole';
@@ -5601,13 +5807,26 @@ export class UniverseSceneController {
       0,
       1
     );
-    const activeRdScale = 1.0 - activeRocheRd * 0.54;
+    // Multi-stage tidal prolate stretching (0 -> 0.45 elongates dramatically; 0.45 -> 1.0 necks & shrinks core as chunks peel off)
+    const activeStretch = Math.min(1, activeRocheRd / 0.55);
+    const activeCoreFade = THREE.MathUtils.smoothstep(activeRocheRd, 0.42, 1.0);
+    const activeCoreShrink = 1.0 - activeCoreFade * 0.72;
     this.heroTerrainMesh.scale.set(
-      activeRdScale * (1.0 + activeRocheRd * 0.14),
-      activeRdScale * (1.0 - activeRocheRd * 0.08),
-      activeRdScale * (1.0 - activeRocheRd * 0.06)
+      activeCoreShrink * (1.0 + activeStretch * 0.88),
+      activeCoreShrink * (1.0 - activeStretch * 0.28),
+      activeCoreShrink * (1.0 - activeStretch * 0.28)
     );
-    this.heroTerrainMesh.rotation.y = spin;
+    if (activeRocheRd > 0.01) {
+      if (trackedMoon) {
+        this.chunkHostDir.set(-activeMoonLocalX, -activeMoonLocalY, -activeMoonLocalZ).normalize();
+      } else {
+        this.chunkHostDir.copy(_sunDir).normalize();
+      }
+      this.heroTerrainMesh.quaternion.setFromUnitVectors(this.chunkAxisX, this.chunkHostDir);
+    } else {
+      this.heroTerrainMesh.rotation.set(0, spin, 0);
+    }
+    const activeRdScale = activeCoreShrink;
     const tUni = this.heroTerrainMat.uniforms;
     tUni.uTime.value = elapsedSec;
     tUni.uSeed.value = seedVal;
@@ -5730,7 +5949,11 @@ export class UniverseSceneController {
       rUni.uPreset.value = rSpec.code;
       rUni.uColorInner.value.set(rSpec.colorInner);
       rUni.uColorOuter.value.set(rSpec.colorOuter);
-      rUni.uOpacity.value = Math.min(0.98, rSpec.opacity + (planet.ringOpacityBoost ?? 0) * 0.34);
+      const hasFormedStream = Boolean(planet.debrisStreams && planet.debrisStreams.length > 0);
+      const boostFactor = THREE.MathUtils.clamp(planet.ringOpacityBoost ?? 0, 0, 1);
+      rUni.uOpacity.value = hasFormedStream
+        ? Math.min(0.98, Math.max(0.02, rSpec.opacity * (0.05 + boostFactor * 1.15)))
+        : Math.min(0.98, rSpec.opacity + boostFactor * 0.34);
       rUni.uScatterGain.value = rSpec.scatterGain;
       rUni.uSunDir.value.copy(_sunDir);
       rUni.uSunColor.value.set(effectiveSunHex);
@@ -5915,7 +6138,11 @@ export class UniverseSceneController {
         hprU.uPreset.value = rSpec.code;
         hprU.uColorInner.value.set(rSpec.colorInner);
         hprU.uColorOuter.value.set(rSpec.colorOuter);
-        hprU.uOpacity.value = Math.min(0.98, rSpec.opacity + (hostPlanet.ringOpacityBoost ?? 0) * 0.34);
+        const hasHostFormedStream = Boolean(hostPlanet.debrisStreams && hostPlanet.debrisStreams.length > 0);
+        const hostBoostFactor = THREE.MathUtils.clamp(hostPlanet.ringOpacityBoost ?? 0, 0, 1);
+        hprU.uOpacity.value = hasHostFormedStream
+          ? Math.min(0.98, Math.max(0.02, rSpec.opacity * (0.05 + hostBoostFactor * 1.15)))
+          : Math.min(0.98, rSpec.opacity + hostBoostFactor * 0.34);
         hprU.uScatterGain.value = rSpec.scatterGain;
         hprU.uSunDir.value.copy(_sunDir);
         hprU.uSunColor.value.set(effectiveSunHex);
@@ -6160,22 +6387,33 @@ export class UniverseSceneController {
           drawScale = Math.max(0.18, moonSkyDist * Math.tan(moonAngRad));
           rig.orbitLoop.visible = false;
         } else {
+          const moonOmega = moon.ascendingNode ?? 0;
           if (
             Math.abs(moon.semiMajorAxis - rig.lastAxis) > 0.005 ||
-            Math.abs(moon.inclination - rig.lastInc) > 0.002
+            Math.abs(moon.inclination - rig.lastInc) > 0.002 ||
+            Math.abs(moonOmega - rig.lastOmega) > 0.002
           ) {
             const posAttr = rig.orbitGeo.getAttribute('position') as THREE.BufferAttribute;
             const arr = posAttr.array as Float32Array;
-            const sinInc = Math.sin(moon.inclination);
             for (let k = 0; k <= 64; k += 1) {
               const a = (k / 64) * Math.PI * 2;
-              arr[k * 3] = Math.cos(a) * moon.semiMajorAxis;
-              arr[k * 3 + 1] = Math.sin(a) * moon.semiMajorAxis * sinInc;
-              arr[k * 3 + 2] = Math.sin(a) * moon.semiMajorAxis;
+              computeMoonLocalPosRp(
+                {
+                  angle: a,
+                  semiMajorAxis: moon.semiMajorAxis,
+                  inclination: moon.inclination,
+                  ascendingNode: moonOmega,
+                },
+                _moonPosScratch
+              );
+              arr[k * 3] = _moonPosScratch[0];
+              arr[k * 3 + 1] = _moonPosScratch[1];
+              arr[k * 3 + 2] = _moonPosScratch[2];
             }
             posAttr.needsUpdate = true;
             rig.lastAxis = moon.semiMajorAxis;
             rig.lastInc = moon.inclination;
+            rig.lastOmega = moonOmega;
           }
           rig.orbitLoop.visible = true;
         }
@@ -6189,14 +6427,22 @@ export class UniverseSceneController {
           : moon.axialSpinAngle ?? 0;
 
         const moonRd = THREE.MathUtils.clamp(moon.rocheDisruption ?? 0, 0, 1);
-        const moonDrawScale = drawScale * (1.0 - moonRd * 0.54);
+        const mStretch = Math.min(1, moonRd / 0.55);
+        const mCoreFade = THREE.MathUtils.smoothstep(moonRd, 0.42, 1.0);
+        const moonDrawScale = drawScale * (1.0 - mCoreFade * 0.72);
         rig.group.visible = true;
         rig.group.position.set(drawX, drawY, drawZ);
         rig.group.scale.set(
-          moonDrawScale * (1.0 + moonRd * 0.16),
-          moonDrawScale * (1.0 - moonRd * 0.08),
-          moonDrawScale * (1.0 - moonRd * 0.06)
+          moonDrawScale * (1.0 + mStretch * 1.32),
+          moonDrawScale * (1.0 - mStretch * 0.40),
+          moonDrawScale * (1.0 - mStretch * 0.40)
         );
+        if (moonRd > 0.01) {
+          this.chunkHostDir.set(-mx, -my, -mz).normalize();
+          rig.group.quaternion.setFromUnitVectors(this.chunkAxisX, this.chunkHostDir);
+        } else {
+          rig.group.quaternion.identity();
+        }
         rig.terrainMesh.rotation.y = mSpin;
 
         const mCamX = (localCamX - drawX) / Math.max(1e-5, moonDrawScale);
@@ -6310,97 +6556,270 @@ export class UniverseSceneController {
     lUni.uEclipseDim.value = effectiveSkyEclipse;
     sUni.uEclipseDim.value = effectiveSkyEclipse;
     this.heroSunLight.intensity =
-      2.2 * (0.08 + 0.92 * effectiveSkyEclipse) * (inSurface ? 0.10 + 0.90 * hpTrans : 1.0);
+      2.2 * (0.06 + 0.94 * effectiveSkyEclipse) * (inSurface ? 0.10 + 0.90 * hpTrans : 1.0);
+    // Keep inner additive glare suppressed during solar totality so the black moon disk stays razor-sharp!
+    const innerSpriteTotalityCut = inSurface ? 0.14 + 0.86 * Math.pow(solarEclipseDim, 1.35) : 1.0;
     this.heroHostStarCoronaMat.opacity =
       (star.stage === 'black_hole' ? (inSurface ? 0.88 : 0.72) : inSurface ? 1.0 : 0.94) *
-      (0.45 + 0.55 * effectiveSkyEclipse) *
+      innerSpriteTotalityCut *
+      (0.45 + 0.55 * (1.0 - selfLunarEclipse * 0.86)) *
       (inSurface ? 0.18 + 0.82 * hpTrans : 1.0);
+
+    // Also lower photosphere intensity slightly during eclipse so totality reads as a true dark disk + pearly ring
+    this.heroHostStarMat.uniforms.uIntensity.value =
+      (star.stage === 'supernova'
+        ? inSurface ? 3.8 : 2.6
+        : inSurface ? 3.2 : 1.85) *
+      (inSurface ? (0.28 + 0.72 * hpTrans) * (0.22 + 0.78 * solarEclipseDim) : 1.0);
 
     // Drive organic GLSL solar corona billboard (respects horizon, eclipses, and 10-30+ bar extinction)
     if (inSurface && star.stage !== 'black_hole') {
       _vec3A.set(localCamX, localCamY, localCamZ).normalize();
       const sunHorizonElev = _sunDir.dot(_vec3A);
       const horizonFade = THREE.MathUtils.smoothstep(sunHorizonElev, -0.05, 0.07);
-      const eclFlareFade = Math.pow(Math.max(0.0, effectiveSkyEclipse), 1.25);
-      const coronaAlpha = horizonFade * (0.28 + 0.72 * eclFlareFade);
+      // During deep totality, preserve a sleek diamond-ring / pearly outer corona halo while avoiding whiteout
+      const coronaEclipseCurve =
+        maxSolarEclipse > 0.65
+          ? THREE.MathUtils.lerp(0.32, 0.56, (maxSolarEclipse - 0.65) / 0.35)
+          : 0.32 + 0.68 * Math.pow(Math.max(0.0, effectiveSkyEclipse), 1.15);
+      const coronaAlpha = horizonFade * coronaEclipseCurve;
       this.heroSolarCoronaMesh.visible = coronaAlpha > 0.008;
       this.heroSolarCoronaMat.uniforms.uOpacity.value = THREE.MathUtils.clamp(coronaAlpha, 0, 1);
     } else {
       this.heroSolarCoronaMesh.visible = false;
     }
 
-    // Update orbital tidal-disruption debris particle stream around disrupting moons or active body
+    // Update instanced 3D shard chunks & orbital dust stream (multi-stage breakup -> arc -> full ring diffusion)
     {
-      let debrisSource: {
+      let chunkIdx = 0;
+      const maxChunks = 80;
+      const dummy = this.chunkDummy;
+      const col = this.chunkColor;
+      const molten = this.chunkMolten;
+
+      const pushChunk = (
+        px: number,
+        py: number,
+        pz: number,
+        sx: number,
+        sy: number,
+        sz: number,
+        rx: number,
+        ry: number,
+        rz: number,
+        baseColor: THREE.Color,
+        heat: number
+      ) => {
+        if (chunkIdx >= maxChunks) return;
+        dummy.position.set(px, py, pz);
+        dummy.rotation.set(rx, ry, rz);
+        dummy.scale.set(sx, sy, sz);
+        dummy.updateMatrix();
+        this.heroChunksMesh.setMatrixAt(chunkIdx, dummy.matrix);
+        col.copy(baseColor).lerp(molten, Math.max(0, Math.min(1, heat)));
+        this.heroChunksMesh.setColorAt(chunkIdx, col);
+        chunkIdx += 1;
+      };
+
+      let dustStreamSource: {
         rd: number;
+        spread: number;
         axis: number;
         angle: number;
         inc: number;
         isSelf: boolean;
         colorHex: string;
+        opacity: number;
       } | null = null;
 
-      if (!trackedMoon) {
-        for (let mIdx = 0; mIdx < moons.length; mIdx += 1) {
-          const m = moons[mIdx];
-          const mRd = m.rocheDisruption ?? 0;
-          if (mRd > 0.02 && (!debrisSource || mRd > debrisSource.rd)) {
-            debrisSource = {
-              rd: mRd,
-              axis: m.semiMajorAxis,
-              angle: m.angle,
-              inc: m.inclination,
+      if (!inSurface) {
+        // A. Active moons peeling shards off their Lagrange tips (rd > 0.30)
+        if (!trackedMoon) {
+          for (let mIdx = 0; mIdx < moons.length; mIdx += 1) {
+            const m = moons[mIdx];
+            const mRd = THREE.MathUtils.clamp(m.rocheDisruption ?? 0, 0, 1);
+            if (mRd > 0.02 && (!dustStreamSource || mRd > dustStreamSource.rd)) {
+              dustStreamSource = {
+                rd: mRd,
+                spread: mRd * 0.28,
+                axis: m.semiMajorAxis,
+                angle: m.angle,
+                inc: m.inclination,
+                isSelf: false,
+                colorHex: resolveMoonBaseColorHex(m),
+                opacity: Math.min(0.85, 0.2 + mRd * 0.65),
+              };
+            }
+            if (mRd > 0.28) {
+              const peel = THREE.MathUtils.smoothstep(mRd, 0.28, 0.95);
+              const nShards = Math.max(2, Math.floor(peel * 12));
+              const mCol = new THREE.Color(resolveMoonBaseColorHex(m));
+              const sinInc = Math.sin(m.inclination);
+              for (let k = 0; k < nShards; k += 1) {
+                const side = k % 2 === 0 ? 1 : -1;
+                const h1 = (((k + 17) * 2654435761) >>> 0) / 4294967296;
+                const h2 = (((k + 73) * 1597334677) >>> 0) / 4294967296;
+                const shearLag = side * (0.04 + peel * 0.34) * (0.35 + h1 * 0.95);
+                const a = m.angle + shearLag;
+                const rOff = -side * (0.06 + peel * 0.14) * (0.3 + h2 * 0.7);
+                const r = Math.max(1.1, m.semiMajorAxis + rOff);
+                const sBase = Math.max(0.03, m.radius * (0.14 + (1 - h1) * 0.26) * (0.4 + peel * 0.65));
+                pushChunk(
+                  Math.cos(a) * r,
+                  Math.sin(a) * r * sinInc + (h2 - 0.5) * 0.08 * peel,
+                  Math.sin(a) * r,
+                  sBase * 1.35,
+                  sBase * 0.72,
+                  sBase * 0.85,
+                  elapsedSec * (0.4 + h1) + k,
+                  elapsedSec * (0.3 + h2) + k * 0.7,
+                  k * 0.5,
+                  mCol,
+                  0.25 + (1 - peel) * 0.45
+                );
+              }
+            }
+          }
+        }
+
+        // B. Persistent moon-fragment debris streams spreading into full 360° planetary rings
+        const pStreams = !trackedMoon ? hostPlanet.debrisStreams ?? [] : [];
+        for (let stIdx = 0; stIdx < pStreams.length; stIdx += 1) {
+          const st = pStreams[stIdx];
+          const baseC = new THREE.Color(st.colorHex);
+          const sinInc = Math.sin(st.inclination);
+          const arcSpan = 0.4 + st.spreadProgress * (Math.PI * 2 - 0.4);
+          // Chunks gradually shrink as collisions grind them into ring dust
+          const chunkKeep = Math.max(0.18, 1.0 - st.ringDiffusion * 0.78);
+          for (let k = 0; k < st.chunkCount; k += 1) {
+            const h1 = (((k + st.seed * 7) * 2654435761) >>> 0) / 4294967296;
+            const h2 = (((k + st.seed * 13 + 31) * 1597334677) >>> 0) / 4294967296;
+            const h3 = (((k + st.seed * 19 + 97) * 2246822519) >>> 0) / 4294967296;
+            // Differential Keplerian shear: inner chunks pull ahead, outer lag behind
+            const rSpread = (h2 - 0.5) * (0.14 + st.spreadProgress * 0.65);
+            const r = Math.max(1.12, st.semiMajorAxis + rSpread);
+            const shearOffset = (h1 - 0.5) * arcSpan + (-rSpread) * elapsedSec * 0.14;
+            const a = st.baseAngle + shearOffset;
+            const ySpread = (h3 - 0.5) * (0.09 * (1.0 - st.ringDiffusion * 0.65));
+            const sBase = (0.032 + (1 - h1) * 0.055) * st.radiusScale * chunkKeep;
+            pushChunk(
+              Math.cos(a) * r,
+              Math.sin(a) * r * sinInc + ySpread,
+              Math.sin(a) * r,
+              sBase * (1.1 + h2 * 0.6),
+              sBase * (0.55 + h3 * 0.4),
+              sBase * (0.7 + h1 * 0.4),
+              elapsedSec * (0.25 + h1 * 0.6) + k,
+              elapsedSec * (0.2 + h2 * 0.5),
+              h3 * 6.28,
+              baseC,
+              Math.max(0, (1 - st.ringDiffusion) * 0.35 * (1 - Math.abs(h1 - 0.5) * 1.8))
+            );
+          }
+          if (!dustStreamSource || st.spreadProgress > dustStreamSource.spread) {
+            dustStreamSource = {
+              rd: Math.max(0.35, st.spreadProgress),
+              spread: st.spreadProgress,
+              axis: st.semiMajorAxis,
+              angle: st.baseAngle,
+              inc: st.inclination,
               isSelf: false,
-              colorHex: resolveMoonBaseColorHex(m),
+              colorHex: st.colorHex,
+              opacity: Math.min(0.92, 0.32 + st.ringDiffusion * 0.55),
+            };
+          }
+        }
+
+        // C. Active hero planet/moon itself peeling chunks when inside Roche limit
+        if (activeRocheRd > 0.28) {
+          const peel = THREE.MathUtils.smoothstep(activeRocheRd, 0.28, 1.0);
+          const nShards = Math.max(3, Math.floor(peel * 14));
+          const selfCol = new THREE.Color(effectiveBaseColor);
+          const axisDir = this.chunkHostDir;
+          for (let k = 0; k < nShards; k += 1) {
+            const side = k % 2 === 0 ? 1 : -1;
+            const h1 = (((k + 41) * 2654435761) >>> 0) / 4294967296;
+            const h2 = (((k + 89) * 1597334677) >>> 0) / 4294967296;
+            const dist = side * (1.28 + peel * (0.45 + h1 * 1.6));
+            const px = axisDir.x * dist + (h2 - 0.5) * 0.42 * peel;
+            const py = axisDir.y * dist + (h1 - 0.5) * 0.32 * peel;
+            const pz = axisDir.z * dist + (h2 - 0.5) * 0.42 * peel;
+            const sBase = 0.045 + (1 - h2) * 0.085 * peel;
+            pushChunk(
+              px,
+              py,
+              pz,
+              sBase * 1.4,
+              sBase * 0.72,
+              sBase * 0.85,
+              elapsedSec * 0.6 + k,
+              elapsedSec * 0.45,
+              h1 * 6.28,
+              selfCol,
+              0.35 + (1 - peel) * 0.4
+            );
+          }
+          if (!dustStreamSource) {
+            dustStreamSource = {
+              rd: activeRocheRd,
+              spread: activeRocheRd * 0.35,
+              axis: 1.55 + activeRocheRd * 0.55,
+              angle: elapsedSec * 0.3,
+              inc: 0.06,
+              isSelf: true,
+              colorHex: effectiveBaseColor,
+              opacity: Math.min(0.82, 0.22 + activeRocheRd * 0.55),
             };
           }
         }
       }
-      if (!debrisSource && activeRocheRd > 0.02) {
-        debrisSource = {
-          rd: activeRocheRd,
-          axis: 1.55 + activeRocheRd * 0.65,
-          angle: elapsedSec * 0.35,
-          inc: 0.06,
-          isSelf: true,
-          colorHex: effectiveBaseColor,
-        };
+
+      if (chunkIdx > 0) {
+        this.heroChunksMesh.count = chunkIdx;
+        this.heroChunksMesh.visible = true;
+        this.heroChunksMesh.instanceMatrix.needsUpdate = true;
+        if (this.heroChunksMesh.instanceColor) {
+          this.heroChunksMesh.instanceColor.needsUpdate = true;
+        }
+      } else {
+        this.heroChunksMesh.count = 0;
+        this.heroChunksMesh.visible = false;
       }
 
-      if (debrisSource && !inSurface) {
+      if (dustStreamSource && !inSurface) {
         this.heroDebrisPoints.visible = true;
         const posArr = this.heroDebrisPos;
         const colArr = this.heroDebrisCol;
         const count = posArr.length / 3;
-        const baseC = new THREE.Color(debrisSource.colorHex);
+        const baseC = new THREE.Color(dustStreamSource.colorHex);
         const moltenC = new THREE.Color(0xff7a2f);
-        const rd = THREE.MathUtils.clamp(debrisSource.rd, 0, 1);
-        const arcSpan = 0.45 + rd * Math.PI * 1.95; // gradually stretches into full ring!
-        const sinInc = Math.sin(debrisSource.inc);
-        const rCenter = debrisSource.axis;
+        const sp = THREE.MathUtils.clamp(dustStreamSource.spread, 0, 1);
+        const arcSpan = 0.38 + sp * (Math.PI * 2 - 0.38);
+        const sinInc = Math.sin(dustStreamSource.inc);
+        const rCenter = dustStreamSource.axis;
 
         for (let i = 0; i < count; i += 1) {
           const h1 = ((i * 2654435761) >>> 0) / 4294967296;
           const h2 = (((i + 7919) * 1597334677) >>> 0) / 4294967296;
           const h3 = (((i + 104729) * 2246822519) >>> 0) / 4294967296;
-          const offset = (h1 - 0.5) * arcSpan + Math.sin(elapsedSec * 0.4 + h2 * 6.28) * 0.03;
-          const a = debrisSource.angle + offset;
-          const rSpread = (h2 - 0.5) * (0.14 + rd * 0.55);
+          const offset = (h1 - 0.5) * arcSpan + Math.sin(elapsedSec * 0.35 + h2 * 6.28) * 0.02;
+          const a = dustStreamSource.angle + offset;
+          const rSpread = (h2 - 0.5) * (0.12 + sp * 0.62);
           const r = Math.max(1.12, rCenter + rSpread);
-          const ySpread = (h3 - 0.5) * (0.04 + (1.0 - rd) * 0.08);
+          const ySpread = (h3 - 0.5) * (0.04 + (1.0 - sp) * 0.07);
           posArr[i * 3] = Math.cos(a) * r;
           posArr[i * 3 + 1] = Math.sin(a) * r * sinInc + ySpread;
           posArr[i * 3 + 2] = Math.sin(a) * r;
 
-          const heat = Math.max(0, 1.0 - Math.abs(h1 - 0.5) * 3.0) * (0.35 + rd * 0.65);
+          const heat = Math.max(0, 1.0 - Math.abs(h1 - 0.5) * 3.0) * (1.0 - sp * 0.72) * 0.65;
           colArr[i * 3] = THREE.MathUtils.lerp(baseC.r, moltenC.r, heat);
           colArr[i * 3 + 1] = THREE.MathUtils.lerp(baseC.g, moltenC.g, heat);
           colArr[i * 3 + 2] = THREE.MathUtils.lerp(baseC.b, moltenC.b, heat);
         }
         (this.heroDebrisGeo.getAttribute('position') as THREE.BufferAttribute).needsUpdate = true;
         (this.heroDebrisGeo.getAttribute('color') as THREE.BufferAttribute).needsUpdate = true;
-        this.heroDebrisMat.opacity = Math.min(0.95, 0.28 + rd * 0.72);
-        this.heroDebrisMat.size = debrisSource.isSelf ? 0.075 : 0.095 + rd * 0.05;
+        this.heroDebrisMat.opacity = dustStreamSource.opacity;
+        this.heroDebrisMat.size = dustStreamSource.isSelf ? 0.068 : 0.078 + sp * 0.04;
       } else {
         this.heroDebrisPoints.visible = false;
       }
@@ -6980,7 +7399,15 @@ export class UniverseSceneController {
 
         const hasHighEnergy = (this.wavelengthMask & (8 | 32)) !== 0;
 
-        const displayRadius = s.radius;
+        // Clamp visual star photosphere when ultra-close planets orbit inside 0.01–0.05 AU
+        const minPlanetDist =
+          s.planets.length > 0
+            ? s.planets.reduce((mn, p) => Math.min(mn, p.semiMajorAxis), Infinity)
+            : Infinity;
+        const displayRadius =
+          s.stage !== 'black_hole' && Number.isFinite(minPlanetDist)
+            ? Math.min(s.radius, Math.max(0.000032, minPlanetDist * 0.44))
+            : s.radius;
 
         if (s.stage === 'black_hole') {
           if (s.isGalaxyCore) {
@@ -7075,14 +7502,118 @@ export class UniverseSceneController {
           bundle.supernovaMesh.visible = false;
         }
 
+        const starDebrisInt = s.debrisRingIntensity ?? 0;
+        if (starDebrisInt > 0.01 && !bundle.starDebrisRing) {
+          const dRad = Math.max(displayRadius * 1.9, s.debrisRingRadius ?? displayRadius * 3.0);
+          const dMat = new THREE.MeshBasicMaterial({
+            color: new THREE.Color(s.debrisRingColor || '#e2a36e'),
+            transparent: true,
+            opacity: 0,
+            side: THREE.DoubleSide,
+            blending: THREE.AdditiveBlending,
+            depthWrite: false,
+          });
+          const dMesh = new THREE.Mesh(this.ringGeometry, dMat);
+          dMesh.scale.setScalar(dRad);
+          dMesh.rotation.x = Math.PI * 0.5;
+          bundle.group.add(dMesh);
+          bundle.starDebrisRing = dMesh;
+          bundle.starDebrisRingMat = dMat;
+        }
         if (bundle.starDebrisRing && bundle.starDebrisRingMat) {
-          const dInt = s.debrisRingIntensity ?? 0;
-          bundle.starDebrisRing.visible = dInt > 0.01;
-          if (dInt > 0.01) {
+          bundle.starDebrisRing.visible = starDebrisInt > 0.01;
+          if (starDebrisInt > 0.01) {
+            const dRad = Math.max(displayRadius * 1.9, s.debrisRingRadius ?? displayRadius * 3.0);
+            bundle.starDebrisRing.scale.setScalar(dRad);
             bundle.starDebrisRing.rotation.z = elapsedSec * 0.035;
             bundle.starDebrisRingMat.color.set(s.debrisRingColor || '#e2a36e');
             bundle.starDebrisRingMat.opacity =
-              Math.min(0.75, 0.22 + dInt * 0.5) * Math.max(0.25, detailAlpha);
+              Math.min(0.75, starDebrisInt * 0.72) * Math.max(0.25, detailAlpha);
+          }
+        }
+
+        // Update instanced 3D planet-fragment debris chunks orbiting this star
+        {
+          const hasStarStreams = Boolean(s.debrisStreams && s.debrisStreams.length > 0);
+          const hasDisruptingPlanet = s.planets.some((pl) => (pl.rocheDisruption ?? 0) > 0.28);
+          if ((hasStarStreams || hasDisruptingPlanet) && !bundle.starChunksMesh) {
+            const sMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
+            const sMesh = new THREE.InstancedMesh(this.chunkGeo, sMat, 64);
+            sMesh.count = 0;
+            sMesh.frustumCulled = false;
+            bundle.group.add(sMesh);
+            bundle.starChunksMesh = sMesh;
+            bundle.starChunksMat = sMat as unknown as THREE.MeshStandardMaterial;
+          }
+          if (bundle.starChunksMesh) {
+            let cIdx = 0;
+            const dummy = this.chunkDummy;
+            const col = this.chunkColor;
+            const molten = this.chunkMolten;
+
+            for (let pIdx = 0; pIdx < s.planets.length; pIdx += 1) {
+              const p = s.planets[pIdx];
+              const pRd = THREE.MathUtils.clamp(p.rocheDisruption ?? 0, 0, 1);
+              if (pRd <= 0.28) continue;
+              const peel = THREE.MathUtils.smoothstep(pRd, 0.28, 1.0);
+              const nShards = Math.max(2, Math.floor(peel * 12));
+              const pCol = new THREE.Color(resolvePlanetBaseColorHex(p));
+              const sinInc = Math.sin(p.inclination);
+              for (let k = 0; k < nShards && cIdx < 64; k += 1) {
+                const side = k % 2 === 0 ? 1 : -1;
+                const h1 = (((k + 23) * 2654435761) >>> 0) / 4294967296;
+                const h2 = (((k + 61) * 1597334677) >>> 0) / 4294967296;
+                const a = p.angle + side * (0.06 + peel * 0.38) * (0.35 + h1);
+                const r = Math.max(displayRadius * 1.15, p.semiMajorAxis - side * 0.00008 * peel * h2);
+                const sz = Math.max(0.000018, p.radius * (0.28 + (1 - h1) * 0.42));
+                dummy.position.set(Math.cos(a) * r, Math.sin(a) * r * sinInc, Math.sin(a) * r);
+                dummy.rotation.set(elapsedSec + k, elapsedSec * 0.7, h2 * 6.28);
+                dummy.scale.set(sz * 1.4, sz * 0.75, sz * 0.85);
+                dummy.updateMatrix();
+                bundle.starChunksMesh.setMatrixAt(cIdx, dummy.matrix);
+                col.copy(pCol).lerp(molten, 0.35);
+                bundle.starChunksMesh.setColorAt(cIdx, col);
+                cIdx += 1;
+              }
+            }
+
+            const sStreams = s.debrisStreams ?? [];
+            for (let stIdx = 0; stIdx < sStreams.length; stIdx += 1) {
+              const st = sStreams[stIdx];
+              const bCol = new THREE.Color(st.colorHex);
+              const sinInc = Math.sin(st.inclination);
+              const arcSpan = 0.38 + st.spreadProgress * (Math.PI * 2 - 0.38);
+              const keep = Math.max(0.2, 1.0 - st.ringDiffusion * 0.75);
+              for (let k = 0; k < st.chunkCount && cIdx < 64; k += 1) {
+                const h1 = (((k + st.seed * 7) * 2654435761) >>> 0) / 4294967296;
+                const h2 = (((k + st.seed * 13 + 31) * 1597334677) >>> 0) / 4294967296;
+                const rSpread = (h2 - 0.5) * st.semiMajorAxis * (0.08 + st.spreadProgress * 0.25);
+                const r = Math.max(displayRadius * 1.15, st.semiMajorAxis + rSpread);
+                const a = st.baseAngle + (h1 - 0.5) * arcSpan;
+                const sz = Math.max(0.000018, 0.000065 * st.radiusScale * keep * (0.6 + h1 * 0.8));
+                dummy.position.set(
+                  Math.cos(a) * r,
+                  Math.sin(a) * r * sinInc + (h2 - 0.5) * st.semiMajorAxis * 0.02,
+                  Math.sin(a) * r
+                );
+                dummy.rotation.set(elapsedSec * 0.4 + k, elapsedSec * 0.3, h1 * 6.28);
+                dummy.scale.set(sz * 1.3, sz * 0.7, sz * 0.85);
+                dummy.updateMatrix();
+                bundle.starChunksMesh.setMatrixAt(cIdx, dummy.matrix);
+                col.copy(bCol).lerp(molten, Math.max(0, (1 - st.ringDiffusion) * 0.3));
+                bundle.starChunksMesh.setColorAt(cIdx, col);
+                cIdx += 1;
+              }
+            }
+
+            bundle.starChunksMesh.count = cIdx;
+            bundle.starChunksMesh.visible = cIdx > 0;
+            if (cIdx > 0) {
+              bundle.starChunksMesh.instanceMatrix.needsUpdate = true;
+              if (bundle.starChunksMesh.instanceColor) {
+                bundle.starChunksMesh.instanceColor.needsUpdate = true;
+              }
+            }
           }
         }
 
@@ -7104,9 +7635,22 @@ export class UniverseSceneController {
           const pz = Math.sin(p.angle) * p.semiMajorAxis;
           const isTrackedPlanet = isTrackedHost && p.id === this.trackedPlanetId;
           const pRd = THREE.MathUtils.clamp(p.rocheDisruption ?? 0, 0, 1);
+          const pStretch = Math.min(1, pRd / 0.55);
+          const pCoreFade = THREE.MathUtils.smoothstep(pRd, 0.42, 1.0);
+          const pBaseS = p.radius * (0.4 + 0.6 * planetFade) * (1.0 - pCoreFade * 0.72);
           pMesh.position.set(px, py, pz);
-          pMesh.scale.setScalar(p.radius * (0.4 + 0.6 * planetFade) * (1.0 - pRd * 0.54));
-          pMesh.rotation.y = p.axialSpinAngle ?? pMesh.rotation.y + 0.008;
+          pMesh.scale.set(
+            pBaseS * (1.0 + pStretch * 1.25),
+            pBaseS * (1.0 - pStretch * 0.36),
+            pBaseS * (1.0 - pStretch * 0.36)
+          );
+          if (pRd > 0.01) {
+            this.chunkHostDir.set(-px, -py, -pz).normalize();
+            pMesh.quaternion.setFromUnitVectors(this.chunkAxisX, this.chunkHostDir);
+          } else {
+            pMesh.quaternion.identity();
+            pMesh.rotation.y = p.axialSpinAngle ?? pMesh.rotation.y + 0.008;
+          }
           pMesh.visible = showPlanets && !isTrackedPlanet;
 
           const isSelectedPlanet =
@@ -7457,7 +8001,7 @@ export class UniverseSceneController {
       starDebrisRingMat = new THREE.MeshBasicMaterial({
         color: new THREE.Color(s.debrisRingColor || '#e2a36e'),
         transparent: true,
-        opacity: Math.min(0.75, 0.22 + (s.debrisRingIntensity ?? 0) * 0.5),
+        opacity: Math.min(0.75, (s.debrisRingIntensity ?? 0) * 0.72),
         side: THREE.DoubleSide,
         blending: THREE.AdditiveBlending,
         depthWrite: false,
@@ -7506,6 +8050,9 @@ export class UniverseSceneController {
       (bundle.binaryOrbitLoop.material as THREE.Material).dispose();
     }
     bundle.starDebrisRingMat?.dispose();
+    if (bundle.starChunksMesh) {
+      bundle.starChunksMat?.dispose();
+    }
     bundle.planetsGroup.traverse((obj) => {
       if ((obj as THREE.Mesh).isMesh || (obj as THREE.Line).isLine) {
         const m = obj as THREE.Mesh;
@@ -7516,6 +8063,529 @@ export class UniverseSceneController {
         else if (m.material) m.material.dispose();
       }
     });
+  }
+
+  private relocateSurfaceObserverForEclipse(
+    starId: string,
+    planetId: string,
+    moonId: string,
+    mode: 'solar' | 'lunar'
+  ): void {
+    const star = this.engine.stars.find((s) => s.id === starId);
+    const planet = star?.planets.find((p) => p.id === planetId);
+    if (!star || !planet) return;
+    const moon = (planet.moons ?? []).find((m) => m.id === moonId) ?? null;
+
+    this.computePlanetWorldPos(star, planet, _planetPos);
+    _sunDir.set(star.x, star.y, star.z).sub(_planetPos).normalize();
+
+    // Target world direction in the sky (sun for solar eclipse, moon for lunar eclipse)
+    if (mode === 'solar' || !moon) {
+      _vec3A.copy(_sunDir);
+    } else {
+      computeMoonLocalPosRp(moon, _moonPosScratch);
+      _vec3A.set(_moonPosScratch[0], _moonPosScratch[1], _moonPosScratch[2]).normalize();
+    }
+
+    // Place observer so the target sits ~42° above the local horizon (day hemisphere for solar, night for lunar)
+    _surfEast.set(-_vec3A.z, 0, _vec3A.x);
+    if (_surfEast.lengthSq() < 1e-4) _surfEast.set(1, 0, 0);
+    _surfEast.normalize();
+    _surfNorth.crossVectors(_vec3A, _surfEast).normalize();
+    const worldObsNormal = _vec3B
+      .copy(_vec3A)
+      .multiplyScalar(0.67)
+      .addScaledVector(_surfNorth, 0.74)
+      .normalize();
+
+    const bodySpin = this.trackedMoonId && moon
+      ? moon.tidallyLocked
+        ? Math.atan2(-_vec3A.z, -_vec3A.x)
+        : moon.axialSpinAngle ?? 0
+      : planet.axialSpinAngle ?? 0;
+
+    this.surfaceLocalNormal.copy(worldObsNormal).applyAxisAngle(_upAxis, -bodySpin).normalize();
+
+    // Aim local horizon look angles straight at the eclipsing body
+    _surfEast.crossVectors(_upAxis, worldObsNormal);
+    if (_surfEast.lengthSq() < 1e-6) _surfEast.set(1, 0, 0);
+    _surfEast.normalize();
+    _surfNorth.crossVectors(worldObsNormal, _surfEast).normalize();
+
+    const dotN = THREE.MathUtils.clamp(_vec3A.dot(worldObsNormal), -0.99, 0.99);
+    const lookNorth = _vec3A.dot(_surfNorth);
+    const lookEast = _vec3A.dot(_surfEast);
+    this.surfaceElevationRad = THREE.MathUtils.clamp(
+      Math.asin(dotN),
+      THREE.MathUtils.degToRad(10),
+      THREE.MathUtils.degToRad(78)
+    );
+    this.surfaceAzimuthRad = ((Math.atan2(lookEast, lookNorth) % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2);
+    this.emitTelemetryNow();
+  }
+
+  private ensureFisheyePipeline(): void {
+    if (this.fisheyeAtlasRT) return;
+    const faceRes = this.isSoftwareGl ? 256 : 640;
+    this.fisheyeFaceRes = faceRes;
+    const useHalfFloat =
+      !this.isSoftwareGl &&
+      this.renderer.capabilities.isWebGL2 &&
+      (this.renderer.extensions.has('EXT_color_buffer_float') ||
+        this.renderer.extensions.has('EXT_color_buffer_half_float'));
+
+    this.fisheyeAtlasRT = new THREE.WebGLRenderTarget(faceRes * 3, faceRes * 2, {
+      type: useHalfFloat ? THREE.HalfFloatType : THREE.UnsignedByteType,
+      generateMipmaps: false,
+      minFilter: THREE.LinearFilter,
+      magFilter: THREE.LinearFilter,
+      depthBuffer: true,
+      stencilBuffer: false,
+    });
+
+    // Explicit camera-space orthonormal face bases matching sampleCameraAtlas() in spacecraftRig.ts
+    // Camera local axes: +X = right, +Y = up, +Z = -forward
+    const basisDefs: Array<[THREE.Vector3, THREE.Vector3, THREE.Vector3]> = [
+      // Face 0: Forward (-Z), col=0, row=0
+      [new THREE.Vector3(1, 0, 0), new THREE.Vector3(0, 1, 0), new THREE.Vector3(0, 0, 1)],
+      // Face 1: Back (+Z), col=1, row=0
+      [new THREE.Vector3(-1, 0, 0), new THREE.Vector3(0, 1, 0), new THREE.Vector3(0, 0, -1)],
+      // Face 2: Right (+X), col=2, row=0
+      [new THREE.Vector3(0, 0, 1), new THREE.Vector3(0, 1, 0), new THREE.Vector3(-1, 0, 0)],
+      // Face 3: Left (-X), col=0, row=1
+      [new THREE.Vector3(0, 0, -1), new THREE.Vector3(0, 1, 0), new THREE.Vector3(1, 0, 0)],
+      // Face 4: Up (+Y), col=1, row=1
+      [new THREE.Vector3(1, 0, 0), new THREE.Vector3(0, 0, 1), new THREE.Vector3(0, -1, 0)],
+      // Face 5: Down (-Y), col=2, row=1
+      [new THREE.Vector3(1, 0, 0), new THREE.Vector3(0, 0, -1), new THREE.Vector3(0, 1, 0)],
+    ];
+    const basisMat = new THREE.Matrix4();
+    this.fisheyeFaceQuats = basisDefs.map(([right, up, back]) => {
+      basisMat.makeBasis(right, up, back);
+      return new THREE.Quaternion().setFromRotationMatrix(basisMat);
+    });
+
+    this.fisheyeBgFaceCam = new THREE.PerspectiveCamera(90, 1, this.camera.near, this.camera.far);
+    this.fisheyeHeroFaceCam = new THREE.PerspectiveCamera(90, 1, 0.002, 200);
+    this.fisheyeScene = new THREE.Scene();
+    this.fisheyeOrthoCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+    this.fisheyeQuadGeo = new THREE.PlaneGeometry(2, 2);
+    this.fisheyeMat = createAllSkyFisheyeMaterial();
+    this.fisheyeMat.uniforms.uAtlas.value = this.fisheyeAtlasRT.texture;
+    this.fisheyeMat.uniforms.uFaceRes.value = faceRes;
+    this.fisheyeMesh = new THREE.Mesh(this.fisheyeQuadGeo, this.fisheyeMat);
+    this.fisheyeMesh.frustumCulled = false;
+    this.fisheyeScene.add(this.fisheyeMesh);
+  }
+
+  private renderSurfaceFisheye(): void {
+    this.ensureFisheyePipeline();
+    const atlasRT = this.fisheyeAtlasRT!;
+    const faceRes = this.fisheyeFaceRes;
+    const bgCam = this.fisheyeBgFaceCam!;
+    const heroCam = this.fisheyeHeroFaceCam!;
+
+    const prevTarget = this.renderer.getRenderTarget();
+    const prevAutoClear = this.renderer.autoClear;
+    const prevScissorTest = this.renderer.getScissorTest();
+    this.renderer.getViewport(this.fisheyePrevViewport);
+    this.renderer.getScissor(this.fisheyePrevScissor);
+    this.fisheyeSavedCoronaQuat.copy(this.heroSolarCoronaMesh.quaternion);
+
+    bgCam.near = this.camera.near;
+    bgCam.far = this.camera.far;
+    bgCam.fov = 90;
+    bgCam.aspect = 1;
+    bgCam.updateProjectionMatrix();
+
+    heroCam.near = this.heroCamera.near;
+    heroCam.far = this.heroCamera.far;
+    heroCam.fov = 90;
+    heroCam.aspect = 1;
+    heroCam.updateProjectionMatrix();
+
+    // Always draw all 6 faces so widescreen/ultrawide edges never sample empty tiles
+    this.renderer.autoClear = false;
+    this.renderer.setRenderTarget(atlasRT);
+    this.renderer.setScissorTest(true);
+
+    for (let face = 0; face < 6; face += 1) {
+      const col = face % 3;
+      const row = Math.floor(face / 3);
+      const vx = col * faceRes;
+      const vy = row * faceRes;
+
+      bgCam.position.copy(this.camera.position);
+      bgCam.quaternion.copy(this.camera.quaternion).multiply(this.fisheyeFaceQuats[face]);
+      bgCam.updateMatrixWorld(true);
+
+      heroCam.position.copy(this.heroCamera.position);
+      heroCam.quaternion.copy(bgCam.quaternion);
+      heroCam.updateMatrixWorld(true);
+      this.heroSolarCoronaMesh.quaternion.copy(heroCam.quaternion);
+
+      this.renderer.setViewport(vx, vy, faceRes, faceRes);
+      this.renderer.setScissor(vx, vy, faceRes, faceRes);
+      this.renderer.clear(true, true, true);
+      this.renderer.render(this.scene, bgCam);
+      if (this.heroPlanetGroup.visible) {
+        this.renderer.clearDepth();
+        this.renderer.render(this.heroScene, heroCam);
+      }
+    }
+
+    this.heroSolarCoronaMesh.quaternion.copy(this.fisheyeSavedCoronaQuat);
+    this.renderer.setScissorTest(prevScissorTest);
+    this.renderer.setRenderTarget(prevTarget);
+    this.renderer.setViewport(this.fisheyePrevViewport);
+    this.renderer.setScissor(this.fisheyePrevScissor);
+
+    // Reproject camera-space atlas onto screen with seamless rectilinear -> stereographic -> 360° fisheye
+    const u = this.fisheyeMat!.uniforms;
+    u.uAtlas.value = atlasRT.texture;
+    u.uFaceRes.value = faceRes;
+    u.uAspect.value = this.camera.aspect || 1;
+    u.uFovRad.value = THREE.MathUtils.degToRad(this.surfaceFov);
+
+    this.renderer.clear(true, true, true);
+    this.renderer.render(this.fisheyeScene!, this.fisheyeOrthoCam!);
+    this.renderer.autoClear = prevAutoClear;
+  }
+
+  public enterSpacecraftMode(): void {
+    if (this.engine.spacecraftActive) return;
+    if (!this.spacecraftRig) {
+      this.spacecraftRig = buildSpacecraftRig();
+      this.spacecraftRig.group.visible = false;
+      this.scene.add(this.spacecraftRig.group);
+    }
+
+    this.spacecraftSavedPrevMode = this.engine.planetViewMode;
+    this.spacecraftPos.copy(this.camera.position);
+    this.spacecraftVel.set(0, 0, 0);
+    this.spacecraftThrottle = 0;
+    this.spacecraftRoll = 0;
+    this.spacecraftAutopilotTarget = null;
+    this.spacecraftKeys.clear();
+    this.spacecraftVirtualInput = { forward: 0, strafe: 0, vertical: 0, boost: false };
+
+    // Extract current camera look orientation into yaw/pitch
+    this.camera.getWorldDirection(_vec3A);
+    this.spacecraftYaw = Math.atan2(-_vec3A.x, -_vec3A.z);
+    this.spacecraftPitch = Math.asin(THREE.MathUtils.clamp(_vec3A.y, -0.95, 0.95));
+
+    // If launching from planet surface, lift gently into low atmospheric hover
+    if (this.engine.planetViewMode === 'planet_surface') {
+      const tracked = this.getTrackedPlanet();
+      if (tracked) {
+        this.computePlanetWorldPos(tracked.star, tracked.planet, _planetPos);
+        _vec3B.copy(this.camera.position).sub(_planetPos).normalize();
+        this.spacecraftPos.copy(_planetPos).addScaledVector(_vec3B, tracked.planet.radius * 1.18);
+      }
+      this.engine.planetViewMode = 'none';
+      this.heroPlanetGroup.visible = false;
+    } else if (this.engine.planetViewMode === 'planet_orbit') {
+      this.engine.planetViewMode = 'none';
+      this.heroPlanetGroup.visible = false;
+    }
+
+    this.controls.enabled = false;
+    this.flyTargetPos = null;
+    this.flyDistanceTarget = null;
+    this.engine.spacecraftActive = true;
+    this.engine.spacecraftThrottle = 0;
+    this.renderer.domElement.style.cursor = 'grab';
+    this.emitTelemetryNow();
+  }
+
+  public exitSpacecraftMode(): void {
+    if (!this.engine.spacecraftActive) return;
+    this.engine.spacecraftActive = false;
+    this.spacecraftKeys.clear();
+    this.spacecraftVirtualInput = { forward: 0, strafe: 0, vertical: 0, boost: false };
+    this.spacecraftAutopilotTarget = null;
+    if (this.spacecraftRig) {
+      this.spacecraftRig.group.visible = false;
+    }
+
+    // Place OrbitControls target gracefully ahead of the ship so user stays exactly where they flew
+    this.camera.getWorldDirection(_vec3A);
+    const settleDist = Math.max(0.05, Math.min(80, this.spacecraftNearestPlanet?.dist ?? 12));
+    this.controls.target.copy(this.spacecraftPos).addScaledVector(_vec3A, settleDist);
+    this.camera.position.copy(this.spacecraftPos);
+    this.camera.fov = 52;
+    this.camera.up.set(0, 1, 0);
+    this.camera.updateProjectionMatrix();
+    this.controls.enabled = true;
+    this.controls.update();
+
+    if (this.spacecraftSavedPrevMode === 'planet_surface' && this.trackedPlanetStarId && this.trackedPlanetId && !this.spacecraftNearestPlanet) {
+      this.spacecraftSavedPrevMode = 'none';
+    }
+    this.emitTelemetryNow();
+  }
+
+  public toggleSpacecraftView(): void {
+    this.engine.spacecraftView = this.engine.spacecraftView === 'cockpit' ? 'chase' : 'cockpit';
+    this.emitTelemetryNow();
+  }
+
+  public setSpacecraftThrottle(val: number): void {
+    this.spacecraftThrottle = THREE.MathUtils.clamp(val, -1, 1);
+    this.engine.spacecraftThrottle = this.spacecraftThrottle;
+    this.emitTelemetryNow();
+  }
+
+  public setSpacecraftVirtualInput(
+    patch: Partial<{ forward: number; strafe: number; vertical: number; boost: boolean }>
+  ): void {
+    Object.assign(this.spacecraftVirtualInput, patch);
+  }
+
+  public triggerSpacecraftAutopilot(): void {
+    if (!this.engine.spacecraftActive) return;
+    const inspected = this.engine.getInspectedObject();
+    if (inspected) {
+      if (inspected.kind === 'star' && this.engine.selectedPlanetId) {
+        const st = this.engine.stars.find((s) => s.id === inspected.id);
+        const pl = st?.planets.find((p) => p.id === this.engine.selectedPlanetId);
+        if (st && pl) {
+          this.computePlanetWorldPos(st, pl, _planetPos);
+          this.spacecraftAutopilotTarget = _planetPos.clone();
+          this.spacecraftAutopilotStopDist = Math.max(pl.radius * 3.2, 0.0004);
+          return;
+        }
+      }
+      this.spacecraftAutopilotTarget = new THREE.Vector3(...inspected.position);
+      this.spacecraftAutopilotStopDist =
+        inspected.kind === 'galaxy'
+          ? Math.max(4, (inspected.radius ?? 20) * 0.9)
+          : Math.max(0.015, (inspected.radius ?? 0.002) * 8);
+      return;
+    }
+    if (this.spacecraftNearestPlanet) {
+      const { star, planet } = this.spacecraftNearestPlanet;
+      this.computePlanetWorldPos(star, planet, _planetPos);
+      this.spacecraftAutopilotTarget = _planetPos.clone();
+      this.spacecraftAutopilotStopDist = Math.max(planet.radius * 3.2, 0.0004);
+    }
+  }
+
+  public landFromSpacecraft(): void {
+    if (!this.spacecraftNearestPlanet) return;
+    const { star, planet } = this.spacecraftNearestPlanet;
+    this.engine.spacecraftActive = false;
+    this.spacecraftAutopilotTarget = null;
+    if (this.spacecraftRig) this.spacecraftRig.group.visible = false;
+    this.enterPlanetSurface(star.id, planet.id);
+    // Align landing site directly beneath spacecraft's current approach direction!
+    this.computePlanetWorldPos(star, planet, _planetPos);
+    const dir = _vec3B.copy(this.spacecraftPos).sub(_planetPos).normalize();
+    const spin = planet.axialSpinAngle ?? 0;
+    this.surfaceLocalNormal.copy(dir).applyAxisAngle(_upAxis, -spin).normalize();
+    this.emitTelemetryNow();
+  }
+
+  private stepSpacecraftFlight(deltaSec: number): void {
+    const dt = Math.min(0.05, Math.max(0.001, deltaSec));
+
+    // Find nearest planet/star for adaptive multi-scale speed & landing check
+    let nearestStarDist = Infinity;
+    let nearestPlanetInfo: { star: StarEntity; planet: PlanetOrbit; dist: number } | null = null;
+    const sx = this.spacecraftPos.x;
+    const sy = this.spacecraftPos.y;
+    const sz = this.spacecraftPos.z;
+    for (let i = 0; i < this.engine.stars.length; i += 1) {
+      const st = this.engine.stars[i];
+      const sd = Math.hypot(st.x - sx, st.y - sy, st.z - sz);
+      if (sd < nearestStarDist) nearestStarDist = sd;
+      if (sd < 1.2 && st.planets.length > 0) {
+        for (let pIdx = 0; pIdx < st.planets.length; pIdx += 1) {
+          const pl = st.planets[pIdx];
+          this.computePlanetWorldPos(st, pl, _planetPos);
+          const pd = Math.hypot(_planetPos.x - sx, _planetPos.y - sy, _planetPos.z - sz);
+          if (!nearestPlanetInfo || pd < nearestPlanetInfo.dist) {
+            nearestPlanetInfo = { star: st, planet: pl, dist: pd };
+          }
+        }
+      }
+    }
+    this.spacecraftNearestPlanet = nearestPlanetInfo;
+
+    const planetRadius = nearestPlanetInfo?.planet.radius ?? 0;
+    const nearPlanetRatio = nearestPlanetInfo ? nearestPlanetInfo.dist / Math.max(1e-6, planetRadius) : Infinity;
+
+    let scaleMode: 'surface' | 'system' | 'interstellar' | 'intergalactic' = 'interstellar';
+    let refDist = Math.max(0.0005, nearestStarDist);
+    if (nearPlanetRatio < 25) {
+      scaleMode = 'surface';
+      refDist = Math.max(planetRadius * 0.15, nearestPlanetInfo!.dist - planetRadius);
+    } else if (nearestStarDist < 12) {
+      scaleMode = 'system';
+      refDist = Math.max(0.01, nearestStarDist);
+    } else if (nearestStarDist < 1200) {
+      scaleMode = 'interstellar';
+      refDist = nearestStarDist;
+    } else {
+      scaleMode = 'intergalactic';
+      refDist = nearestStarDist;
+    }
+    this.engine.spacecraftScale = scaleMode;
+    this.engine.spacecraftCanLand = nearPlanetRatio < 18;
+
+    const boost = this.spacecraftKeys.has('shift') || this.spacecraftVirtualInput.boost;
+    const fwdInput =
+      (this.spacecraftKeys.has('w') || this.spacecraftKeys.has('arrowup') ? 1 : 0) -
+      (this.spacecraftKeys.has('s') || this.spacecraftKeys.has('arrowdown') ? 1 : 0) +
+      this.spacecraftVirtualInput.forward +
+      this.spacecraftThrottle;
+    const strafeInput =
+      (this.spacecraftKeys.has('d') || this.spacecraftKeys.has('arrowright') ? 1 : 0) -
+      (this.spacecraftKeys.has('a') || this.spacecraftKeys.has('arrowleft') ? 1 : 0) +
+      this.spacecraftVirtualInput.strafe;
+    const vertInput =
+      (this.spacecraftKeys.has('e') || this.spacecraftKeys.has(' ') ? 1 : 0) -
+      (this.spacecraftKeys.has('q') || this.spacecraftKeys.has('c') ? 1 : 0) +
+      this.spacecraftVirtualInput.vertical;
+
+    // Cancel autopilot if pilot manually thrusts
+    if (Math.abs(fwdInput) > 0.15 || Math.abs(strafeInput) > 0.15 || Math.abs(vertInput) > 0.15) {
+      this.spacecraftAutopilotTarget = null;
+    }
+
+    let baseSpeed = Math.max(planetRadius > 0 ? planetRadius * 0.65 : 0.0005, refDist * 0.85);
+    if (scaleMode === 'intergalactic') baseSpeed = Math.max(25, refDist * 0.62);
+    const maxSpeed = baseSpeed * (boost ? 4.2 : 1.35);
+
+    this.spacecraftEuler.set(this.spacecraftPitch, this.spacecraftYaw, 0, 'YXZ');
+    this.spacecraftLookQuat.setFromEuler(this.spacecraftEuler);
+
+    const forward = _vec3A.set(0, 0, -1).applyQuaternion(this.spacecraftLookQuat).normalize();
+    const right = _vec3B.set(1, 0, 0).applyQuaternion(this.spacecraftLookQuat).normalize();
+    const up = _vec3C.set(0, 1, 0).applyQuaternion(this.spacecraftLookQuat).normalize();
+
+    const desiredVel = new THREE.Vector3();
+    if (this.spacecraftAutopilotTarget) {
+      const toTgt = this.spacecraftAutopilotTarget.clone().sub(this.spacecraftPos);
+      const dist = toTgt.length();
+      if (dist <= this.spacecraftAutopilotStopDist) {
+        this.spacecraftAutopilotTarget = null;
+        this.spacecraftThrottle = 0;
+        this.engine.spacecraftThrottle = 0;
+      } else {
+        toTgt.divideScalar(dist);
+        const tgtYaw = Math.atan2(-toTgt.x, -toTgt.z);
+        const tgtPitch = Math.asin(THREE.MathUtils.clamp(toTgt.y, -0.95, 0.95));
+        const dYaw = Math.atan2(Math.sin(tgtYaw - this.spacecraftYaw), Math.cos(tgtYaw - this.spacecraftYaw));
+        this.spacecraftYaw += dYaw * Math.min(1, dt * 4.5);
+        this.spacecraftPitch = THREE.MathUtils.lerp(this.spacecraftPitch, tgtPitch, Math.min(1, dt * 4.5));
+        const warpSpeed = Math.max(0.0004, Math.min(dist * 2.2, Math.max(1.5, dist * 0.9)));
+        desiredVel.copy(toTgt).multiplyScalar(warpSpeed);
+      }
+    } else {
+      desiredVel
+        .addScaledVector(forward, THREE.MathUtils.clamp(fwdInput, -1, 1) * maxSpeed)
+        .addScaledVector(right, THREE.MathUtils.clamp(strafeInput, -1, 1) * maxSpeed * 0.72)
+        .addScaledVector(up, THREE.MathUtils.clamp(vertInput, -1, 1) * maxSpeed * 0.72);
+    }
+
+    const damp = 1 - Math.exp(-5.0 * dt);
+    this.spacecraftVel.lerp(desiredVel, damp);
+    this.spacecraftPos.addScaledVector(this.spacecraftVel, dt);
+
+    // Keep ship safely outside planet surface crust
+    if (nearestPlanetInfo && planetRadius > 0) {
+      this.computePlanetWorldPos(nearestPlanetInfo.star, nearestPlanetInfo.planet, _planetPos);
+      const minRad = planetRadius * 1.04;
+      const offset = _vec3C.copy(this.spacecraftPos).sub(_planetPos);
+      const d = offset.length();
+      if (d < minRad) {
+        offset.normalize().multiplyScalar(minRad);
+        this.spacecraftPos.copy(_planetPos).add(offset);
+      }
+    }
+
+    // Subtle dynamic FOV widening during warp boost & bank roll during strafe
+    const speedRatio = THREE.MathUtils.clamp(this.spacecraftVel.length() / Math.max(1e-6, maxSpeed), 0, 1.5);
+    const targetFov = 54 + speedRatio * (boost ? 22 : 9);
+    if (Math.abs(this.camera.fov - targetFov) > 0.08) {
+      this.camera.fov = THREE.MathUtils.lerp(this.camera.fov, targetFov, Math.min(1, dt * 6));
+      this.camera.updateProjectionMatrix();
+    }
+    this.spacecraftRoll = THREE.MathUtils.lerp(this.spacecraftRoll, -strafeInput * 0.24, Math.min(1, dt * 6));
+
+    // Position camera (cockpit or smoothly trailing chase cam)
+    const isChase = this.engine.spacecraftView === 'chase';
+    const visualScale =
+      scaleMode === 'surface'
+        ? THREE.MathUtils.clamp(refDist * 0.025, 0.00004, 0.25)
+        : THREE.MathUtils.clamp(refDist * 0.015, 0.0002, 4.0);
+    const scTargetNear =
+      scaleMode === 'surface'
+        ? Math.max(0.00001, visualScale * 0.25)
+        : THREE.MathUtils.clamp(visualScale * 0.25, 0.0001, 1.2);
+    const scTargetFar =
+      scaleMode === 'surface' || scaleMode === 'system'
+        ? Math.min(38000, Math.max(1200, scTargetNear * 24000))
+        : 38000;
+    if (
+      Math.abs(this.camera.near - scTargetNear) / Math.max(1e-6, this.camera.near) > 0.08 ||
+      Math.abs(this.camera.far - scTargetFar) / Math.max(1, this.camera.far) > 0.08
+    ) {
+      this.camera.near = scTargetNear;
+      this.camera.far = scTargetFar;
+      this.camera.updateProjectionMatrix();
+    }
+    if (isChase) {
+      this.camera.position
+        .copy(this.spacecraftPos)
+        .addScaledVector(forward, -visualScale * 7.2)
+        .addScaledVector(up, visualScale * 2.1);
+    } else {
+      this.camera.position.copy(this.spacecraftPos);
+    }
+    this.controls.target.copy(this.spacecraftPos).addScaledVector(forward, Math.max(visualScale * 22, 0.002));
+    this.camera.up.set(0, 1, 0);
+    this.camera.lookAt(this.controls.target);
+
+    if (this.spacecraftRig) {
+      this.spacecraftRig.group.visible = isChase;
+      if (isChase) {
+        this.spacecraftRig.group.position.copy(this.spacecraftPos);
+        this.spacecraftEuler.set(this.spacecraftPitch, this.spacecraftYaw, this.spacecraftRoll, 'YXZ');
+        this.spacecraftRig.group.quaternion.setFromEuler(this.spacecraftEuler);
+        this.spacecraftRig.group.scale.setScalar(visualScale);
+        const plumeLen = 0.25 + speedRatio * (boost ? 2.4 : 1.35);
+        this.spacecraftRig.plumeLeft.scale.set(1, 1, plumeLen);
+        this.spacecraftRig.plumeRight.scale.set(1, 1, plumeLen);
+        this.spacecraftRig.plumeMat.color.setHex(boost ? 0xf59e0b : 0x38bdf8);
+        this.spacecraftRig.plumeMat.opacity = Math.min(0.95, 0.22 + speedRatio * 0.65);
+      }
+    }
+
+    // Format crisp human-readable speed & altitude telemetry
+    const vScene = this.spacecraftVel.length();
+    if (scaleMode === 'surface' && nearestPlanetInfo) {
+      const altKm = Math.max(0, (nearestPlanetInfo.dist / Math.max(1e-6, planetRadius) - 1) * 6371);
+      const kmPerSec = (vScene / Math.max(1e-6, planetRadius)) * 6371;
+      this.engine.spacecraftAltLabel = `${altKm < 100 ? altKm.toFixed(1) : Math.round(altKm).toLocaleString()} km`;
+      this.engine.spacecraftSpeedLabel = `${kmPerSec < 10 ? kmPerSec.toFixed(1) : Math.round(kmPerSec).toLocaleString()} km/s`;
+    } else if (scaleMode === 'system') {
+      const au = refDist / SCENE_UNITS_PER_AU;
+      const auPerSec = vScene / SCENE_UNITS_PER_AU;
+      this.engine.spacecraftAltLabel = `${au.toFixed(au < 1 ? 3 : 2)} AU`;
+      this.engine.spacecraftSpeedLabel = `${auPerSec.toFixed(auPerSec < 1 ? 3 : 2)} AU/s`;
+    } else if (scaleMode === 'interstellar') {
+      const ly = refDist * 0.8;
+      const lyPerSec = vScene * 0.8;
+      this.engine.spacecraftAltLabel = `${ly.toFixed(1)} ly`;
+      this.engine.spacecraftSpeedLabel = `${lyPerSec.toFixed(lyPerSec < 10 ? 2 : 1)} ly/s`;
+    } else {
+      const mly = refDist * 0.004;
+      const mlyPerSec = vScene * 0.004;
+      this.engine.spacecraftAltLabel = `${mly.toFixed(2)} Mly`;
+      this.engine.spacecraftSpeedLabel = `${mlyPerSec.toFixed(2)} Mly/s`;
+    }
   }
 
   public emitTelemetryNow(): void {
@@ -7533,8 +8603,18 @@ export class UniverseSceneController {
     dom.removeEventListener('pointermove', this.handlePointerMove);
     dom.removeEventListener('dblclick', this.handleDoubleClick);
     dom.removeEventListener('wheel', this.handleWheel);
+    dom.removeEventListener('touchstart', this.handleTouchStart);
+    dom.removeEventListener('touchmove', this.handleTouchMove);
+    dom.removeEventListener('touchend', this.handleTouchEnd);
     window.removeEventListener('pointerup', this.handlePointerUp);
     window.removeEventListener('resize', this.handleResize);
+    window.removeEventListener('keydown', this.handleKeyDown);
+    window.removeEventListener('keyup', this.handleKeyUp);
+
+    this.fisheyeAtlasRT?.dispose();
+    this.fisheyeQuadGeo?.dispose();
+    this.fisheyeMat?.dispose();
+    this.spacecraftRig?.dispose();
 
     for (const bundle of this.detailBundles.values()) {
       this.disposeDetailBundle(bundle);
@@ -7580,6 +8660,8 @@ export class UniverseSceneController {
     this.heroDebrisMat?.dispose();
     this.heroHostStarDebrisGeo?.dispose();
     this.heroHostStarDebrisMat?.dispose();
+    this.chunkGeo?.dispose();
+    this.heroChunkMat?.dispose();
     this.heroSolarCoronaGeo?.dispose();
     this.heroSolarCoronaMat?.dispose();
     this.heroAuroraNorthGeo.dispose();

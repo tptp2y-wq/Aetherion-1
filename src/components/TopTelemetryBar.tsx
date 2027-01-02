@@ -7,6 +7,7 @@ import {
   EyeOff,
   Film,
   HelpCircle,
+  Rocket,
   Settings,
   Smartphone,
   Sparkles,
@@ -37,6 +38,7 @@ interface TopTelemetryBarProps {
   onToggleHelp: () => void;
   onChangeUniverseSeed: (seed: number) => void;
   onRandomizeUniverseSeed: () => void;
+  onToggleSpacecraft?: () => void;
 }
 
 const SCALE_LABELS: Record<CosmicScale, string> = {
@@ -64,6 +66,7 @@ export const TopTelemetryBar: React.FC<TopTelemetryBarProps> = ({
   onToggleHelp,
   onChangeUniverseSeed,
   onRandomizeUniverseSeed,
+  onToggleSpacecraft,
 }) => {
   const [seedDraft, setSeedDraft] = useState(String(telemetry.universeSeed ?? 421337));
 
@@ -211,6 +214,24 @@ export const TopTelemetryBar: React.FC<TopTelemetryBarProps> = ({
           <Smartphone className="w-3.5 h-3.5 text-teal-400" />
           <span className="hidden 2xl:inline">모바일</span>
         </button>
+
+        {onToggleSpacecraft && (
+          <button
+            type="button"
+            onClick={onToggleSpacecraft}
+            title="우주선 자유 비행 모드 전환 (관측 지점·항성·은하 간 이동)"
+            className={`flex items-center gap-1 ${
+              isMobileActive ? 'px-2 min-h-[38px]' : 'px-2.5 py-1.5'
+            } rounded-lg text-xs font-medium border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              telemetry.spacecraftActive
+                ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-200'
+                : 'bg-[#0B0F19]/92 border-slate-800/90 text-slate-200 hover:text-white hover:border-sky-400/50'
+            }`}
+          >
+            <Rocket className={`w-3.5 h-3.5 ${telemetry.spacecraftActive ? 'text-emerald-300' : 'text-sky-400'}`} />
+            <span className="hidden sm:inline">{telemetry.spacecraftActive ? '비행 중' : '우주선'}</span>
+          </button>
+        )}
 
         <button
           type="button"

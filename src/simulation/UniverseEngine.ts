@@ -4,6 +4,7 @@ import {
   CosmologyConfig,
   CosmicScale,
   CrossValidationReport,
+  EclipseSeekState,
   EvolutionStage,
   GalaxyEntity,
   GalaxyMorphology,
@@ -17,11 +18,13 @@ import {
   SavedStarSystemSlot,
   SavedUniverseSlot,
   SerializedUniverseState,
+  SpacecraftScale,
   SpectralClass,
   StarEntity,
   StarUpdatePatch,
   StellarComponent,
   TelemetrySnapshot,
+  TidalDebrisStream,
   UniversePresetId,
   VirtualStarOverrideEntry,
 } from '../types/universe';
@@ -81,8 +84,13 @@ import {
 } from './planetMinerals';
 import { PLANET_RING_ORDER } from './planetRings';
 import {
+  computeDefaultNodalPrecessionRate,
+  computeLunarEclipseFactor,
   computeMoonKeplerAngularSpeed,
+  computeMoonLocalPosRp,
   computeRocheLimitRp,
+  computeSolarEclipseFactor,
+  computeStarRocheLimitScene,
   createDefaultMoon,
   MAX_MOON_ANGULAR_SPEED,
   MAX_MOON_RADIUS_RP,
@@ -93,7 +101,6 @@ import {
   normalizeMoonOrbit,
   resolveMoonBaseColorHex,
 } from './planetMoons';
-import { computeStarRocheLimitScene } from './planetMoons';
 import {
   BULGE_RING_EDGES,
   computeSpiralLogCoord,
@@ -352,6 +359,24 @@ export class UniverseEngine {
   public surfaceAltitudeKm = 0;
   public surfaceAzimuthDeg = 0;
   public surfaceElevationDeg = 42;
+  public surfaceFovDeg = 56;
+  public eclipseSeek: EclipseSeekState | null = null;
+  private eclipseSeekRealElapsed = 0;
+  private eclipseSeekStartNodeErr = 1;
+  private eclipseSeekStartPhaseErr = 1;
+  public pendingEclipseObserverMove: {
+    starId: string;
+    planetId: string;
+    moonId: string;
+    mode: 'solar' | 'lunar';
+  } | null = null;
+  public spacecraftActive = false;
+  public spacecraftView: 'cockpit' | 'chase' = 'chase';
+  public spacecraftScale: SpacecraftScale = 'system';
+  public spacecraftSpeedLabel = '0 km/s';
+  public spacecraftAltLabel = '0 km';
+  public spacecraftThrottle = 0;
+  public spacecraftCanLand = false;
   public orbitalAutoTour = false;
   public orbitalIlluminationAuto = true;
   public orbitalIlluminationAzimuthDeg = 35;
@@ -1063,8 +1088,13 @@ export class UniverseEngine {
   }
 
   public advance(realDeltaSec: number): void {
-    if (!this.isPlaying) return;
     const clampedReal = Math.min(0.04, Math.max(0.001, realDeltaSec));
+    if (this.eclipseSeek && this.eclipseSeek.active && this.eclipseSeek.status !== 'arrived') {
+      this.stepEclipseSeek(clampedReal);
+      this.renderDirty = true;
+      return;
+    }
+    if (!this.isPlaying) return;
 
     if (this.planetViewMode === 'planet_surface' || this.planetViewMode === 'planet_orbit') {
       const dtRealSec = clampedReal * this.planetTimeSpeedSecPerSec * this.direction;
@@ -1097,6 +1127,9 @@ export class UniverseEngine {
             for (let mIdx = 0; mIdx < p.moons.length; mIdx += 1) {
               const m = p.moons[mIdx];
               m.angle += m.angularSpeed * 6.0 * dtYears;
+              const nodeRate =
+                m.nodalPrecessionRate ?? computeDefaultNodalPrecessionRate(m.angularSpeed);
+              m.ascendingNode = (m.ascendingNode ?? 0) + nodeRate * 6.0 * dtYears;
               if (m.tidallyLocked) {
                 m.axialSpinAngle = (((-m.angle) % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2);
               } else {
@@ -4691,16 +4724,80 @@ export class UniverseEngine {
   private stepRocheDisruption(realDtSec: number, visualBoost: number): void {
     const dt = Math.min(0.05, Math.max(0.001, realDtSec));
     const boost = Math.max(0.6, Math.min(2.4, visualBoost));
+    const isHeroView =
+      this.planetViewMode === 'planet_surface' || this.planetViewMode === 'planet_orbit';
+    const dtYearsHero = (dt * this.planetTimeSpeedSecPerSec) / 31_557_600;
+    const streamOrbitScale = isHeroView ? 6.0 * dtYearsHero : dt * Math.pow(Math.max(0.0001, this.speed), 0.35);
+
+    const advanceStream = (stream: TidalDebrisStream, onRingOpacity: (val: number) => void) => {
+      stream.baseAngle =
+        (((stream.baseAngle + stream.angularSpeed * streamOrbitScale) % (Math.PI * 2)) +
+          Math.PI * 2) %
+        (Math.PI * 2);
+      // Gradually spread orbiting fragment cluster into an elongated arc -> full 360° belt (~28-36s)
+      if (stream.spreadProgress < 1) {
+        stream.spreadProgress = Math.min(1, stream.spreadProgress + dt * 0.032 * boost);
+      }
+      // Once shards stretch past ~22% arc, collisions gradually grind chunks into dust/rings (~48s)
+      if (stream.spreadProgress > 0.22 && stream.ringDiffusion < 1) {
+        stream.ringDiffusion = Math.min(1, stream.ringDiffusion + dt * 0.022 * boost);
+        onRingOpacity(stream.ringDiffusion);
+      }
+    };
 
     for (let sIdx = 0; sIdx < this.stars.length; sIdx += 1) {
       const s = this.stars[sIdx];
+      let starChanged = false;
+
+      // Advance existing stellar debris streams (even if all planets already fragmented!)
+      if (s.debrisStreams && s.debrisStreams.length > 0) {
+        let maxDiff = 0;
+        let lastCol = s.debrisRingColor;
+        let lastRad = s.debrisRingRadius ?? 0;
+        for (let k = 0; k < s.debrisStreams.length; k += 1) {
+          const st = s.debrisStreams[k];
+          advanceStream(st, (diff) => {
+            if (diff > maxDiff) {
+              maxDiff = diff;
+              lastCol = st.colorHex;
+              lastRad = st.semiMajorAxis;
+            }
+          });
+          if (st.ringDiffusion > maxDiff) {
+            maxDiff = st.ringDiffusion;
+            lastCol = st.colorHex;
+            lastRad = st.semiMajorAxis;
+          }
+        }
+        // Smoothly fade in the stellar dust ring from 0 as fragments grind down
+        if (maxDiff > 0.01) {
+          s.debrisRingIntensity = Math.min(1, Math.max(s.debrisRingIntensity ?? 0, maxDiff * 0.85));
+          s.debrisRingRadius = Math.max(0.00012, lastRad || s.debrisStreams[0].semiMajorAxis);
+          s.debrisRingColor = lastCol || s.debrisStreams[0].colorHex;
+        }
+      }
+
       if (!s.planets || s.planets.length === 0) continue;
 
-      let starChanged = false;
       for (let pIdx = s.planets.length - 1; pIdx >= 0; pIdx -= 1) {
         const p = s.planets[pIdx];
 
-        // 1. Check planet inside host star Roche limit -> tidal breakup into star debris ring
+        // Advance existing planetary moon-fragment debris streams -> gradual ring diffusion
+        if (p.debrisStreams && p.debrisStreams.length > 0) {
+          let maxDiff = 0;
+          for (let k = 0; k < p.debrisStreams.length; k += 1) {
+            const st = p.debrisStreams[k];
+            advanceStream(st, () => {});
+            if (st.ringDiffusion > maxDiff) maxDiff = st.ringDiffusion;
+          }
+          // Smooth ramp: zero sudden ring pop!
+          if (maxDiff > 0.04) {
+            p.hasRing = true;
+            p.ringOpacityBoost = Math.min(1, Math.max(p.ringOpacityBoost ?? 0, maxDiff));
+          }
+        }
+
+        // 1. Check planet inside host star Roche limit -> multi-stage stretch -> shard stream -> ring
         const starRoche = computeStarRocheLimitScene(s, p);
         if (p.semiMajorAxis < starRoche.fluidAuScene) {
           const depth = Math.max(
@@ -4708,13 +4805,28 @@ export class UniverseEngine {
             (starRoche.fluidAuScene - p.semiMajorAxis) / Math.max(1e-6, starRoche.fluidAuScene)
           );
           const isRigid = p.semiMajorAxis < starRoche.rigidAuScene;
-          const baseRate = isRigid ? 0.044 * (0.8 + depth * 1.4) : 0.017 * (0.7 + depth * 1.1);
+          const baseRate = isRigid ? 0.036 * (0.85 + depth * 1.45) : 0.014 * (0.75 + depth * 1.15);
           const nextRd = Math.min(1, (p.rocheDisruption ?? 0) + dt * baseRate * boost);
           p.rocheDisruption = nextRd;
           if (nextRd >= 1) {
-            s.debrisRingIntensity = Math.min(1, (s.debrisRingIntensity ?? 0) + 0.55);
-            s.debrisRingRadius = Math.max(Math.max(0.006, s.radius * 1.9), p.semiMajorAxis);
-            s.debrisRingColor = resolvePlanetBaseColorHex(p);
+            const stream: TidalDebrisStream = {
+              id: `ds_p_${p.id}_${Math.random().toString(36).slice(2, 6)}`,
+              semiMajorAxis: p.semiMajorAxis,
+              inclination: p.inclination,
+              baseAngle: p.angle,
+              angularSpeed: p.angularSpeed,
+              colorHex: resolvePlanetBaseColorHex(p),
+              spreadProgress: 0.08,
+              ringDiffusion: 0.0,
+              chunkCount: 16,
+              seed: Math.random() * 1000,
+              radiusScale: Math.max(0.45, Math.min(2.2, p.radius / 0.00018)),
+            };
+            const list = s.debrisStreams ? [...s.debrisStreams, stream] : [stream];
+            s.debrisStreams = list.length > 4 ? list.slice(list.length - 4) : list;
+            s.debrisRingRadius = Math.max(0.00012, p.semiMajorAxis);
+            s.debrisRingColor = stream.colorHex;
+            // Do NOT jump debrisRingIntensity instantaneously — let advanceStream fade it in!
             s.planets.splice(pIdx, 1);
             if (this.selectedPlanetId === p.id) {
               this.selectedPlanetId = s.planets[0]?.id ?? null;
@@ -4734,7 +4846,7 @@ export class UniverseEngine {
           p.rocheDisruption = nextRd > 0.001 ? nextRd : undefined;
         }
 
-        // 2. Check moons inside host planet Roche limit -> tidal breakup into planetary ring
+        // 2. Check moons inside host planet Roche limit -> multi-stage stretch -> shard stream -> ring
         if (p.moons && p.moons.length > 0) {
           for (let mIdx = p.moons.length - 1; mIdx >= 0; mIdx -= 1) {
             const m = p.moons[mIdx];
@@ -4744,15 +4856,29 @@ export class UniverseEngine {
                 0.08,
                 (mRoche.fluidRp - m.semiMajorAxis) / Math.max(0.1, mRoche.fluidRp)
               );
-              const isRigid = m.semiMajorAxis < mRoche.rigidRp;
+              const isRigid = m.semiMajorAxis < Math.max(1.02, mRoche.rigidRp);
               const baseRate = isRigid
-                ? 0.052 * (0.8 + depth * 1.45)
-                : 0.02 * (0.7 + depth * 1.15);
+                ? 0.042 * (0.85 + depth * 1.45)
+                : 0.016 * (0.75 + depth * 1.15);
               const nextRd = Math.min(1, (m.rocheDisruption ?? 0) + dt * baseRate * boost);
               m.rocheDisruption = nextRd;
               if (nextRd >= 1) {
-                p.hasRing = true;
-                p.ringOpacityBoost = Math.min(1, (p.ringOpacityBoost ?? 0) + 0.35);
+                const stream: TidalDebrisStream = {
+                  id: `ds_m_${m.id}_${Math.random().toString(36).slice(2, 6)}`,
+                  semiMajorAxis: m.semiMajorAxis,
+                  inclination: m.inclination,
+                  baseAngle: m.angle,
+                  angularSpeed: m.angularSpeed,
+                  colorHex: resolveMoonBaseColorHex(m),
+                  spreadProgress: 0.08,
+                  ringDiffusion: 0.0,
+                  chunkCount: 16,
+                  seed: Math.random() * 1000,
+                  radiusScale: Math.max(0.35, Math.min(1.8, m.radius * 4.2)),
+                };
+                const list = p.debrisStreams ? [...p.debrisStreams, stream] : [stream];
+                p.debrisStreams = list.length > 4 ? list.slice(list.length - 4) : list;
+                // Do NOT snap hasRing=true immediately; let ringDiffusion ramp it in smoothly!
                 p.moons.splice(mIdx, 1);
                 if (s.virtualKey) {
                   s.isPersistentEdit = true;
@@ -4781,9 +4907,20 @@ export class UniverseEngine {
 
   /**
    * Aligns a planet's moon precisely to a solar eclipse (0°) or lunar eclipse (180°)
-   * along the exact 3D star-planet line WITHOUT moving the camera or changing view mode.
+   * Begins a real time-progressing eclipse seek that advances planet orbit, spin, moon orbit,
+   * and lunar nodal regression (Ω) visibly until first contact at the ecliptic node, then
+   * pauses right at eclipse entry. Never snaps orbital angles instantaneously.
    */
   public alignEclipse(
+    starId: string,
+    planetId: string,
+    mode: 'solar' | 'lunar',
+    moonId?: string
+  ): boolean {
+    return this.startEclipseSeek(starId, planetId, mode, moonId);
+  }
+
+  public startEclipseSeek(
     starId: string,
     planetId: string,
     mode: 'solar' | 'lunar',
@@ -4797,35 +4934,320 @@ export class UniverseEngine {
     const m = (moonId ? p.moons.find((mn) => mn.id === moonId) : undefined) ?? p.moons[0];
     if (!m) return false;
 
+    if (m.ascendingNode === undefined || !Number.isFinite(m.ascendingNode)) {
+      m.ascendingNode = 0;
+    }
+    if (m.nodalPrecessionRate === undefined || !Number.isFinite(m.nodalPrecessionRate)) {
+      m.nodalPrecessionRate = computeDefaultNodalPrecessionRate(m.angularSpeed);
+    }
+
+    const metrics = this.computeEclipseSeekMetrics(p, m, mode);
+    this.eclipseSeekRealElapsed = 0;
+    this.eclipseSeekStartNodeErr = Math.max(0.08, metrics.nodeErrRad);
+    this.eclipseSeekStartPhaseErr = Math.max(0.15, metrics.phaseErrRad);
+    this.eclipseSeek = {
+      active: true,
+      mode,
+      starId,
+      planetId,
+      moonId: m.id,
+      moonName: m.name ?? '위성',
+      status: metrics.nodeErrRad < 0.08 && Math.abs(m.inclination) > 0.015 ? 'approaching' : 'seeking',
+      progress: 0,
+      phaseErrDeg: metrics.phaseErrRad * (180 / Math.PI),
+      eclipticLatDeg: metrics.eclipticLatRad * (180 / Math.PI),
+      simDaysElapsed: 0,
+    };
+    this.pendingEclipseObserverMove = null;
+    this.isPlaying = true;
+    this.direction = 1;
+    this.renderDirty = true;
+    return true;
+  }
+
+  public cancelEclipseSeek(): void {
+    if (!this.eclipseSeek) return;
+    this.eclipseSeek = null;
+    this.pendingEclipseObserverMove = null;
+    this.renderDirty = true;
+  }
+
+  private computeEclipseSeekMetrics(
+    p: PlanetOrbit,
+    m: MoonOrbit,
+    mode: 'solar' | 'lunar'
+  ): {
+    sunDx: number;
+    sunDy: number;
+    sunDz: number;
+    moonDx: number;
+    moonDy: number;
+    moonDz: number;
+    moonPosX: number;
+    moonPosY: number;
+    moonPosZ: number;
+    phaseErrRad: number;
+    eclipticLatRad: number;
+    nodeErrRad: number;
+    solarOverlap: number;
+    lunarOverlap: number;
+    totalAngRad: number;
+    targetNodeAngle: number;
+  } {
     const px = Math.cos(p.angle) * p.semiMajorAxis;
     const py = Math.sin(p.angle) * p.semiMajorAxis * Math.sin(p.inclination);
     const pz = Math.sin(p.angle) * p.semiMajorAxis;
-    const dist = Math.hypot(px, py, pz);
-    if (dist < 1e-9) return false;
+    const pDist = Math.max(1e-9, Math.hypot(px, py, pz));
+    const sunDx = -px / pDist;
+    const sunDy = -py / pDist;
+    const sunDz = -pz / pDist;
 
-    // Unit direction from planet to star (+S for solar eclipse, -S for lunar eclipse)
-    const sign = mode === 'solar' ? -1 : 1;
-    const tx = (px / dist) * sign;
-    const ty = (py / dist) * sign;
-    const tz = (pz / dist) * sign;
+    const mScratch: [number, number, number] = [0, 0, 0];
+    computeMoonLocalPosRp(m, mScratch);
+    const mDist = Math.max(1e-6, Math.hypot(mScratch[0], mScratch[1], mScratch[2]));
+    const moonDx = mScratch[0] / mDist;
+    const moonDy = mScratch[1] / mDist;
+    const moonDz = mScratch[2] / mDist;
 
-    m.angle = Math.atan2(tz, tx);
-    const horiz = Math.hypot(tx, tz);
-    const sinA = Math.sin(m.angle);
-    if (Math.abs(sinA) > 0.08 && horiz > 1e-4) {
-      const reqSinInc = (ty / horiz) / sinA;
-      m.inclination = Math.asin(Math.max(-0.84, Math.min(0.84, reqSinInc)));
-    } else {
-      m.inclination = 0;
+    const sign = mode === 'solar' ? 1 : -1;
+    const tx = sunDx * sign;
+    const ty = sunDy * sign;
+    const tz = sunDz * sign;
+
+    // 2D ecliptic elongation error (azimuth difference along orbital plane)
+    const targetAz = Math.atan2(tz, tx);
+    const moonAz = Math.atan2(moonDz, moonDx);
+    let phaseDiff = moonAz - targetAz;
+    while (phaseDiff > Math.PI) phaseDiff -= Math.PI * 2;
+    while (phaseDiff < -Math.PI) phaseDiff += Math.PI * 2;
+    const phaseErrRad = Math.abs(phaseDiff);
+
+    // Total 3D angular separation from exact syzygy axis
+    const dot3 = Math.max(-1, Math.min(1, moonDx * tx + moonDy * ty + moonDz * tz));
+    const totalAngRad = Math.acos(dot3);
+
+    // Ecliptic latitude difference relative to star-planet line
+    const eclipticLatRad = Math.abs(Math.asin(Math.max(-1, Math.min(1, moonDy))) - Math.asin(Math.max(-1, Math.min(1, ty))));
+
+    // Shortest distance from moon's line of nodes (Ω or Ω+π) to target syzygy azimuth
+    const omega = m.ascendingNode ?? 0;
+    const wrapPi = (a: number) => {
+      let r = ((a % Math.PI) + Math.PI) % Math.PI;
+      if (r > Math.PI * 0.5) r = Math.PI - r;
+      return r;
+    };
+    const rawNodeErr = Math.abs(m.inclination) < 0.015 ? 0 : wrapPi(omega - targetAz);
+    const solarOverlap = computeSolarEclipseFactor(sunDx, sunDy, sunDz, moonDx, moonDy, moonDz, 0.048, Math.max(0.03, Math.asin(Math.min(0.45, m.radius / mDist))));
+    const lunarOverlap = computeLunarEclipseFactor(sunDx, sunDy, sunDz, mScratch[0], mScratch[1], mScratch[2], 1.0);
+
+    return {
+      sunDx,
+      sunDy,
+      sunDz,
+      moonDx,
+      moonDy,
+      moonDz,
+      moonPosX: mScratch[0],
+      moonPosY: mScratch[1],
+      moonPosZ: mScratch[2],
+      phaseErrRad,
+      eclipticLatRad,
+      nodeErrRad: rawNodeErr,
+      solarOverlap,
+      lunarOverlap,
+      totalAngRad,
+      targetNodeAngle: targetAz,
+    };
+  }
+
+  private stepEclipseSeek(clampedRealSec: number): void {
+    const seek = this.eclipseSeek;
+    if (!seek || !seek.active) return;
+
+    const idx = this.starIndexById.get(seek.starId);
+    const s = idx !== undefined ? this.stars[idx] : undefined;
+    const p = s?.planets.find((pl) => pl.id === seek.planetId);
+    const m = p?.moons?.find((mn) => mn.id === seek.moonId);
+    if (!s || !p || !m) {
+      this.eclipseSeek = null;
+      return;
     }
 
-    if (m.tidallyLocked) {
-      m.axialSpinAngle = (((-m.angle) % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2);
+    this.eclipseSeekRealElapsed += clampedRealSec;
+    const preMetrics = this.computeEclipseSeekMetrics(p, m, seek.mode);
+    const moonSpeed = Math.max(0.02, Math.abs(m.angularSpeed));
+    const nodeRate =
+      Math.abs(m.nodalPrecessionRate ?? 0) > 1e-4
+        ? (m.nodalPrecessionRate as number)
+        : computeDefaultNodalPrecessionRate(m.angularSpeed);
+    const absNodeRate = Math.max(0.015, Math.abs(nodeRate));
+
+    // Adaptive visual fast-forward speed:
+    // - Phase 1 (seeking): smoothly precess Ω across the ecliptic line over ~1.4-2.2s
+    // - Phase 2 (approaching): decelerate cleanly so the moon visibly approaches first contact
+    const needsNode = Math.abs(m.inclination) >= 0.018 && preMetrics.nodeErrRad > 0.045;
+    let targetMoonRadPerRealSec: number;
+    let dtNodeFactor = 1.0;
+
+    if (needsNode) {
+      seek.status = 'seeking';
+      const targetOmegaRadPerSec = Math.max(0.28, Math.min(0.95, preMetrics.nodeErrRad * 1.65));
+      const dtYearsPerRealSec = targetOmegaRadPerSec / (6.0 * absNodeRate);
+      // Clamp visual moon angular speed so the orbit visibly sweeps cleanly instead of strobing randomly
+      targetMoonRadPerRealSec = Math.min(24.0, moonSpeed * 6.0 * dtYearsPerRealSec);
+      dtNodeFactor = targetOmegaRadPerSec / Math.max(0.001, targetMoonRadPerRealSec * (absNodeRate / moonSpeed));
+      dtNodeFactor = Math.max(1.0, Math.min(18.0, dtNodeFactor));
+    } else {
+      seek.status = 'approaching';
+      targetMoonRadPerRealSec = Math.max(0.32, Math.min(3.6, preMetrics.phaseErrRad * 3.1));
+      dtNodeFactor = 0.0;
+    }
+
+    const totalMoonDelta = targetMoonRadPerRealSec * clampedRealSec;
+    const substeps = Math.max(6, Math.min(36, Math.ceil(totalMoonDelta / 0.025)));
+    const subMoonAngle = totalMoonDelta / substeps;
+    const subYears = subMoonAngle / (6.0 * moonSpeed);
+    const subRealSec = subYears * 31_557_600;
+
+    let hit = false;
+    let bestMetrics = preMetrics;
+
+    for (let step = 0; step < substeps; step += 1) {
+      // Advance planet orbit + spin physically
+      p.angle += p.angularSpeed * 6.0 * subYears;
+      if (p.tidallyLocked) {
+        p.axialSpinAngle = (((-p.angle) % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2);
+      } else {
+        const rawRot = p.axialRotationPeriodHours ?? getDefaultRotationPeriodHours(p.planetType);
+        const sign = rawRot < 0 ? -1 : 1;
+        const rotHours =
+          sign *
+          Math.max(
+            MIN_ROTATION_PERIOD_HOURS,
+            Math.min(MAX_ROTATION_PERIOD_HOURS, Math.abs(rawRot))
+          );
+        const spinDelta = (subRealSec / (rotHours * 3600)) * Math.PI * 2;
+        p.axialSpinAngle =
+          (((p.axialSpinAngle ?? 0) + spinDelta) % (Math.PI * 2) + Math.PI * 2) % (Math.PI * 2);
+      }
+
+      // Advance ALL moons & nodal regression physically
+      if (p.moons) {
+        for (let mIdx = 0; mIdx < p.moons.length; mIdx += 1) {
+          const mn = p.moons[mIdx];
+          const isTarget = mn.id === m.id;
+          mn.angle += mn.angularSpeed * 6.0 * subYears;
+          const baseNodeRate =
+            mn.nodalPrecessionRate ?? computeDefaultNodalPrecessionRate(mn.angularSpeed);
+          if (isTarget) {
+            if (needsNode) {
+              // Check node error before stepping so we stop cleanly at the crossing instead of overshooting
+              const mBefore = this.computeEclipseSeekMetrics(p, mn, seek.mode);
+              if (mBefore.nodeErrRad <= 0.042) {
+                // Hold right on the ecliptic node while moon finishes closing phase to first contact
+              } else {
+                const stepNode = baseNodeRate * 6.0 * subYears * dtNodeFactor;
+                mn.ascendingNode = (mn.ascendingNode ?? 0) + stepNode;
+              }
+            } else {
+              // Keep nodal alignment gently locked right at crossing during final contact approach
+              const mNow = this.computeEclipseSeekMetrics(p, mn, seek.mode);
+              const tAz = mNow.targetNodeAngle;
+              const curO = mn.ascendingNode ?? 0;
+              const candA = tAz;
+              const candB = tAz + Math.PI;
+              const dA = Math.atan2(Math.sin(candA - curO), Math.cos(candA - curO));
+              const dB = Math.atan2(Math.sin(candB - curO), Math.cos(candB - curO));
+              const bestD = Math.abs(dA) <= Math.abs(dB) ? dA : dB;
+              mn.ascendingNode = curO + bestD * 0.25;
+            }
+          } else {
+            mn.ascendingNode = (mn.ascendingNode ?? 0) + baseNodeRate * 6.0 * subYears;
+          }
+
+          if (mn.tidallyLocked) {
+            mn.axialSpinAngle = (((-mn.angle) % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2);
+          } else {
+            const rawMRot = mn.axialRotationPeriodHours ?? 28;
+            const mSign = rawMRot < 0 ? -1 : 1;
+            const mRotHours =
+              mSign *
+              Math.max(
+                MIN_ROTATION_PERIOD_HOURS,
+                Math.min(MAX_ROTATION_PERIOD_HOURS, Math.abs(rawMRot))
+              );
+            mn.axialSpinAngle =
+              (((mn.axialSpinAngle ?? 0) + (subRealSec / (mRotHours * 3600)) * Math.PI * 2) %
+                (Math.PI * 2) +
+                Math.PI * 2) %
+              (Math.PI * 2);
+          }
+        }
+      }
+
+      seek.simDaysElapsed += subRealSec / 86400;
+      const post = this.computeEclipseSeekMetrics(p, m, seek.mode);
+      bestMetrics = post;
+
+      // Exact eclipse entry (first contact!) detection
+      const moonAngRad = Math.asin(Math.min(0.45, m.radius / Math.max(1e-4, m.semiMajorAxis)));
+      const solarEntry =
+        seek.mode === 'solar' &&
+        (post.solarOverlap >= 0.04 ||
+          (post.totalAngRad <= Math.max(0.06, moonAngRad + 0.045) &&
+            post.eclipticLatRad <= 0.085));
+      const lunarEntry =
+        seek.mode === 'lunar' &&
+        (post.lunarOverlap >= 0.06 ||
+          (post.phaseErrRad <= 0.14 && post.eclipticLatRad <= 0.085));
+
+      if (!needsNode && (solarEntry || lunarEntry)) {
+        hit = true;
+        break;
+      }
+      if (needsNode && post.nodeErrRad <= 0.042 && (solarEntry || lunarEntry)) {
+        hit = true;
+        break;
+      }
+    }
+
+    // Safety cap: if an extreme orbit hasn't crossed within 6.8 real seconds, finish smoothly right at contact
+    if (!hit && this.eclipseSeekRealElapsed > 6.8) {
+      const mNow = this.computeEclipseSeekMetrics(p, m, seek.mode);
+      const tAz = mNow.targetNodeAngle;
+      const curO = m.ascendingNode ?? 0;
+      const dA = Math.atan2(Math.sin(tAz - curO), Math.cos(tAz - curO));
+      const dB = Math.atan2(Math.sin(tAz + Math.PI - curO), Math.cos(tAz + Math.PI - curO));
+      m.ascendingNode = curO + (Math.abs(dA) <= Math.abs(dB) ? dA : dB);
+      // Place moon right at first contact offset (0.04 rad before exact syzygy so user watches entry)
+      const entryOffset = seek.mode === 'solar' ? -0.04 : -0.07;
+      m.angle = tAz + entryOffset;
+      if (m.tidallyLocked) {
+        m.axialSpinAngle = (((-m.angle) % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2);
+      }
+      bestMetrics = this.computeEclipseSeekMetrics(p, m, seek.mode);
+      hit = true;
+    }
+
+    const nodeProg = 1.0 - Math.min(1.0, bestMetrics.nodeErrRad / this.eclipseSeekStartNodeErr);
+    const phaseProg = 1.0 - Math.min(1.0, bestMetrics.phaseErrRad / this.eclipseSeekStartPhaseErr);
+    seek.phaseErrDeg = bestMetrics.phaseErrRad * (180 / Math.PI);
+    seek.eclipticLatDeg = bestMetrics.eclipticLatRad * (180 / Math.PI);
+    seek.progress = hit ? 1.0 : Math.max(0.03, Math.min(0.97, nodeProg * 0.65 + phaseProg * 0.35));
+
+    if (hit) {
+      seek.status = 'arrived';
+      this.isPlaying = false;
+      this.pendingEclipseObserverMove = {
+        starId: s.id,
+        planetId: p.id,
+        moonId: m.id,
+        mode: seek.mode,
+      };
     }
 
     this.planetDirtyStarIds.add(s.id);
     this.renderDirty = true;
-    return true;
   }
 
   public getInspectedObject(): InspectedObject | null {
@@ -4864,6 +5286,10 @@ export class UniverseEngine {
         binarySeparation: s.binarySeparation,
         binaryEccentricity: s.binaryEccentricity,
         binaryInclination: s.binaryInclination,
+        debrisRingIntensity: s.debrisRingIntensity,
+        debrisRingRadius: s.debrisRingRadius,
+        debrisRingColor: s.debrisRingColor,
+        debrisStreams: s.debrisStreams?.map((st) => ({ ...st })),
       };
     }
 
@@ -4945,6 +5371,15 @@ export class UniverseEngine {
       surfaceAltitudeKm: this.surfaceAltitudeKm,
       surfaceAzimuthDeg: this.surfaceAzimuthDeg,
       surfaceElevationDeg: this.surfaceElevationDeg,
+      surfaceFovDeg: this.surfaceFovDeg,
+      eclipseSeek: this.eclipseSeek ? { ...this.eclipseSeek } : null,
+      spacecraftActive: this.spacecraftActive,
+      spacecraftView: this.spacecraftView,
+      spacecraftScale: this.spacecraftScale,
+      spacecraftSpeedLabel: this.spacecraftSpeedLabel,
+      spacecraftAltLabel: this.spacecraftAltLabel,
+      spacecraftThrottle: this.spacecraftThrottle,
+      spacecraftCanLand: this.spacecraftCanLand,
       orbitalAutoTour: this.orbitalAutoTour,
       orbitalIlluminationAuto: this.orbitalIlluminationAuto,
       orbitalIlluminationAzimuthDeg: this.orbitalIlluminationAzimuthDeg,

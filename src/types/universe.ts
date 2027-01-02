@@ -178,6 +178,20 @@ export interface PlanetMagnetosphereTelemetry {
   statusLabel: string;
 }
 
+export interface TidalDebrisStream {
+  id: string;
+  semiMajorAxis: number; // scene units for star streams, multiples of Rp for planet moon streams
+  inclination: number; // radians
+  baseAngle: number; // radians
+  angularSpeed: number; // rad/u matching host coordinate system
+  colorHex: string;
+  spreadProgress: number; // 0 (tight chunk cluster) -> 1 (full 360 deg belt)
+  ringDiffusion: number; // 0 (pure chunks) -> 1 (diffused dust ring)
+  chunkCount: number; // 6..18 instanced shards
+  seed: number;
+  radiusScale: number; // relative shard size
+}
+
 export interface MoonOrbit {
   id: string;
   name?: string;
@@ -195,7 +209,25 @@ export interface MoonOrbit {
   axialRotationPeriodHours?: number;
   tidallyLocked?: boolean;
   rocheDisruption?: number; // 0..1 tidal disruption progress inside Roche limit
+  ascendingNode?: number; // Ω longitude of ascending node (radians)
+  nodalPrecessionRate?: number; // dΩ/dt nodal regression rate (rad/yr)
 }
+
+export interface EclipseSeekState {
+  active: boolean;
+  mode: 'solar' | 'lunar';
+  starId: string;
+  planetId: string;
+  moonId: string;
+  moonName: string;
+  status: 'seeking' | 'approaching' | 'arrived';
+  progress: number; // 0..1 visual seek progress
+  phaseErrDeg: number; // angular error from syzygy (0°/180°)
+  eclipticLatDeg: number; // moon's angular offset from star-planet ecliptic line
+  simDaysElapsed: number;
+}
+
+export type SpacecraftScale = 'surface' | 'system' | 'interstellar' | 'intergalactic';
 
 export interface PlanetOrbit {
   id: string;
@@ -223,6 +255,7 @@ export interface PlanetOrbit {
   moons?: MoonOrbit[];
   rocheDisruption?: number; // 0..1 tidal disruption progress inside host star Roche limit
   ringOpacityBoost?: number; // 0..1 extra ring density accumulated from disrupted moons
+  debrisStreams?: TidalDebrisStream[]; // orbiting shard belts left behind by disrupted moons
 }
 
 export interface StarEntity {
@@ -266,6 +299,7 @@ export interface StarEntity {
   debrisRingIntensity?: number; // 0..1 ring formed from tidally disrupted planets
   debrisRingRadius?: number; // scene units
   debrisRingColor?: string;
+  debrisStreams?: TidalDebrisStream[]; // orbiting shard belts left behind by disrupted planets
 }
 
 export type GalaxyMergerStage = 'none' | 'encounter' | 'inspiraling' | 'coalescing';
@@ -391,6 +425,10 @@ export interface InspectedObject {
   binarySeparation?: number;
   binaryEccentricity?: number;
   binaryInclination?: number;
+  debrisRingIntensity?: number;
+  debrisRingRadius?: number;
+  debrisRingColor?: string;
+  debrisStreams?: TidalDebrisStream[];
   galaxyType?: GalaxyEntity['galaxyType'];
   morphology?: GalaxyMorphology;
   spiralArms?: number;
@@ -490,6 +528,15 @@ export interface TelemetrySnapshot {
   surfaceAltitudeKm: number;
   surfaceAzimuthDeg: number;
   surfaceElevationDeg: number;
+  surfaceFovDeg: number;
+  eclipseSeek: EclipseSeekState | null;
+  spacecraftActive: boolean;
+  spacecraftView: 'cockpit' | 'chase';
+  spacecraftScale: SpacecraftScale;
+  spacecraftSpeedLabel: string;
+  spacecraftAltLabel: string;
+  spacecraftThrottle: number;
+  spacecraftCanLand: boolean;
   orbitalAutoTour: boolean;
   orbitalIlluminationAuto: boolean;
   orbitalIlluminationAzimuthDeg: number;

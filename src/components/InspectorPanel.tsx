@@ -52,6 +52,7 @@ import {
   computeMoonKeplerAngularSpeed,
   computeRocheLimitRp,
   computeStarRocheLimitScene,
+  getRocheBreakupStageLabel,
   MAX_MOON_ANGULAR_SPEED,
   MAX_MOON_RADIUS_RP,
   MAX_MOON_SEMI_MAJOR_RP,
@@ -783,6 +784,39 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             </div>
           </div>
 
+          {(inspected.debrisStreams?.length ?? 0) > 0 && (
+            <div className="p-2 rounded-lg bg-amber-950/25 border border-amber-500/40 space-y-1.5 text-[10px] text-amber-200">
+              <div className="font-semibold flex items-center justify-between">
+                <span>항성 파편대 공전 · 고리 확산 중</span>
+                <span className="font-mono-tabular text-amber-300">
+                  {inspected.debrisStreams!.length}개 파편대
+                </span>
+              </div>
+              {inspected.debrisStreams!.map((st) => {
+                const spreadPct = Math.round(Math.min(1, st.spreadProgress) * 100);
+                const diffPct = Math.round(Math.min(1, st.ringDiffusion) * 100);
+                return (
+                  <div key={st.id} className="space-y-0.5">
+                    <div className="flex items-center justify-between text-[10px] font-mono-tabular">
+                      <span className="truncate max-w-[140px]">
+                        {(st.semiMajorAxis / SCENE_UNITS_PER_AU).toFixed(3)} AU
+                      </span>
+                      <span>
+                        확산 {spreadPct}% · 고리화 {diffPct}%
+                      </span>
+                    </div>
+                    <div className="w-full h-1 rounded-full bg-slate-950/80 overflow-hidden">
+                      <div
+                        className="h-full bg-amber-400 transition-all"
+                        style={{ width: `${Math.max(spreadPct * 0.4, diffPct)}%` }}
+                      />
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
           {planets.length === 0 ? (
             <div className="py-5 text-center rounded-lg bg-slate-900/60 border border-slate-800/80 text-slate-400">
               이 항성에는 행성이 없습니다. 위에서 행성 유형을 눌러 추가해 보세요.
@@ -811,7 +845,9 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                       />
                       <span className="truncate max-w-[84px]">{p.name ?? '행성'}</span>
                       <span className="text-slate-400 font-mono-tabular">
-                        {(p.semiMajorAxis / SCENE_UNITS_PER_AU) < 10
+                        {p.semiMajorAxis / SCENE_UNITS_PER_AU < 0.2
+                          ? (p.semiMajorAxis / SCENE_UNITS_PER_AU).toFixed(3)
+                          : p.semiMajorAxis / SCENE_UNITS_PER_AU < 10
                           ? (p.semiMajorAxis / SCENE_UNITS_PER_AU).toFixed(2)
                           : (p.semiMajorAxis / SCENE_UNITS_PER_AU).toFixed(1)}{' '}
                         AU
@@ -1446,7 +1482,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                         decimals={activePlanet.semiMajorAxis / SCENE_UNITS_PER_AU < 2 ? 3 : 2}
                         min={MIN_PLANET_SEMI_MAJOR / SCENE_UNITS_PER_AU}
                         max={MAX_PLANET_SEMI_MAJOR / SCENE_UNITS_PER_AU}
-                        step={0.05}
+                        step={activePlanet.semiMajorAxis / SCENE_UNITS_PER_AU < 0.1 ? 0.001 : 0.05}
                         unit="AU"
                         ariaLabel="궤도 반경 (AU)"
                         onCommit={(auVal) =>
@@ -1483,21 +1519,23 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                           radius: inspected.radius,
                           mass: inspected.mass,
                           stage: inspected.stage,
+                          temperature: inspected.temperature,
                         },
                         activePlanet
                       );
                       const pRd = activePlanet.rocheDisruption ?? 0;
                       if (sRoche.status === 'safe' && pRd <= 0.005) return null;
+                      const stageLabel = getRocheBreakupStageLabel(pRd);
                       const cardCls =
                         sRoche.status === 'danger'
                           ? 'border-rose-500/60 bg-rose-950/35 text-rose-200'
                           : 'border-amber-500/50 bg-amber-950/30 text-amber-200';
                       return (
                         <div className={`mt-1.5 p-2 rounded border text-[10px] space-y-1 ${cardCls}`}>
-                          <div className="flex items-center justify-between font-semibold">
+                          <div className="flex items-center justify-between gap-2 font-semibold">
                             <span>{sRoche.label}</span>
-                            <span className="font-mono-tabular">
-                              {Math.round(pRd * 100)}%
+                            <span className="font-mono-tabular whitespace-nowrap">
+                              {stageLabel} · {Math.round(pRd * 100)}%
                             </span>
                           </div>
                           <div className="w-full h-1.5 rounded-full bg-slate-950/80 overflow-hidden">
@@ -1509,8 +1547,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                             />
                           </div>
                           <div className="opacity-90 font-mono-tabular">
-                            강체 {(sRoche.rigidAuScene / SCENE_UNITS_PER_AU).toFixed(2)} AU · 유체{' '}
-                            {(sRoche.fluidAuScene / SCENE_UNITS_PER_AU).toFixed(2)} AU (100% 시 항성 파편 고리화)
+                            강체 {(sRoche.rigidAuScene / SCENE_UNITS_PER_AU).toFixed(3)} AU · 유체{' '}
+                            {(sRoche.fluidAuScene / SCENE_UNITS_PER_AU).toFixed(3)} AU (신장→분열→파편대→고리 확산)
                           </div>
                         </div>
                       );
@@ -2114,6 +2152,37 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                         ))}
                       </div>
 
+                      {(activePlanet.debrisStreams?.length ?? 0) > 0 && (
+                        <div className="p-2 rounded-lg bg-amber-950/25 border border-amber-500/40 space-y-1.5 text-[10px] text-amber-200">
+                          <div className="font-semibold flex items-center justify-between">
+                            <span>위성 파편대 공전 · 고리 확산 중</span>
+                            <span className="font-mono-tabular text-amber-300">
+                              {activePlanet.debrisStreams!.length}개 파편대
+                            </span>
+                          </div>
+                          {activePlanet.debrisStreams!.map((st) => {
+                            const spreadPct = Math.round(Math.min(1, st.spreadProgress) * 100);
+                            const diffPct = Math.round(Math.min(1, st.ringDiffusion) * 100);
+                            return (
+                              <div key={st.id} className="space-y-0.5">
+                                <div className="flex items-center justify-between font-mono-tabular">
+                                  <span>{st.semiMajorAxis.toFixed(2)} Rp</span>
+                                  <span>
+                                    확산 {spreadPct}% · 고리화 {diffPct}%
+                                  </span>
+                                </div>
+                                <div className="w-full h-1 rounded-full bg-slate-950/80 overflow-hidden">
+                                  <div
+                                    className="h-full bg-amber-400 transition-all"
+                                    style={{ width: `${Math.max(spreadPct * 0.4, diffPct)}%` }}
+                                  />
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+
                       {moons.length === 0 ? (
                         <div className="p-2 rounded-lg bg-slate-950/60 border border-dashed border-slate-800 text-[10px] text-slate-400 text-center">
                           추가된 위성이 없습니다. 위 유형 버튼을 눌러 자연 위성을 추가하세요.
@@ -2315,8 +2384,10 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                                     </div>
                                     {(activeMoon.rocheDisruption ?? 0) > 0.005 && (
                                       <div className="pt-1 space-y-0.5">
-                                        <div className="flex items-center justify-between text-[10px]">
-                                          <span>조석 파괴 진행 (100% 시 고리 전환)</span>
+                                        <div className="flex items-center justify-between gap-2 text-[10px]">
+                                          <span>
+                                            {getRocheBreakupStageLabel(activeMoon.rocheDisruption ?? 0)}
+                                          </span>
                                           <span className="font-mono-tabular font-semibold">
                                             {Math.round((activeMoon.rocheDisruption ?? 0) * 100)}%
                                           </span>

@@ -37,9 +37,11 @@ import {
 import { AdMusicTrackId } from './ad/musicCatalog';
 import { AdOverlayHud } from './components/AdOverlayHud';
 import { BottomControlDock } from './components/BottomControlDock';
+import { EclipseSeekBar } from './components/EclipseSeekBar';
 import { InspectorPanel } from './components/InspectorPanel';
 import { SaveLoadModal } from './components/SaveLoadModal';
 import { SettingsModal } from './components/SettingsModal';
+import { SpacecraftHud } from './components/SpacecraftHud';
 import { SurfaceSkyHud } from './components/SurfaceSkyHud';
 import { TopTelemetryBar } from './components/TopTelemetryBar';
 import { UniverseSceneController } from './engine/UniverseSceneController';
@@ -217,6 +219,15 @@ export default function App() {
     surfaceAltitudeKm: 0,
     surfaceAzimuthDeg: 0,
     surfaceElevationDeg: 42,
+    surfaceFovDeg: 56,
+    eclipseSeek: null,
+    spacecraftActive: false,
+    spacecraftView: 'chase',
+    spacecraftScale: 'system',
+    spacecraftSpeedLabel: '0 km/s',
+    spacecraftAltLabel: '0 km',
+    spacecraftThrottle: 0,
+    spacecraftCanLand: false,
     orbitalAutoTour: false,
     orbitalIlluminationAuto: true,
     orbitalIlluminationAzimuthDeg: 35,
@@ -380,6 +391,9 @@ export default function App() {
     if (engine.isPlaying && engine.direction === 1) {
       engine.isPlaying = false;
     } else {
+      if (engine.eclipseSeek?.status === 'arrived') {
+        engine.cancelEclipseSeek();
+      }
       engine.direction = 1;
       engine.isPlaying = true;
     }
@@ -904,11 +918,47 @@ export default function App() {
     (starId: string, planetId: string, mode: 'solar' | 'lunar', moonId?: string) => {
       const engine = engineRef.current;
       if (!engine) return;
-      engine.alignEclipse(starId, planetId, mode, moonId);
+      engine.startEclipseSeek(starId, planetId, mode, moonId);
       controllerRef.current?.emitTelemetryNow();
     },
     []
   );
+
+  const handleCancelEclipseSeek = useCallback(() => {
+    engineRef.current?.cancelEclipseSeek();
+    controllerRef.current?.emitTelemetryNow();
+  }, []);
+
+  const handleResumeEclipsePlay = useCallback(() => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    engine.cancelEclipseSeek();
+    engine.isPlaying = true;
+    engine.direction = 1;
+    // Set gentle observation speed so the eclipse glides smoothly across totality
+    engine.planetTimeSpeedSecPerSec = Math.min(engine.planetTimeSpeedSecPerSec, 1800);
+    controllerRef.current?.emitTelemetryNow();
+  }, []);
+
+  const handleSetSurfaceFov = useCallback((deg: number) => {
+    controllerRef.current?.setSurfaceFov(deg);
+    controllerRef.current?.emitTelemetryNow();
+  }, []);
+
+  const handleToggleSpacecraft = useCallback(() => {
+    const ctrl = controllerRef.current;
+    const engine = engineRef.current;
+    if (!ctrl || !engine) return;
+    if (engine.spacecraftActive) {
+      ctrl.exitSpacecraftMode();
+    } else {
+      ctrl.enterSpacecraftMode();
+    }
+  }, []);
+
+  const handleEnterSpacecraft = useCallback(() => {
+    controllerRef.current?.enterSpacecraftMode();
+  }, []);
 
   const handleToggleOrbitalAutoTour = useCallback((enabled: boolean) => {
     controllerRef.current?.setOrbitalAutoTour(enabled);
@@ -1925,6 +1975,7 @@ export default function App() {
           onToggleHelp={() => setModalMode('help')}
           onChangeUniverseSeed={handleChangeUniverseSeed}
           onRandomizeUniverseSeed={handleRandomizeUniverseSeed}
+          onToggleSpacecraft={handleToggleSpacecraft}
         />
       )}
 
@@ -2001,6 +2052,8 @@ export default function App() {
               );
             }
           }}
+          onSetSurfaceFov={handleSetSurfaceFov}
+          onEnterSpacecraft={handleEnterSpacecraft}
         />
       )}
 
@@ -2063,8 +2116,31 @@ export default function App() {
         />
       )}
 
-      {/* Collapsible Bottom Control Dock */}
+      {/* Time-Progressing Eclipse Seek Overlay */}
       {!adModeActive && !allUiHidden && (
+        <EclipseSeekBar
+          seek={telemetry.eclipseSeek}
+          onCancel={handleCancelEclipseSeek}
+          onResumePlay={handleResumeEclipsePlay}
+        />
+      )}
+
+      {/* Multi-Scale Spacecraft Flight Console */}
+      {!adModeActive && !allUiHidden && telemetry.spacecraftActive && (
+        <SpacecraftHud
+          telemetry={telemetry}
+          isMobileActive={telemetry.isMobileActive}
+          onToggleView={() => controllerRef.current?.toggleSpacecraftView()}
+          onSetThrottle={(val) => controllerRef.current?.setSpacecraftThrottle(val)}
+          onAutopilot={() => controllerRef.current?.triggerSpacecraftAutopilot()}
+          onLand={() => controllerRef.current?.landFromSpacecraft()}
+          onExit={() => controllerRef.current?.exitSpacecraftMode()}
+          onVirtualInput={(patch) => controllerRef.current?.setSpacecraftVirtualInput(patch)}
+        />
+      )}
+
+      {/* Collapsible Bottom Control Dock */}
+      {!adModeActive && !allUiHidden && !telemetry.spacecraftActive && (
         <BottomControlDock
           telemetry={telemetry}
           collapsed={dockCollapsed}

@@ -10,6 +10,7 @@ import {
   Orbit,
   Pause,
   Play,
+  Rocket,
   Sparkles,
   Sun,
   Wind,
@@ -43,6 +44,8 @@ interface SurfaceSkyHudProps {
   onToggleConstellations: () => void;
   canAlignEclipse?: boolean;
   onAlignEclipse?: (mode: 'solar' | 'lunar') => void;
+  onSetSurfaceFov?: (deg: number) => void;
+  onEnterSpacecraft?: () => void;
 }
 
 export const SurfaceSkyHud: React.FC<SurfaceSkyHudProps> = ({
@@ -65,6 +68,8 @@ export const SurfaceSkyHud: React.FC<SurfaceSkyHudProps> = ({
   onToggleConstellations,
   canAlignEclipse = false,
   onAlignEclipse,
+  onSetSurfaceFov,
+  onEnterSpacecraft,
 }) => {
   const mode = telemetry.planetViewMode;
   if (mode === 'none') return null;
@@ -211,6 +216,18 @@ export const SurfaceSkyHud: React.FC<SurfaceSkyHudProps> = ({
             </button>
           )}
 
+          {onEnterSpacecraft && (
+            <button
+              type="button"
+              onClick={onEnterSpacecraft}
+              title="우주선 자유 비행 모드 (관측 지점·항성·은하 간 이동)"
+              className="flex items-center gap-1 px-2 py-1.5 rounded-lg text-[11px] font-semibold bg-sky-500/15 border border-sky-400/45 text-sky-200 hover:bg-sky-500/25 transition-colors cursor-pointer whitespace-nowrap"
+            >
+              <Rocket className="w-3.5 h-3.5" />
+              <span>우주선</span>
+            </button>
+          )}
+
           <button
             type="button"
             onClick={onExit}
@@ -234,69 +251,107 @@ export const SurfaceSkyHud: React.FC<SurfaceSkyHudProps> = ({
       </div>
 
       {isSurface ? (
-        <div className="mt-1.5 pt-1.5 border-t border-slate-800/80 flex flex-wrap items-center justify-between gap-2 text-[10px] text-slate-400">
-          <span className="font-mono-tabular text-slate-300">
-            방위 {az}° · 고도 {el >= 0 ? `+${el}` : el}° · 배속{' '}
-            {formatPlanetTimeSpeed(telemetry.planetTimeSpeedSecPerSec)}
-          </span>
-          <div className="flex flex-wrap items-center gap-1.5">
-            {onAlignEclipse && (
-              <>
-                <button
-                  type="button"
-                  disabled={!canAlignEclipse}
-                  onClick={() => onAlignEclipse('solar')}
-                  title={
-                    canAlignEclipse
-                      ? '카메라 유지 상태로 위성을 일식(0°) 위치에 정렬'
-                      : '정렬할 위성이 없습니다'
-                  }
-                  className={`flex items-center gap-1 px-2 py-0.5 rounded border text-[10px] font-medium transition-colors whitespace-nowrap ${
-                    canAlignEclipse
-                      ? 'bg-amber-500/15 border-amber-400/45 text-amber-200 hover:bg-amber-500/25 cursor-pointer'
-                      : 'bg-slate-900/60 border-slate-800 text-slate-500 cursor-not-allowed'
-                  }`}
-                >
-                  <Sun className="w-3 h-3" />
-                  <span>일식 보기</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={!canAlignEclipse}
-                  onClick={() => onAlignEclipse('lunar')}
-                  title={
-                    canAlignEclipse
-                      ? '카메라 유지 상태로 위성을 월식(180°) 위치에 정렬'
-                      : '정렬할 위성이 없습니다'
-                  }
-                  className={`flex items-center gap-1 px-2 py-0.5 rounded border text-[10px] font-medium transition-colors whitespace-nowrap ${
-                    canAlignEclipse
-                      ? 'bg-rose-500/15 border-rose-400/45 text-rose-200 hover:bg-rose-500/25 cursor-pointer'
-                      : 'bg-slate-900/60 border-slate-800 text-slate-500 cursor-not-allowed'
-                  }`}
-                >
-                  <Moon className="w-3 h-3" />
-                  <span>월식 보기</span>
-                </button>
-              </>
-            )}
-            {telemetry.activePresetId === 'virgo_supercluster' && (
-              <button
-                type="button"
-                onClick={onToggleConstellations}
-                className={`flex items-center gap-1 px-2 py-0.5 rounded border text-[10px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
-                  telemetry.showConstellations
-                    ? 'bg-sky-500/25 border-sky-400/55 text-sky-200'
-                    : 'bg-slate-900 border-slate-700 text-slate-400 hover:text-white'
-                }`}
-              >
-                <Sparkles className="w-3 h-3" />
-                <span>별자리 선 {telemetry.showConstellations ? 'ON' : 'OFF'}</span>
-              </button>
-            )}
-            <span className="text-slate-400">
-              드래그 시야 회전 · 클릭 정보 · 더블클릭 천체로 이동 · Esc 이륙
+        <div className="mt-1.5 pt-1.5 border-t border-slate-800/80 space-y-1.5 text-[10px] text-slate-400">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="font-mono-tabular text-slate-300">
+              방위 {az}° · 고도 {el >= 0 ? `+${el}` : el}° · 시야각 {Math.round(telemetry.surfaceFovDeg)}° · 배속{' '}
+              {formatPlanetTimeSpeed(telemetry.planetTimeSpeedSecPerSec)}
             </span>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {onAlignEclipse && (
+                <>
+                  <button
+                    type="button"
+                    disabled={!canAlignEclipse}
+                    onClick={() => onAlignEclipse('solar')}
+                    title={
+                      canAlignEclipse
+                        ? '실제 시간과 교점 회귀를 고속 진행해 일식 시작점에 정지하고 관측 지점을 자동 이동'
+                        : '정렬할 위성이 없습니다'
+                    }
+                    className={`flex items-center gap-1 px-2 py-0.5 rounded border text-[10px] font-medium transition-colors whitespace-nowrap ${
+                      canAlignEclipse
+                        ? 'bg-amber-500/15 border-amber-400/45 text-amber-200 hover:bg-amber-500/25 cursor-pointer'
+                        : 'bg-slate-900/60 border-slate-800 text-slate-500 cursor-not-allowed'
+                    }`}
+                  >
+                    <Sun className="w-3 h-3" />
+                    <span>일식 보기</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!canAlignEclipse}
+                    onClick={() => onAlignEclipse('lunar')}
+                    title={
+                      canAlignEclipse
+                        ? '실제 시간과 교점 회귀를 고속 진행해 월식 시작점에 정지하고 관측 지점을 자동 이동'
+                        : '정렬할 위성이 없습니다'
+                    }
+                    className={`flex items-center gap-1 px-2 py-0.5 rounded border text-[10px] font-medium transition-colors whitespace-nowrap ${
+                      canAlignEclipse
+                        ? 'bg-rose-500/15 border-rose-400/45 text-rose-200 hover:bg-rose-500/25 cursor-pointer'
+                        : 'bg-slate-900/60 border-slate-800 text-slate-500 cursor-not-allowed'
+                    }`}
+                  >
+                    <Moon className="w-3 h-3" />
+                    <span>월식 보기</span>
+                  </button>
+                </>
+              )}
+              {telemetry.activePresetId === 'virgo_supercluster' && (
+                <button
+                  type="button"
+                  onClick={onToggleConstellations}
+                  className={`flex items-center gap-1 px-2 py-0.5 rounded border text-[10px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                    telemetry.showConstellations
+                      ? 'bg-sky-500/25 border-sky-400/55 text-sky-200'
+                      : 'bg-slate-900 border-slate-700 text-slate-400 hover:text-white'
+                  }`}
+                >
+                  <Sparkles className="w-3 h-3" />
+                  <span>별자리 선 {telemetry.showConstellations ? 'ON' : 'OFF'}</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          {onSetSurfaceFov && (
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-slate-400 whitespace-nowrap">시야각</span>
+              <input
+                type="range"
+                min={28}
+                max={360}
+                step={1}
+                value={telemetry.surfaceFovDeg}
+                onChange={(e) => onSetSurfaceFov(parseFloat(e.target.value))}
+                aria-label="지표면 시야각 (28°~360°)"
+                className="cosmos-slider flex-1 min-w-[90px]"
+              />
+              <div className="flex items-center gap-1 shrink-0">
+                {[56, 120, 180, 360].map((fovPreset) => {
+                  const active = Math.abs(telemetry.surfaceFovDeg - fovPreset) < 4;
+                  return (
+                    <button
+                      key={fovPreset}
+                      type="button"
+                      onClick={() => onSetSurfaceFov(fovPreset)}
+                      className={`px-1.5 py-0.5 rounded border text-[10px] font-mono-tabular transition-colors cursor-pointer whitespace-nowrap ${
+                        active
+                          ? 'bg-sky-500/25 border-sky-400/55 text-sky-100'
+                          : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      {fovPreset}°
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          <div className="text-slate-400">
+            드래그 시야 회전 · 휠/핀치 축소(360° 전천구) · 클릭 정보 · Esc 이륙
           </div>
         </div>
       ) : (
